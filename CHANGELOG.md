@@ -8,6 +8,19 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Fixed
 
+- mod_reprise asks again for a kazoo.conf nobody answered. The module asks
+  ecallmgr for its configuration on every broker connection and waited for
+  the reply with no deadline. After a broker restart the request can go out
+  before ecallmgr's fetch queue is back, and the broker drops it: the
+  module stayed at `phase: connected`, and `reprise refetch` stayed
+  `refetch pending`, until the module was reloaded. Calls ran on the old
+  configuration, so a configuration change never reached that media
+  server. A request unanswered within `fetch-timeout-ms` (3.5 s), or
+  returned by the broker as unroutable, is now asked again, after
+  `reconnect-interval-ms` and doubling up to a minute, with one WARNING per
+  run of unanswered requests; `reprise status` counts them as `unanswered`.
+  A reply that does not parse is asked again the same way, logged at
+  ERROR, where before it too left the module waiting for a reload.
 - Kamailio replaces an AMQP channel the broker closed. A publish to an
   exchange that does not exist closes its channel, and at start-up the
   exchanges Kamailio publishes to may not exist yet. The channel then lost

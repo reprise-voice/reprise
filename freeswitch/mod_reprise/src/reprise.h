@@ -47,6 +47,9 @@
 #define REPRISE_DEFAULT_FETCH_TIMEOUT_MS 3500
 #define REPRISE_DEFAULT_RECONNECT_MS 2000
 #define REPRISE_DEFAULT_ADVERTISE_MS 5000
+/* a kazoo.conf request unanswered for fetch-timeout-ms is asked again after
+ * reconnect-interval-ms, doubling per unanswered request up to this */
+#define REPRISE_CONFIG_RETRY_MAX_MS 60000
 /* kz_nodes expires us when now_ms > last_heartbeat + Expires: MILLISECONDS */
 #define REPRISE_ADVERTISE_EXPIRES_MS 30000
 
@@ -128,6 +131,7 @@ typedef struct {
 	reprise_config_t *config;   /* parsed form (own pool; swapped on refetch) */
 	uint32_t config_fetches;
 	uint32_t config_changes; /* refetches whose document differed */
+	uint32_t config_unanswered; /* requests given up: no reply in time, or returned unroutable */
 	volatile int refetch_requested; /* `config` command / CLI: ask again */
 	uint32_t reconnects;
 
