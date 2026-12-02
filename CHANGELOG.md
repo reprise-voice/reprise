@@ -6,6 +6,16 @@ All notable changes to Reprise are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Kamailio replaces an AMQP channel the broker closed. A publish to an
+  exchange that does not exist closes its channel, and at start-up the
+  exchanges Kamailio publishes to may not exist yet. The channel then lost
+  its share of everything Kamailio published, 3 in 100 for three closed
+  channels, with nothing logged, until a restart. Each closure is now logged
+  with the broker's reason, and counted in the new statistics
+  `kazoo:channels-closed` and `kazoo:publish-dropped`.
+
 ## [5.4.1] - 2026-11-26
 
 ### Changed
