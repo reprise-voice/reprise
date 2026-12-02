@@ -19,7 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # it is fetched by name).
 ARG REPRISE_GIT_BASE=https://github.com/reprise-voice
 ARG KAMAILIO_REPO=${REPRISE_GIT_BASE}/kamailio
-ARG KAMAILIO_REF=263e11d5bd3d982e13e7bb05ac1c55d1c017e72e
+ARG KAMAILIO_REF=8eb4bbc896e1bd14d8fd4e500bad71d6f68a96fb
 RUN git init -q /src \
     && git -C /src fetch -q --depth 1 ${KAMAILIO_REPO} ${KAMAILIO_REF} \
     && git -C /src checkout -q FETCH_HEAD \
