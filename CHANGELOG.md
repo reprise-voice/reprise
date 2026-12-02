@@ -25,6 +25,15 @@ All notable changes to Reprise are recorded here. The format follows
   five seconds, the socket's error queue is drained, a delivery a full pipe
   refused is freed, and a connection is no longer closed inside its own
   callback.
+- A restarted ecallmgr gets every registration back from the SBCs, so calls
+  to devices it handles no longer fail with SUBSCRIBER_ABSENT until each
+  phone registers again. The image's Kamailio turns on
+  `REGISTRAR_SYNC_ROLE`, and its replay now matches the live `reg_success`:
+  the Proxy-Path FreeSWITCH routes through (TLS and WSS phones got the raw
+  TLS or WSS socket instead of the single-port proxy), Proxy-Protocol (so
+  WebRTC phones get their media flags), and the proxy and source addresses.
+  The location table is read a page at a time (`REGISTRAR_SYNC_PAGE_SIZE`,
+  400) instead of whole into shared memory.
 
 ### Changed
 
