@@ -6,6 +6,33 @@ All notable changes to Reprise are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Kamailio replaces an AMQP channel the broker closed. A publish to an
+  exchange that does not exist closes its channel, and at start-up the
+  exchanges Kamailio publishes to may not exist yet. The channel then lost
+  its share of everything Kamailio published, 3 in 100 for three closed
+  channels, with nothing logged, until a restart. Each closure is now logged
+  with the broker's reason, and counted in the new statistics
+  `kazoo:channels-closed` and `kazoo:publish-dropped`. A publish that finds
+  every channel still being set up waits for one, so what queued while a
+  connection was down goes out when it is back.
+- Kamailio shuts down when one of the kazoo module's SIP workers dies. The
+  module's event watchers took over the signal that tells main a child has
+  died, so main never heard of it and ran on without that worker.
+- The kazoo module's fixes from 2600hz's 5.7.6 builds 10 and 11: a worker
+  dies with its parent, an idle SIP worker takes a changed config within
+  five seconds, the socket's error queue is drained, a delivery a full pipe
+  refused is freed, and a connection is no longer closed inside its own
+  callback.
+
+### Changed
+
+- Kamailio's broker connections are named after the node, and show under
+  that name in the broker's connection list.
+- The relay exchange is `relay.<server id>` and its queues are exclusive, so
+  a restart leaves none behind.
+
 ## [5.4.1] - 2026-11-26
 
 ### Changed
