@@ -248,11 +248,7 @@ lets_go_of_a_refused_queue(Listener) ->
     'ok' = meck:expect('kz_amqp_util', 'new_queue'
                       ,fun(?HELD_QUEUE=Queue, _Options) ->
                                ?RUNNER ! {'declared', Queue},
-                               {'error', {'server_initiated_close'
-                                         ,406
-                                         ,<<"PRECONDITION_FAILED - inequivalent arg 'x-message-ttl' for queue '"
-                                            ,Queue/binary, "' in vhost '/'">>
-                                         }};
+                               refused(Queue);
                           (Queue, _Options) -> Queue
                        end
                       ),
@@ -271,6 +267,18 @@ lets_go_of_a_refused_queue(Listener) ->
     ?assertEqual([?NODE_QUEUE, ?SHARED_QUEUE], bound(Next)),
     ?assert(lists:member({'notified', 'true'}, Next)),
     ?assert(gen_listener:is_consuming(Listener)).
+
+%% What `kz_amqp_util:new_queue/2' returns when the broker refuses a
+%% declaration and closes the channel: the exit of the call to the channel,
+%% caught by `kz_amqp_channel' and returned with its call context.
+refused(Queue) ->
+    Text = <<"PRECONDITION_FAILED - inequivalent arg 'x-message-ttl' for queue '"
+             ,Queue/binary, "' in vhost '/'"
+           >>,
+    Declare = {'queue.declare', 0, Queue, 'false', 'false', 'false', 'true', 'false', []},
+    {'error', {{'shutdown', {'server_initiated_close', 406, Text}}
+              ,{'gen_server', 'call', [self(), {'call', Declare, 'none', self()}, 60000]}
+              }}.
 
 %% The process a test runs in is not the one that ran the setup, so each
 %% test takes the runner's name for itself before anything is sent to it.

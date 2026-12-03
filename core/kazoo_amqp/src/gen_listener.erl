@@ -1446,13 +1446,27 @@ start_other_queue(StartProps, QueueProps, Bindings, #state{other_queues=OtherQue
 -spec declare_other_queue(kz_term:proplist()) -> binary().
 declare_other_queue(StartProps) ->
     case declare_queue(StartProps) of
-        {'error', {'server_initiated_close', Code, _Text}=Reason}
-          when Code =:= 403; Code =:= 404; Code =:= 406 ->
-            erlang:error({'queue_refused', props:get_value('queue_name', StartProps, <<>>), Reason});
-        {'error', _}=E ->
-            erlang:error({'badmatch', E});
+        {'error', Error}=E ->
+            case server_close(Error) of
+                {'server_initiated_close', Code, _Text}=Reason
+                  when Code =:= 403; Code =:= 404; Code =:= 406 ->
+                    erlang:error({'queue_refused', props:get_value('queue_name', StartProps, <<>>), Reason});
+                _ ->
+                    erlang:error({'badmatch', E})
+            end;
         Declared -> Declared
     end.
+
+%% The channel's own close, as the error from a declaration carries it.
+%% `kz_amqp_channel' catches the exit of the call to a channel the broker
+%% closes, and returns its reason as it is:
+%% `{{shutdown, {server_initiated_close, Code, Text}}, {gen_server, call, _}}'.
+%% `kz_amqp_util:new_queue/2' unwraps that only from an exit it catches
+%% itself.
+-spec server_close(any()) -> {'server_initiated_close', integer(), binary()} | 'undefined'.
+server_close({'server_initiated_close', _Code, _Text}=Close) -> Close;
+server_close({{'shutdown', {'server_initiated_close', _Code, _Text}=Close}, _Call}) -> Close;
+server_close(_Error) -> 'undefined'.
 
 -spec handle_module_call(any(), kz_term:pid_ref(), state()) -> handle_call_return().
 handle_module_call(Request, From, #state{module=Module
