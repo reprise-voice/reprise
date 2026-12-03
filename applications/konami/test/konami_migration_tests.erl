@@ -15,7 +15,8 @@ migration_test_() ->
 
 setup() ->
     application:ensure_all_started(lager),
-    meck:new(kapps_config, [non_strict, no_link]),
+    %% passthrough so a test can hand a call to the real kapps_config
+    meck:new(kapps_config, [passthrough, non_strict, no_link]),
     meck:expect(kapps_config, get_is_true, fun(_, _, _) -> false end),
     meck:expect(kapps_config, get_integer, fun(_, _, Default) -> Default end),
     meck:expect(kapps_config, get_ne_binary, fun(_, _, Default) -> Default end),
@@ -64,7 +65,8 @@ tests() ->
     ,{"account answers cannot adopt an unrelated call", fun unrelated_answer/0}
     ,{"takeback cancellation sends one immediate reconnect", fun takeback_reconnect_once/0}
     ,{"schema capture defaults cannot override an explicit target", fun schema_transfer_target/0}
-    ,{"invalid target cannot unbridge an active call", fun invalid_transfer_target/0}].
+    ,{"invalid target cannot unbridge an active call", fun invalid_transfer_target/0}
+    ,{"transferor ringback is played only as a tone", {timeout, 30, fun transferor_ringback/0}}].
 
 call() ->
     kapps_call:kvs_store(konami_code_statem
@@ -555,6 +557,125 @@ schema_transfer_target() ->
                  ,[{[{<<"target">>, <<"3101">>}, {<<"captures">>, [<<"no_match">>]}], <<"3101">>}
                   ,{[{<<"target">>, <<"3101">>}, {<<"captures">>, [<<"3102">>]}], <<"3101">>}
                   ,{[{<<"captures">>, [<<"3102">>]}], <<"3102">>}]).
+
+%% Each case is the metaflow's ringback, what system_config/ecallmgr holds,
+%% then the Media-Name of the play command the transferor gets when the target
+%% leg is created. ecallmgr passes a tone_stream:// one through to
+%% FreeSWITCH's playback unchanged. The settings are read by the real
+%% kapps_config from a system_config/ecallmgr document.
+transferor_ringback() ->
+    Tone = <<"tone_stream://%(2000,4000,440,480);loops=-1">>,
+    Custom = <<"tone_stream://%(1000,4000,425);loops=-1">>,
+    Own = <<"tone_stream://%(500,500,600);loops=-1">>,
+    Hold = <<"local_stream://hold">>,
+    %% kapps_config's test build applies crossbar's system_config schemas,
+    %% which are not on konami's path; a production build takes the document
+    %% as stored, as here
+    meck:new(kz_datamgr, [non_strict, no_link]),
+    meck:new(kapps_config_doc, [passthrough, no_link]),
+    meck:expect(kapps_config_doc, config_with_default_node, fun(JObj) -> JObj end),
+    try
+        lists:foreach(fun({Metaflow, Stored, Expected}) ->
+                              ?assertEqual({Metaflow, Stored, Expected}
+                                          ,{Metaflow, Stored, transferor_ringback(Metaflow, Stored)}
+                                          )
+                      end
+                     ,[{undefined, [], Tone}
+                      ,{undefined, [{<<"default_ringback">>, <<"%(1000,4000,425)">>}], Custom}
+                      ,{undefined, [{<<"default_transfer_ringback">>, <<"%(1000,4000,425)">>}], Custom}
+                      ,{undefined, [{<<"default_transfer_ringback">>, <<"tone_stream://%(1000,4000,425)">>}], Custom}
+                      ,{undefined
+                       ,[{<<"default_transfer_ringback">>, <<>>}
+                        ,{<<"default_ringback">>, <<"%(1000,4000,425)">>}
+                        ]
+                       ,Custom}
+                      ,{undefined, [{<<"default_transfer_ringback">>, <<>>}], Tone}
+                      ,{undefined, [{<<"default_transfer_ringback">>, Hold}], Tone}
+                      ,{undefined
+                       ,[{<<"default_transfer_ringback">>, Hold}
+                        ,{<<"default_ringback">>, <<"%(1000,4000,425)">>}
+                        ]
+                       ,Custom}
+                      ,{undefined
+                       ,[{<<"default_transfer_ringback">>, Hold}
+                        ,{<<"default_ringback">>, Hold}
+                        ]
+                       ,Tone}
+                      ,{undefined, [{<<"default_transfer_ringback">>, <<"/var/media/ring.wav">>}], Tone}
+                      ,{undefined, [{<<"default_transfer_ringback">>, <<"{loops=-1}/var/media/ring.wav">>}], Tone}
+                      ,{undefined, [{<<"default_transfer_ringback">>, <<"https://media.invalid/ring.mp3">>}], Tone}
+                      ,{<<"%(500,500,600)">>, [{<<"default_transfer_ringback">>, <<"%(1000,4000,425)">>}], Own}
+                      ,{<<"tone_stream://%(500,500,600)">>, [], Own}
+                      ,{Hold, [{<<"default_transfer_ringback">>, <<"%(1000,4000,425)">>}], Custom}
+                      ,{Hold, [], Tone}
+                      ])
+    after
+        meck:unload([kapps_config_doc, kz_datamgr]),
+        meck:expect(kapps_config, get_ne_binary, fun(_, _) -> undefined end)
+    end.
+
+transferor_ringback(Metaflow, Stored) ->
+    Doc = kz_json:from_list([{<<"_id">>, <<"ecallmgr">>}
+                            ,{<<"default">>, kz_json:from_list(Stored)}
+                            ]),
+    Open = fun(<<"system_config">>, <<"ecallmgr">>) -> {ok, Doc};
+              (_, _) -> {error, not_found}
+           end,
+    meck:expect(kz_datamgr, open_cache_doc, fun(Db, Id, _Options) -> Open(Db, Id) end),
+    meck:expect(kz_datamgr, open_doc, Open),
+    meck:expect(kapps_config, get_ne_binary
+               ,fun(<<"ecallmgr">> = Category, Key) -> meck:passthrough([Category, Key]);
+                   (_, _) -> undefined
+                end),
+    Parent = self(),
+    C = kapps_call:set_custom_publish_function(fun(Cmd, _) ->
+                                                       Parent ! {ringback_command, Cmd},
+                                                       ok
+                                               end
+                                              ,kapps_call:set_other_leg_call_id(<<"peer">>, call())),
+    Data = kz_json:from_list([{<<"dtmf_leg">>, <<"original">>}
+                             ,{<<"target">>, <<"3101">>}
+                             ,{<<"ringback">>, Metaflow}
+                             ]),
+    P = proc_lib:spawn(fun() -> konami_transfer:handle(Data, C) end),
+    R = monitor(process, P),
+    Ringback = try
+                   {pre_originate, S} = sys:get_state(P),
+                   value(konami_transfer, ringback, S)
+               after
+                   stop(P, R)
+               end,
+    flush_ringback_commands(),
+    {P2, R2} = start(konami_transfer
+                    ,attended_wait
+                    ,state(konami_transfer
+                          ,[{call, C}
+                           ,{target_a_leg, <<"target-a">>}
+                           ,{transferor, <<"original">>}
+                           ,{transferee, <<"peer">>}
+                           ,{ringback, Ringback}
+                           ])),
+    try
+        gen_statem:cast(P2, {event, <<"target-a">>, <<"CHANNEL_CREATE">>, kz_json:new()}),
+        _ = sys:get_state(P2),
+        receive
+            {ringback_command, Cmd} ->
+                ?assertEqual(<<"play">>, props:get_value(<<"Application-Name">>, Cmd)),
+                ?assertEqual(<<"original">>, props:get_value(<<"Call-ID">>, Cmd)),
+                props:get_value(<<"Media-Name">>, Cmd)
+        after 1000 ->
+                error(missing_transferor_ringback)
+        end
+    after
+        stop(P2, R2)
+    end.
+
+flush_ringback_commands() ->
+    receive
+        {ringback_command, _} -> flush_ringback_commands()
+    after 0 ->
+            ok
+    end.
 
 invalid_transfer_target() ->
     Parent = self(),

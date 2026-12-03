@@ -18,7 +18,10 @@
         ]).
 
 -ifdef(TEST).
--export([default_ringback_exports/2]).
+-export([default_ringback_exports/3
+        ,handle_ringback/5
+        ,ringback_exports/3
+        ]).
 -endif.
 
 -include("ecallmgr.hrl").
@@ -144,17 +147,29 @@ unbridge_leg(JObj) ->
 %%------------------------------------------------------------------------------
 -spec handle_ringback(kz_term:proplist(), atom(), kz_term:ne_binary(), channel(), kz_json:object()) ->
           kz_term:proplist().
-handle_ringback(DP, _Node, UUID, _Channel, JObj) ->
-    Args = ecallmgr_util:fs_args_to_binary(ringback_exports(UUID, JObj)),
+handle_ringback(DP, _Node, UUID, Channel, JObj) ->
+    RouteSet = route_set_ringback(ecallmgr_fs_channel:channel_ccvs(Channel)),
+    Args = ecallmgr_util:fs_args_to_binary(ringback_exports(UUID, RouteSet, JObj)),
     [{"application", <<"kz_export ", Args/binary>>} | DP].
+
+%% Which of ringback and transfer_ringback the route response set on the
+%% channel from a ringback of the call's own (ecallmgr_fs_xml:route_resp_ccvs/1).
+%% The channel record has them once FreeSWITCH reports the route's channel
+%% vars; a bridge that comes first sees none and sets the defaults as before.
+-spec route_set_ringback(kz_term:proplist()) -> kz_term:ne_binaries().
+route_set_ringback(CCVs) ->
+    [Var || {_Key, CCV, Var} <- ?ROUTE_RINGBACK_CCVS,
+            kz_term:is_true(props:get_value(CCV, CCVs))
+    ].
 
 %% A bridge's own ringback is played to its caller answered or not
 %% (`ringback' sets `transfer_ringback' too). Without one, a caller already
-%% answered hears default_transfer_ringback, and a caller not answered yet
-%% hears a ringback only when default_ringback is set: playing it pre-answers
-%% the caller and settles its codec before the callee answers.
--spec ringback_exports(kz_term:ne_binary(), kz_json:object()) -> [binary()].
-ringback_exports(UUID, JObj) ->
+%% answered hears the route's Transfer-Media, else default_transfer_ringback,
+%% and a caller not answered yet hears the route's Ringback-Media, else
+%% default_ringback when that is set: playing it pre-answers the caller and
+%% settles its codec before the callee answers.
+-spec ringback_exports(kz_term:ne_binary(), kz_term:ne_binaries(), kz_json:object()) -> [binary()].
+ringback_exports(UUID, RouteSet, JObj) ->
     case kz_json:get_first_defined([<<"Ringback">>
                                    ,[<<"Custom-Channel-Vars">>, <<"Ringback">>]
                                    ]
@@ -164,6 +179,7 @@ ringback_exports(UUID, JObj) ->
         'undefined' ->
             default_ringback_exports(ecallmgr_util:default_ringback()
                                     ,ecallmgr_util:default_transfer_ringback()
+                                    ,RouteSet
                                     );
         Media ->
             Stream = ecallmgr_util:media_path(Media, 'extant', UUID, JObj),
@@ -171,13 +187,19 @@ ringback_exports(UUID, JObj) ->
             ecallmgr_util:process_fs_kv(UUID, [{<<"ringback">>, Stream}], 'export')
     end.
 
--spec default_ringback_exports(kz_term:api_ne_binary(), kz_term:ne_binary()) -> [binary()].
-default_ringback_exports('undefined', Transfer) ->
-    [<<"transfer_ringback=", Transfer/binary>>];
-default_ringback_exports(Ringback, Transfer) ->
-    [<<"ringback=", Ringback/binary>>
-    ,<<"transfer_ringback=", Transfer/binary>>
+%% A default the route has set the variable over is still exported to the
+%% legs the bridge creates, as before, but with nolocal: so that the caller
+%% keeps the route's ringback.
+-spec default_ringback_exports(kz_term:api_ne_binary(), kz_term:ne_binary(), kz_term:ne_binaries()) -> [binary()].
+default_ringback_exports(Ringback, Transfer, RouteSet) ->
+    [default_ringback_export(Var, Value, lists:member(Var, RouteSet))
+     || {Var, Value} <- [{<<"ringback">>, Ringback}, {<<"transfer_ringback">>, Transfer}],
+        Value =/= 'undefined'
     ].
+
+-spec default_ringback_export(kz_term:ne_binary(), kz_term:ne_binary(), boolean()) -> binary().
+default_ringback_export(Var, Value, 'true') -> <<"nolocal:", Var/binary, "=", Value/binary>>;
+default_ringback_export(Var, Value, 'false') -> <<Var/binary, "=", Value/binary>>.
 
 -spec maybe_early_media(kz_term:proplist(), atom(), kz_term:ne_binary(), channel(), kz_json:object()) -> kz_term:proplist().
 maybe_early_media(DP, _Node, _UUID, _Channel, JObj) ->

@@ -94,10 +94,13 @@
 -define(DEFAULT_TARGET_TIMEOUT,
         kapps_config:get_integer(?CONFIG_CAT, [<<"transfer">>, <<"default_target_timeout_ms">>], 20 * ?MILLISECONDS_IN_SECOND)).
 
-%% The transferor has been answered, so it hears ecallmgr's transfer ringback:
-%% default_transfer_ringback, else default_ringback, else the tone. Neither is
-%% read with a default, which kapps_config would store: a stored
-%% default_ringback would pre-answer every caller not answered yet
+%% The transferor has been answered, so without a ringback of the metaflow's
+%% own it hears ecallmgr's transfer ringback: default_transfer_ringback, else
+%% default_ringback, else the tone. Konami plays it as a tone_stream, so one
+%% that is a file or stream (local_stream://hold, a URL, a path), which
+%% FreeSWITCH plays for ecallmgr, is passed over (transferor_ringback/1).
+%% Neither setting is read with a default, which kapps_config would store: a
+%% stored default_ringback would pre-answer every caller not answered yet
 %% (applications/ecallmgr/doc/ringback.md).
 -define(DEFAULT_TRANSFER_RINGBACK, <<"%(2000,4000,440,480)">>).
 
@@ -148,7 +151,7 @@ handle(Data, Call) ->
                                     ,transferee = Transferee
                                     ,call = kapps_call:set_controller_queue(konami_event_listener:queue_name(), Call)
                                     ,takeback_dtmf = kz_json:get_value(<<"takeback_dtmf">>, Data, ?DEFAULT_TAKEBACK_DTMF)
-                                    ,ringback = to_tonestream(kz_json:get_value(<<"ringback">>, Data, default_ringback()))
+                                    ,ringback = to_tonestream(transferor_ringback(Data))
                                     ,moh = find_moh(Data, Call)
                                     ,extension = Extension
                                     }
@@ -1427,21 +1430,46 @@ hangup_target(Call) ->
     ?WSD_NOTE(kapps_call:call_id(Call), 'right', <<"hangup sent">>),
     kapps_call_command:hangup(Call).
 
--spec to_tonestream(kz_term:api_binary()) -> kz_term:api_binary().
-to_tonestream('undefined') -> 'undefined';
+-spec to_tonestream(kz_term:ne_binary()) -> kz_term:ne_binary().
 to_tonestream(<<"tone_stream://", _/binary>> = TS) -> <<TS/binary, ";loops=-1">>;
 to_tonestream(Ringback) -> <<"tone_stream://", Ringback/binary, ";loops=-1">>.
 
--spec default_ringback() -> kz_term:ne_binary().
-default_ringback() ->
-    case kapps_config:get_ne_binary(<<"ecallmgr">>, <<"default_transfer_ringback">>) of
-        'undefined' ->
-            case kapps_config:get_ne_binary(<<"ecallmgr">>, <<"default_ringback">>) of
-                'undefined' -> ?DEFAULT_TRANSFER_RINGBACK;
-                Ringback -> Ringback
-            end;
-        Ringback -> Ringback
+%% The metaflow's own ringback, else ecallmgr's default_transfer_ringback,
+%% else its default_ringback, else the tone: the first of them that is a tone.
+-spec transferor_ringback(kz_json:object()) -> kz_term:ne_binary().
+transferor_ringback(Data) ->
+    first_tone([{<<"metaflow">>, <<"ringback">>, fun() -> kz_json:get_ne_binary_value(<<"ringback">>, Data) end}
+               | [{<<"ecallmgr">>, Key, fun() -> kapps_config:get_ne_binary(<<"ecallmgr">>, Key) end}
+                  || Key <- [<<"default_transfer_ringback">>, <<"default_ringback">>]
+                 ]
+               ]).
+
+-spec first_tone([{kz_term:ne_binary(), kz_term:ne_binary(), fun(() -> kz_term:api_ne_binary())}]) ->
+          kz_term:ne_binary().
+first_tone([]) -> ?DEFAULT_TRANSFER_RINGBACK;
+first_tone([{Source, Key, Get} | Rest]) ->
+    case Get() of
+        'undefined' -> first_tone(Rest);
+        Ringback ->
+            case is_tone(Ringback) of
+                'true' -> Ringback;
+                'false' ->
+                    %% the value itself may be a URL with credentials in it
+                    lager:debug("~s ~s is not a tone, passing it over", [Source, Key]),
+                    first_tone(Rest)
+            end
     end.
+
+%% FreeSWITCH plays a ringback as a file when it starts with / or has a scheme,
+%% after any {var=value} blocks (switch_is_file_path/1); anything else is
+%% TGML. Only TGML, bare or as a tone_stream URI, survives to_tonestream/1,
+%% and TGML never starts with {. A ${variable} is taken as a tone: what it
+%% expands to is FreeSWITCH's to know.
+-spec is_tone(kz_term:ne_binary()) -> boolean().
+is_tone(<<"tone_stream://", _/binary>>) -> 'true';
+is_tone(<<"/", _/binary>>) -> 'false';
+is_tone(<<"{", _/binary>>) -> 'false';
+is_tone(Ringback) -> 'nomatch' =:= binary:match(Ringback, <<"://">>).
 
 -spec maybe_start_transferor_ringback(kapps_call:call(), kz_term:ne_binary(), kz_term:api_binary()) -> 'ok'.
 maybe_start_transferor_ringback(_Call, _Transferor, 'undefined') -> 'ok';

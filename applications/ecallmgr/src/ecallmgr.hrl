@@ -39,6 +39,13 @@
 %% unless default_transfer_ringback or default_ringback says otherwise.
 -define(DEFAULT_TRANSFER_RINGBACK, <<"%(2000,4000,440,480)">>).
 
+%% Custom channel vars a route response sets when it gives the call a
+%% ringback of its own (Ringback-Media, Transfer-Media), so that a bridge does
+%% not set default_ringback or default_transfer_ringback over it.
+-define(ROUTE_RINGBACK_CCVS, [{<<"Ringback-Media">>, <<"Route-Ringback">>, <<"ringback">>}
+                             ,{<<"Transfer-Media">>, <<"Route-Transfer-Ringback">>, <<"transfer_ringback">>}
+                             ]).
+
 -define(DEFAULT_SAMPLE_RATE, kapps_config:get_integer(?APP_NAME, <<"record_sample_rate">>, 8000)).
 -define(DEFAULT_STEREO_SAMPLE_RATE, kapps_config:get_integer(?APP_NAME, <<"record_stereo_sample_rate">>, 16000)).
 
