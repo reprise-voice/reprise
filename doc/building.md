@@ -108,6 +108,7 @@ docker/build.sh                                   # reprise freeswitch kamailio 
 docker/build.sh reprise                           # one image
 REGISTRY=ghcr.io/example TAG=5.4.1 docker/build.sh
 bash docker/test-security.sh                      # checks the built images
+docker/kamailio/test/dispatcher-sync.sh           # Kamailio's dispatcher sync, in the image
 ```
 
 `docker/build.sh` tags images `$REGISTRY/reprise[-<image>]:$TAG` (defaults:
