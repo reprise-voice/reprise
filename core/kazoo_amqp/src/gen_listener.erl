@@ -1368,22 +1368,25 @@ add_other_queue(<<>>, QueueProps, Bindings, #state{other_queues=OtherQueues, aut
     _ = [create_binding(Type, BindProps, Q) || {Type, BindProps} <- Bindings],
     {Q, State#state{other_queues=[{Q, {Bindings, QueueProps}}|OtherQueues]}};
 add_other_queue(QueueName, QueueProps, Bindings, #state{other_queues=OtherQueues, auto_ack=AutoAck}=State) ->
-    {'ok', Q} = start_amqp([{'queue_name', QueueName} | QueueProps], AutoAck),
-    gen_server:cast(self(), {?MODULE, {'created_queue', Q}}),
-    _ = [create_binding(Type, BindProps, Q) || {Type, BindProps} <- Bindings],
     case props:get_value(QueueName, OtherQueues) of
         'undefined' ->
+            {'ok', Q} = start_amqp([{'queue_name', QueueName} | QueueProps], AutoAck),
+            gen_server:cast(self(), {?MODULE, {'created_queue', Q}}),
+            _ = [create_binding(Type, BindProps, Q) || {Type, BindProps} <- Bindings],
             {Q, State#state{other_queues=[{Q, {Bindings, QueueProps}}|OtherQueues]}};
-        {OldBindings, _OldQueueProps} ->
-            %% Asked for again. What is kept for a queue is `{Bindings,
-            %% QueueProps}', and its bindings stay a list with each binding
-            %% once: the next channel to replace a lost one is set up from
-            %% it, and a module that adds a queue on hearing of the one
-            %% before it asks again on every such channel.
-            AllBindings = Bindings ++ (OldBindings -- Bindings),
-            {Q, State#state{other_queues=[{Q, {AllBindings, QueueProps}}
-                                         | props:delete(QueueName, OtherQueues)
-                                         ]}}
+        {OldBindings, OldQueueProps} ->
+            %% Asked for again. The queue is there and consumed, so it is
+            %% not declared or consumed a second time, and the module is
+            %% not told of it again: every consumer takes a turn at a
+            %% queue, and a module that adds a queue on hearing of the one
+            %% before it asks again, on every channel that replaces a lost
+            %% one, for queues just restored from this list. Only a binding
+            %% the queue lacks is made. The bindings kept stay a list with
+            %% each binding once, because that channel is set up from them.
+            NewBindings = Bindings -- OldBindings,
+            _ = [create_binding(Type, BindProps, QueueName) || {Type, BindProps} <- NewBindings],
+            Kept = {QueueName, {OldBindings ++ NewBindings, OldQueueProps}},
+            {QueueName, State#state{other_queues=lists:keystore(QueueName, 1, OtherQueues, Kept)}}
     end.
 
 -spec handle_module_call(any(), kz_term:pid_ref(), state()) -> handle_call_return().

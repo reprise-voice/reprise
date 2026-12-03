@@ -9,7 +9,10 @@
 %%% the shared queue on hearing of the node queue -- therefore asks, on
 %%% every such channel, for queues the listener has just restored. The
 %%% bindings kept for a queue asked for again must stay a list of what was
-%%% asked for, because the next channel is set up from them.
+%%% asked for, because the next channel is set up from them. And the queue
+%%% is consumed once however often it is asked for: every consumer takes a
+%%% turn at a shared queue, so a listener holding three would be handed
+%%% three times the share of one holding one.
 %%%
 %%% No broker: the channel and the util calls that would reach it are
 %%% mocked, and this module is the listener's own callback module.
@@ -44,6 +47,7 @@
                       ]).
 -define(NODE_BINDINGS, [{'conf', [{'doc_type', <<"node">>}]}]).
 -define(SHARED_BINDINGS, [{'conf', [{'doc_type', <<"shared">>}]}]).
+-define(LATER_BINDING, {'conf', [{'doc_type', <<"later">>}]}).
 
 other_queues_test_() ->
     {'foreach'
@@ -64,6 +68,16 @@ other_queues_test_() ->
               ,fun() -> binds_the_same_every_time(Listener) end
               }
       end
+     ,fun(Listener) ->
+              {"a queue asked for again is consumed once"
+              ,fun() -> consumes_each_queue_once(Listener) end
+              }
+      end
+     ,fun(Listener) ->
+              {"a queue asked for again with a binding it lacked gets that binding, and keeps it"
+              ,fun() -> adds_a_later_binding(Listener) end
+              }
+      end
      ]
     }.
 
@@ -79,7 +93,9 @@ start() ->
     'ok' = meck:new('kz_amqp_util', ['passthrough']),
     'ok' = meck:expect('kz_amqp_util', 'new_queue', fun(Queue, _Options) -> Queue end),
     'ok' = meck:expect('kz_amqp_util', 'basic_qos', fun(_Prefetch) -> 'ok' end),
-    'ok' = meck:expect('kz_amqp_util', 'basic_consume', fun(_Queue, _Options) -> 'ok' end),
+    'ok' = meck:expect('kz_amqp_util', 'basic_consume'
+                      ,fun(Queue, _Options) -> ?RUNNER ! {'consumed', Queue}, 'ok' end
+                      ),
     'ok' = meck:expect('kz_amqp_util', 'configuration_exchange', fun() -> 'ok' end),
     'ok' = meck:expect('kz_amqp_util', 'bind_q_to_configuration'
                       ,fun(Queue, _RoutingKey) -> ?RUNNER ! {'bound', Queue}, 'ok' end
@@ -129,9 +145,30 @@ binds_the_same_every_time(Listener) ->
     Second = bound(replace_channel(Listener)),
     Third = bound(replace_channel(Listener)),
 
-    ?assertEqual([?NODE_QUEUE, ?SHARED_QUEUE], lists:usort(First)),
+    ?assertEqual([?NODE_QUEUE, ?SHARED_QUEUE], First),
     ?assertEqual(First, Second),
     ?assertEqual(First, Third).
+
+consumes_each_queue_once(Listener) ->
+    be_the_runner(),
+    Listener ! {'kz_amqp_assignment', {'new_channel', 'false', self()}},
+    OnTheFirst = consumed(heard(Listener)),
+    OnTheNext = consumed(replace_channel(Listener)),
+
+    ?assertEqual(lists:sort([?OWN_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE]), OnTheFirst),
+    ?assertEqual(OnTheFirst, OnTheNext).
+
+adds_a_later_binding(Listener) ->
+    be_the_runner(),
+    first_channel(Listener),
+
+    {'ok', ?NODE_QUEUE} = gen_listener:add_queue(Listener, ?NODE_QUEUE, ?QUEUE_PARAMS, ?LATER_BINDING),
+    Heard = heard(Listener),
+    ?assertEqual([?NODE_QUEUE], bound(Heard)),
+    ?assertEqual([], consumed(Heard)),
+    ?assertEqual(?NODE_BINDINGS ++ [?LATER_BINDING], kept_bindings(Listener, ?NODE_QUEUE)),
+
+    ?assertEqual([?NODE_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE], bound(replace_channel(Listener))).
 
 %% The process a test runs in is not the one that ran the setup, so each
 %% test takes the runner's name for itself before anything is sent to it.
@@ -166,6 +203,8 @@ mailbox() ->
     end.
 
 bound(Heard) -> lists:sort([Queue || {'bound', Queue} <- Heard]).
+
+consumed(Heard) -> lists:sort([Queue || {'consumed', Queue} <- Heard]).
 
 %% The bindings the listener keeps for one of its extra queues, found in its
 %% state as the entry `{Queue, {Bindings, QueueParams}}' rather than by where
