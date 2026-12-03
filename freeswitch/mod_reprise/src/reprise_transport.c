@@ -97,6 +97,7 @@ typedef struct {
 	switch_time_t fetch_deadline; /* the outstanding request is given up then */
 	switch_time_t fetch_retry_at; /* 0, or when the next request goes out */
 	uint32_t fetch_unanswered;    /* requests given up since the last reply */
+	int fetch_refetch;            /* the outstanding request is a refetch someone asked for */
 	char late_uuid[SWITCH_UUID_FORMATTED_LENGTH + 1]; /* the last one given up: a late reply still counts */
 } reprise_conn_t;
 
@@ -140,6 +141,7 @@ static void reprise_conn_close(reprise_conn_t *conn)
 	conn->fetch_deadline = 0;
 	conn->fetch_retry_at = 0;
 	conn->fetch_unanswered = 0;
+	conn->fetch_refetch = 0;
 
 	switch_mutex_lock(reprise_globals.mutex);
 	reprise_globals.phase = REPRISE_DISCONNECTED;
@@ -262,8 +264,10 @@ static switch_status_t reprise_publish_json_mandatory(reprise_conn_t *conn, cons
 
 /* fetch our own kazoo.conf over AMQP: publish a configuration fetch for
  * com.kazoo.conf; the reply arrives on the targeted reply queue as
- * text/xml with message_id echoing Fetch-UUID */
-static switch_status_t reprise_config_fetch_request(reprise_conn_t *conn)
+ * text/xml with message_id echoing Fetch-UUID. refetch: someone asked for
+ * it (`reprise refetch`, the `config` command), so no reply to a request
+ * sent before it answers it. */
+static switch_status_t reprise_config_fetch_request(reprise_conn_t *conn, int refetch)
 {
 	cJSON *json = cJSON_CreateObject();
 	char routing_key[512];
@@ -300,6 +304,7 @@ static switch_status_t reprise_config_fetch_request(reprise_conn_t *conn)
 	if (status == SWITCH_STATUS_SUCCESS) {
 		conn->fetch_deadline = switch_micro_time_now() + (switch_time_t) reprise_globals.fetch_timeout_ms * 1000;
 		conn->fetch_retry_at = 0;
+		conn->fetch_refetch = refetch;
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
 						  "Requested kazoo.conf (fetch %s)\n", conn->fetch_uuid);
 	} else {
@@ -367,7 +372,7 @@ static void reprise_config_fetch_service(reprise_conn_t *conn)
 	asked = reprise_globals.refetch_requested;
 	if (!asked && !(conn->fetch_retry_at && now >= conn->fetch_retry_at)) return;
 	reprise_globals.refetch_requested = 0;
-	if (reprise_config_fetch_request(conn) != SWITCH_STATUS_SUCCESS && asked) {
+	if (reprise_config_fetch_request(conn, asked) != SWITCH_STATUS_SUCCESS && asked) {
 		reprise_globals.refetch_requested = 1;
 	}
 }
@@ -514,10 +519,13 @@ static void reprise_handle_delivery(reprise_conn_t *conn, amqp_envelope_t *envel
 			}
 			conn->fetch_retry_at = 0;
 			conn->fetch_unanswered = 0;
-			if (!current) {
-				/* a late reply, and the request outstanding was sent after
-				 * it, so may carry a newer document: its reply is taken
-				 * too if it comes, with no deadline and nothing asked again */
+			if (!current && !conn->fetch_refetch) {
+				/* a late reply, and the request outstanding, a retry of
+				 * it, was sent after it, so may carry a newer document: its
+				 * reply is taken too if it comes, with no deadline and
+				 * nothing asked again. A refetch outstanding keeps its
+				 * deadline: it was asked for after the late reply's
+				 * request went out, and that reply does not answer it. */
 				switch_copy_string(conn->late_uuid, conn->fetch_uuid, sizeof(conn->late_uuid));
 				conn->fetch_uuid[0] = '\0';
 			}
@@ -528,8 +536,8 @@ static void reprise_handle_delivery(reprise_conn_t *conn, amqp_envelope_t *envel
 			 * The configuration in service stays. */
 			reprise_config_fetch_retry(conn, uuid, why, SWITCH_LOG_ERROR);
 		} else {
-			/* a reply to a request given up, rejected: the request sent
-			 * after it, or the retry already planned, asks again */
+			/* rejected, while a request is outstanding or a retry is
+			 * planned: that one asks again */
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "kazoo.conf fetch %s %s\n", uuid, why);
 		}
 		return;
@@ -601,6 +609,7 @@ static int reprise_consume_once(reprise_conn_t *conn)
 				 * (its header and body frames) off the connection. */
 				amqp_basic_return_t *returned = (amqp_basic_return_t *) frame.payload.method.decoded;
 				int ours = returned && reprise_fetch_key_is(returned->routing_key, conn->fetch_uuid);
+				int late = returned && !ours && reprise_fetch_key_is(returned->routing_key, conn->late_uuid);
 				char why[160];
 
 				switch_snprintf(why, sizeof(why), "was returned unroutable (%u %.*s: no ecallmgr fetch queue bound)",
@@ -612,6 +621,13 @@ static int reprise_consume_once(reprise_conn_t *conn)
 				}
 				if (ours) {
 					reprise_config_fetch_give_up(conn, why);
+				} else if (late) {
+					/* one given up, whose retry is planned or outstanding,
+					 * or the retry a late reply left waiting, whose late
+					 * reply is in service: none asks again */
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "kazoo.conf fetch %s %s; no longer waiting for it\n",
+									  conn->late_uuid, why);
+					conn->late_uuid[0] = '\0';
 				} else {
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "A message the transport published %s\n", why);
 				}
@@ -649,7 +665,7 @@ static void *SWITCH_THREAD_FUNC reprise_transport_thread(switch_thread_t *thread
 		if (!conn.state) {
 			if (reprise_conn_open(&conn) != SWITCH_STATUS_SUCCESS
 				|| reprise_reply_queue_setup(&conn) != SWITCH_STATUS_SUCCESS
-				|| reprise_config_fetch_request(&conn) != SWITCH_STATUS_SUCCESS) {
+				|| reprise_config_fetch_request(&conn, 0) != SWITCH_STATUS_SUCCESS) {
 				reprise_conn_close(&conn);
 				switch_mutex_lock(reprise_globals.mutex);
 				reprise_globals.reconnects++;

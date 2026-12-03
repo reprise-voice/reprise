@@ -202,7 +202,8 @@ queue is administrative access.
   for (just after a broker restart) comes back as `basic.return` and is
   asked again, as is one unanswered within `fetch-timeout-ms`. A reply
   to a request given up still counts, and so does the reply to a request
-  sent after it; if that reply is rejected, it is asked again
+  sent after it; if that reply is rejected, it is asked again. A refetch
+  is not answered by a late reply to a request sent before it
 - kz_nodes advertise `Expires` is milliseconds; the freeswitch kapp's
   `Startup` is unix seconds; `Modules.loaded` claims `mod_sofia` so the
   monitor skips its node-start batch
