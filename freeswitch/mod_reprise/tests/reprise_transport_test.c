@@ -22,12 +22,13 @@
 
 /* what the broker does with each kazoo.conf request, in order; requests
  * past the script are answered at once. FAKE_REJECT answers with a
- * document that does not parse; FAKE_RETURN_STALL returns the request but
- * never sends the returned message's content. */
-typedef enum { FAKE_ANSWER = 0, FAKE_DROP, FAKE_RETURN, FAKE_RETURN_STALL, FAKE_REJECT } fake_action_t;
+ * document that does not parse, FAKE_OVERSIZE with one over the size cap;
+ * FAKE_RETURN_STALL returns the request but never sends the returned
+ * message's content. */
+typedef enum { FAKE_ANSWER = 0, FAKE_DROP, FAKE_RETURN, FAKE_RETURN_STALL, FAKE_REJECT, FAKE_OVERSIZE } fake_action_t;
 typedef struct {
 	fake_action_t action;
-	int delay_ms; /* FAKE_ANSWER, FAKE_REJECT: the reply arrives this much later */
+	int delay_ms; /* FAKE_ANSWER, FAKE_REJECT, FAKE_OVERSIZE: the reply arrives this much later */
 } fake_step_t;
 
 typedef struct {
@@ -47,6 +48,7 @@ static struct {
 	int returning_frames;      /* its frames still to read: method, header, body */
 	char *document;
 	int warnings; /* WARNING lines about the kazoo.conf fetch */
+	int late_returns; /* INFO lines: a request a late reply left waiting came back unroutable */
 } fake;
 
 static char fake_connection, fake_socket;
@@ -174,7 +176,12 @@ static amqp_rpc_reply_t fake_consume_message(amqp_connection_state_t state, amqp
 	envelope->routing_key = amqp_bytes_malloc_dup(amqp_cstring_bytes(FAKE_REPLY_QUEUE));
 	envelope->message.properties._flags = AMQP_BASIC_MESSAGE_ID_FLAG;
 	envelope->message.properties.message_id = amqp_bytes_malloc_dup(amqp_cstring_bytes(delivery.uuid));
-	envelope->message.body = amqp_bytes_malloc_dup(amqp_cstring_bytes(delivery.action == FAKE_REJECT ? "this is not a kazoo.conf" : fake.document));
+	if (delivery.action == FAKE_OVERSIZE) {
+		envelope->message.body = amqp_bytes_malloc(REPRISE_MAX_CONFIG_BYTES + 1);
+		memset(envelope->message.body.bytes, ' ', envelope->message.body.len);
+	} else {
+		envelope->message.body = amqp_bytes_malloc_dup(amqp_cstring_bytes(delivery.action == FAKE_REJECT ? "this is not a kazoo.conf" : fake.document));
+	}
 	return fake_normal();
 }
 
@@ -254,12 +261,17 @@ static void fake_apply_variables(reprise_config_t *config) {}
 #define reprise_config_apply_variables fake_apply_variables
 #include "../src/reprise_transport.c"
 
-/* counts the WARNINGs; the core's console logger prints everything */
+/* counts the WARNINGs, and the returns of requests no longer waited on;
+ * the core's console logger prints everything */
 static switch_status_t transport_log(const switch_log_node_t *node, switch_log_level_t level)
 {
 	if (level == SWITCH_LOG_WARNING && strstr(node->data, "kazoo.conf")) {
 		switch_mutex_lock(fake.mutex);
 		fake.warnings++;
+		switch_mutex_unlock(fake.mutex);
+	} else if (level == SWITCH_LOG_INFO && strstr(node->data, "kazoo.conf") && strstr(node->data, "no longer waiting")) {
+		switch_mutex_lock(fake.mutex);
+		fake.late_returns++;
 		switch_mutex_unlock(fake.mutex);
 	}
 	return SWITCH_STATUS_SUCCESS;
@@ -294,7 +306,10 @@ static int wait_until(int (*cond)(void), int ms)
 }
 
 static int requests_at_least_2(void) { return fake_count(&fake.requests) >= 2; }
+static int requests_at_least_3(void) { return fake_count(&fake.requests) >= 3; }
 static int fetched_twice(void) { return reprise_globals.config_fetches >= 2; }
+static int fetched_three_times(void) { return reprise_globals.config_fetches >= 3; }
+static int late_returned(void) { return fake_count(&fake.late_returns) >= 1; }
 
 /* a transport thread on a fresh connection, with this script */
 static void transport_run(const fake_step_t *script, int steps, uint32_t fetch_timeout_ms, uint32_t retry_ms)
@@ -429,6 +444,54 @@ FST_TEST_BEGIN(rejected_reply_is_asked_again)
 }
 FST_TEST_END()
 
+/* A late reply configures the module, and the request sent after it is
+ * waited on with no deadline. When that one's reply is rejected, as not
+ * parsing or as over the size cap, nothing else is outstanding or planned,
+ * so it is asked again after the backoff, while the late reply's
+ * configuration stays in service. Timing as in
+ * late_reply_and_the_newer_one_count: the first reply comes at 1.5 s, the
+ * rejected one at 2.55 s, and the third request goes out at 2.6 s and is
+ * answered half a second later. */
+FST_TEST_BEGIN(late_reply_then_newer_rejected_is_asked_again)
+{
+	const fake_action_t rejections[] = {FAKE_REJECT, FAKE_OVERSIZE};
+	size_t i;
+
+	for (i = 0; i < sizeof(rejections) / sizeof(rejections[0]); i++) {
+		const fake_step_t script[] = {{FAKE_ANSWER, 1500}, {rejections[i], 1500}, {FAKE_ANSWER, 500}};
+		reprise_config_t *late_config;
+		int fetches, unchanged;
+
+		transport_run(script, 3, 1000, 50);
+		fst_check(wait_until(configured, 4000));
+		switch_mutex_lock(reprise_globals.mutex);
+		late_config = reprise_globals.config;
+		switch_mutex_unlock(reprise_globals.mutex);
+		fst_check(late_config != NULL);
+
+		fst_check(wait_until(requests_at_least_3, 4000));
+		switch_mutex_lock(reprise_globals.mutex);
+		fetches = reprise_globals.config_fetches;
+		unchanged = reprise_globals.config == late_config;
+		switch_mutex_unlock(reprise_globals.mutex);
+		fst_check_int_equals(fetches, 1);
+		fst_check(unchanged);
+		fst_check(configured());
+
+		fst_check(wait_until(fetched_twice, 3000));
+		switch_yield(300000);
+		transport_stop();
+		fst_check_int_equals(fake.requests, 3);
+		fst_check_int_equals(reprise_globals.config_fetches, 2);
+		fst_check_int_equals(reprise_globals.config_unanswered, 1);
+		fst_check_int_equals(reprise_globals.reconnects, 0);
+		fst_check_int_equals(workers_starts, 1);
+		fst_check_int_equals(workers_restarts, 0);
+		fst_check_int_equals(fake.warnings, 1);
+	}
+}
+FST_TEST_END()
+
 /* A returned message whose content never follows does not hold the
  * transport thread: it reconnects, and the request on the new connection
  * is answered. */
@@ -467,6 +530,58 @@ FST_TEST_BEGIN(refetch_while_outstanding)
 	fst_check_int_equals(reprise_globals.config_unanswered, 1);
 	fst_check(!reprise_globals.refetch_requested);
 	fst_check_int_equals(reprise_globals.reconnects, 0);
+}
+FST_TEST_END()
+
+/* A refetch is not answered by a late reply to a request sent before it was
+ * asked for. The refetch keeps its deadline, so when the broker drops it,
+ * or returns it unroutable after the late reply came, it is given up and
+ * asked again. The second request is answered 1.5 s late: it is given up
+ * at 1 s and the refetch goes out at once; the late reply comes at 1.5 s,
+ * the refetch's return (if any) at 1.7 s, and its deadline is at 2 s. */
+FST_TEST_BEGIN(refetch_outlives_a_late_reply)
+{
+	const fake_step_t losses[] = {{FAKE_DROP, 0}, {FAKE_RETURN, 700}};
+	size_t i;
+
+	for (i = 0; i < sizeof(losses) / sizeof(losses[0]); i++) {
+		const fake_step_t script[] = {{FAKE_ANSWER, 0}, {FAKE_ANSWER, 1500}, losses[i], {FAKE_ANSWER, 0}};
+
+		transport_run(script, 4, 1000, 50);
+		fst_check(wait_until(configured, 3000));
+		reprise_config_refetch();
+		fst_check(wait_until(requests_at_least_2, 2000));
+		reprise_config_refetch();
+		fst_check(wait_until(fetched_three_times, 5000));
+		switch_yield(300000);
+		transport_stop();
+		fst_check_int_equals(fake.requests, 4);
+		fst_check_int_equals(reprise_globals.config_fetches, 3);
+		fst_check_int_equals(reprise_globals.config_unanswered, 2);
+		fst_check(!reprise_globals.refetch_requested);
+		fst_check_int_equals(reprise_globals.reconnects, 0);
+	}
+}
+FST_TEST_END()
+
+/* The request a late reply left waiting comes back unroutable: it is no
+ * longer waited on, and, the late reply's configuration being in service,
+ * nothing more is asked. The return comes at 2.55 s, after the late reply
+ * at 1.5 s. */
+FST_TEST_BEGIN(returned_after_a_late_reply_is_not_waited_on)
+{
+	const fake_step_t script[] = {{FAKE_ANSWER, 1500}, {FAKE_RETURN, 1500}};
+
+	transport_run(script, 2, 1000, 50);
+	fst_check(wait_until(configured, 4000));
+	fst_check(wait_until(late_returned, 4000));
+	switch_yield(300000);
+	transport_stop();
+	fst_check_int_equals(fake.requests, 2);
+	fst_check_int_equals(reprise_globals.config_fetches, 1);
+	fst_check_int_equals(reprise_globals.config_unanswered, 1);
+	fst_check_int_equals(reprise_globals.reconnects, 0);
+	fst_check_int_equals(fake.late_returns, 1);
 }
 FST_TEST_END()
 
