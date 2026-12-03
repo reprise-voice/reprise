@@ -9,7 +9,19 @@
 		<event name="DTMF" />
 		<event name="CHANNEL_HOLD"/>
         <event name="CHANNEL_UNHOLD"/>
-        <event name="CHANNEL_SYNC"/>
+        <event name="CHANNEL_SYNC">
+            <!-- the reply for a channel FreeSWITCH no longer has carries no
+                 Unique-ID; without a third word the key would not match
+                 ecallmgr's call.CHANNEL_SYNC.* binding and the broker would
+                 drop it, so it is routed on the Call-ID the request carried -->
+            <routing-key>
+                <field name="call" type="static" value="call" />
+                <field name="event" type="first-of" value="kazoo_event_name|Event-Subclass|Event-Name" />
+                <field name="Unique-ID" type="first-of" value="Unique-ID|Call-ID" />
+                <param name="hash-event-field" value="Unique-ID|Call-ID" />
+                <param name="hash-amqp-header" value="call-id" />
+            </routing-key>
+        </event>
         <event name="CHANNEL_DATA"/>
         <event name="CHANNEL_METAFLOW" />
         <event name="DETECTED_SPEECH"/>

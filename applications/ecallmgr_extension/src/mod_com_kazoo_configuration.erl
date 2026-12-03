@@ -18,6 +18,10 @@
 -export([build_kazoo_config/0]).
 -export([kazoo_config/0]).
 
+-ifdef(TEST).
+-export([build_content/0]).
+-endif.
+
 -import(ecallmgr_fs_xml
        ,[section_el/2
         ,param_el/2
