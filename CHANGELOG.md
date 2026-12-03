@@ -8,6 +8,23 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Fixed
 
+- A feature code pressed quickly is no longer lost. konami took a call's
+  events through a responder, which handles each one in a process of its
+  own, so two events published together could reach the call's state
+  machine in either order. A phone that sends `*2` as two SIP INFOs a few
+  milliseconds apart sometimes has both digits taken off the channel in
+  the same 20 ms frame, and the media server then publishes their DTMF
+  events microseconds apart. When the `2` got ahead of the `*`, konami
+  ignored the `2`, armed on the `*`, and disarmed at the digit timeout
+  with nothing collected. The transfer never started and nothing was
+  logged above debug. On a test platform taking 2 calls a second, 86 of
+  1,050 codes reached konami with both digits within a millisecond and 2
+  of them were reversed. Against a broker alone, with the schedulers
+  loaded, 108 of 1,500 back-to-back codes were. konami's listener now
+  relays a call's events itself, in the order the queue delivered them,
+  as callflow already reads them: none of 1,050 reversed on the platform
+  and none of 3,000 against the broker. Events that are not a call's
+  still go to their responders.
 - Kamailio no longer exits when an AMQP message has a field of the wrong
   type. The kazoo module read string fields such as `Event-Category`,
   `Msg-ID` and `Call-ID` out of each delivery without checking their type,
