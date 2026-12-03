@@ -219,3 +219,20 @@ command(Props) ->
          | Props
         ] ++ kz_api:default_headers(<<"callctl-test">>, <<"call">>, <<"command">>, <<"test">>, <<"1">>)
        )).
+
+%% the error response carries Dialplan-Error as a binary: an exception whose
+%% reason is an arbitrary term (a case_clause with its value) is reported by
+%% its tag, not passed on to crash the control process
+exception_error_test_() ->
+    [?_assertEqual('timeout', ecallmgr_call_control:exception_error('timeout'))
+    ,?_assertEqual(<<"bad">>, ecallmgr_call_control:exception_error(<<"bad">>))
+    ,?_assertEqual('case_clause'
+                  ,ecallmgr_call_control:exception_error({'case_clause', {'timeout', [kz_json:new()]}})
+                  )
+    %% a gen_server call timeout is not a gone channel
+    ,?_assertEqual('exception', ecallmgr_call_control:exception_error({'timeout', {'gen_server', 'call', [x]}}))
+    ,?_assertEqual('exception', ecallmgr_call_control:exception_error({'nosession', x}))
+    ,?_assertEqual('exception', ecallmgr_call_control:exception_error({1, 2, 3}))
+    ,?_assertEqual('exception', ecallmgr_call_control:exception_error([kz_json:new()]))
+    ,?_assert(is_binary(kz_term:to_binary(ecallmgr_call_control:exception_error({'case_clause', self()}))))
+    ].

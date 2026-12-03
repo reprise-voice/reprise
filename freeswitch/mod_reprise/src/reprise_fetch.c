@@ -70,14 +70,17 @@ static const char *json_str(cJSON *json, const char *key)
 
 /* build a routing key from a spec against the rendered document: static
  * parts verbatim, field parts from the JSON (or the event), encoded
- * unless encode-part="false" */
-void reprise_routing_key_build(reprise_routing_key_t *spec, cJSON *json, switch_event_t *event,
-						   char *out, switch_size_t outlen)
+ * unless encode-part="false"; parts with no value are skipped and
+ * counted */
+int reprise_routing_key_build_parts(reprise_routing_key_t *spec, cJSON *json, switch_event_t *event,
+									char *out, switch_size_t outlen, const char **missing)
 {
 	reprise_rk_field_t *f;
 	switch_size_t used = 0;
+	int skipped = 0;
 
 	out[0] = '\0';
+	if (missing) *missing = NULL;
 	for (f = spec->fields; f; f = f->next) {
 		const char *value = NULL;
 		char *expanded = NULL;
@@ -104,6 +107,11 @@ void reprise_routing_key_build(reprise_routing_key_t *spec, cJSON *json, switch_
 		}
 		if (zstr(value)) {
 			if (expanded != f->value) switch_safe_free(expanded);
+			/* a static part is the spec's own text: empty is how it was written */
+			if (!(f->type && !strcmp(f->type, "static"))) {
+				if (missing && !skipped) *missing = f->name;
+				skipped++;
+			}
 			continue;
 		}
 
@@ -123,6 +131,13 @@ void reprise_routing_key_build(reprise_routing_key_t *spec, cJSON *json, switch_
 		used += strlen(out + used);
 		if (expanded != f->value) switch_safe_free(expanded);
 	}
+	return skipped;
+}
+
+int reprise_routing_key_build(reprise_routing_key_t *spec, cJSON *json, switch_event_t *event,
+							  char *out, switch_size_t outlen)
+{
+	return reprise_routing_key_build_parts(spec, json, event, out, outlen, NULL);
 }
 
 static reprise_fetch_profile_t *profile_for_section(reprise_config_t *config, const char *section)

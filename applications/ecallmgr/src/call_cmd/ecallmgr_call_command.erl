@@ -18,6 +18,8 @@
 -ifdef(TEST).
 -export([get_conference_flags/1
         ,tones_app/1
+        ,channel_status_replies/1
+        ,prepare_app_status_filter/1
         ]).
 -endif.
 
@@ -643,7 +645,7 @@ prepare_app(Target, Node, UUID, JObj) ->
           {'execute', atom(), kz_term:ne_binary(), kz_json:object(), kz_term:ne_binary()} |
           {'error', kz_term:ne_binary()}.
 prepare_app_via_amqp(Node, UUID, TargetCallId) ->
-    case get_channel_status(TargetCallId) of
+    case channel_status_replies(get_channel_status(TargetCallId)) of
         {'ok', JObjs} ->
             lager:debug("got response to channel query, checking if ~s is active.", [TargetCallId]),
             case prepare_app_status_filter(JObjs) of
@@ -666,6 +668,27 @@ get_channel_status(TargetCallId) ->
                                ,fun kapi_call:publish_channel_status_req/1
                                ,{'ecallmgr', 'true'}
                                ).
+
+%%------------------------------------------------------------------------------
+%% @doc The channel status replies a cluster query collected.
+%%
+%% The query waits for every ecallmgr; when one does not answer in time the
+%% collect ends in `{timeout, Replies}' with what the others sent, which is
+%% enough to find the channel.
+%% @end
+%%------------------------------------------------------------------------------
+-spec channel_status_replies(kz_amqp_worker:request_return()) ->
+          {'ok', kz_json:objects()} |
+          {'error', any()}.
+channel_status_replies({'ok', JObjs}) when is_list(JObjs) -> {'ok', JObjs};
+channel_status_replies({'ok', JObj}) -> {'ok', [JObj]};
+channel_status_replies({'timeout', JObjs}) ->
+    lager:debug("not every ecallmgr answered the channel status query, using the ~b replies that came"
+               ,[length(JObjs)]
+               ),
+    {'ok', JObjs};
+channel_status_replies({'returned', _JObj, _BasicReturn}) -> {'error', 'returned'};
+channel_status_replies({'error', _}=Error) -> Error.
 
 -spec prepare_app_status_filter(kz_json:objects()) ->
           {'ok', kz_json:object()} |

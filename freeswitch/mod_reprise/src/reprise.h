@@ -50,6 +50,9 @@
 /* a kazoo.conf request unanswered for fetch-timeout-ms is asked again after
  * reconnect-interval-ms, doubling per unanswered request up to this */
 #define REPRISE_CONFIG_RETRY_MAX_MS 60000
+/* an event published with a routing key that lost a part is counted every
+ * time and logged at most once per binding in this interval */
+#define REPRISE_KEY_MISSING_LOG_INTERVAL_MS 60000
 /* kz_nodes expires us when now_ms > last_heartbeat + Expires: MILLISECONDS */
 #define REPRISE_ADVERTISE_EXPIRES_MS 30000
 
@@ -253,8 +256,13 @@ int reprise_fetch_waiting(void);                  /* fetches still blocked in th
 void reprise_fetch_dispatch(reprise_worker_t *worker, amqp_envelope_t *envelope); /* fetch worker deliveries */
 void reprise_fetch_status(switch_stream_handle_t *stream);
 /* render a <routing-key> spec against a document (falling back to the
- * event's headers), kz_amqp_util-encoding each part unless told not to */
-void reprise_routing_key_build(reprise_routing_key_t *spec, cJSON *json, switch_event_t *event, char *out, switch_size_t outlen);
+ * event's headers), kz_amqp_util-encoding each part unless told not to.
+ * A part with no value is left out, so the key has fewer words than the
+ * spec and a binding on the full shape does not match it: returns how many
+ * parts were left out, the first one's name in *missing (when not NULL) */
+int reprise_routing_key_build_parts(reprise_routing_key_t *spec, cJSON *json, switch_event_t *event,
+									char *out, switch_size_t outlen, const char **missing);
+int reprise_routing_key_build(reprise_routing_key_t *spec, cJSON *json, switch_event_t *event, char *out, switch_size_t outlen);
 
 /* reprise_events.c -- event streams per the event profiles. Lock order:
  * reprise_globals.mutex may be held when the events mutex is taken (start

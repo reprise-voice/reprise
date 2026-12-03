@@ -3,5 +3,10 @@
 		<field name="call_event" type="reference" />
 		<field name="Event-Node" />
 		<field name="Event-PID" />
+		<!-- the call id ecallmgr asked about: present even when the channel
+		     is gone and the reply carries no channel data -->
+		<field name="Call-ID" as="Sync-Call-ID" />
+		<!-- set by FreeSWITCH when it no longer has the channel -->
+		<field name="Channel-Not-Found" />
 	</fields>
 </event>
