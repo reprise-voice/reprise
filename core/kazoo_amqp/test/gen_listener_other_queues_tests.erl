@@ -14,6 +14,10 @@
 %%% turn at a shared queue, so a listener holding three would be handed
 %%% three times the share of one holding one.
 %%%
+%%% Once on the channel it has, that is. A queue the listener kept from a
+%%% channel that is gone, and did not get to on the one that replaced it,
+%%% is not there to be left alone: asked for, it is declared and consumed.
+%%%
 %%% No broker: the channel and the util calls that would reach it are
 %%% mocked, and this module is the listener's own callback module.
 %%%
@@ -76,6 +80,16 @@ other_queues_test_() ->
      ,fun(Listener) ->
               {"a queue asked for again with a binding it lacked gets that binding, and keeps it"
               ,fun() -> adds_a_later_binding(Listener) end
+              }
+      end
+     ,fun(Listener) ->
+              {"a queue the listener failed to restore is consumed when the module asks for it"
+              ,fun() -> consumes_what_it_failed_to_restore(Listener) end
+              }
+      end
+     ,fun(Listener) ->
+              {"a queue asked for with no channel waits for the next one"
+              ,fun() -> waits_for_a_channel(Listener) end
               }
       end
      ]
@@ -169,6 +183,43 @@ adds_a_later_binding(Listener) ->
     ?assertEqual(?NODE_BINDINGS ++ [?LATER_BINDING], kept_bindings(Listener, ?NODE_QUEUE)),
 
     ?assertEqual([?NODE_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE], bound(replace_channel(Listener))).
+
+%% The shared queue is the first the listener restores, and here its
+%% declaration fails once: the listener gives up on the channel's extra
+%% queues with none of them restored, and still holds them all. The module
+%% has heard of the listener's own queue by then and asks as it always does.
+consumes_what_it_failed_to_restore(Listener) ->
+    be_the_runner(),
+    first_channel(Listener),
+    'ok' = meck:expect('kz_amqp_util', 'new_queue'
+                      ,fun(?SHARED_QUEUE=Queue, _Options) ->
+                               case put('failed_once', 'true') of
+                                   'undefined' -> {'error', 'timeout'};
+                                   'true' -> Queue
+                               end;
+                          (Queue, _Options) -> Queue
+                       end
+                      ),
+    Heard = replace_channel(Listener),
+
+    ?assertNot(gen_listener:is_consuming(Listener)),
+    ?assertEqual(lists:sort([?OWN_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE]), consumed(Heard)),
+    ?assertEqual([?NODE_QUEUE, ?SHARED_QUEUE], bound(Heard)).
+
+waits_for_a_channel(Listener) ->
+    be_the_runner(),
+    first_channel(Listener),
+
+    Listener ! {'kz_amqp_assignment', 'lost_channel'},
+    'ok' = meck:expect('kz_amqp_channel', 'is_consumer_channel_valid', fun() -> 'false' end),
+    {'ok', ?NODE_QUEUE} = gen_listener:add_queue(Listener, ?NODE_QUEUE, ?QUEUE_PARAMS, ?LATER_BINDING),
+    ?assertEqual([], heard(Listener)),
+
+    'ok' = meck:expect('kz_amqp_channel', 'is_consumer_channel_valid', fun() -> 'true' end),
+    Listener ! {'kz_amqp_assignment', {'new_channel', 'true', self()}},
+    Heard = heard(Listener),
+    ?assertEqual(lists:sort([?OWN_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE]), consumed(Heard)),
+    ?assertEqual([?NODE_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE], bound(Heard)).
 
 %% The process a test runs in is not the one that ran the setup, so each
 %% test takes the runner's name for itself before anything is sent to it.

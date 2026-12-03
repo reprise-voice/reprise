@@ -150,6 +150,7 @@
                ,module_state :: module_state()
                ,module_timeout_ref :: kz_term:api_reference() % when the client sets a timeout, gen_listener calls shouldn't negate it, only calls that pass through to the client
                ,other_queues = [] :: other_queues()
+               ,live_queues = [] :: kz_term:ne_binaries() % the other queues consumed on the channel held now
                ,federators = [] :: federator_listeners()
                ,waiting_federators = [] :: kz_term:ne_binaries() % list of brokers
                ,self = self() :: pid()
@@ -768,7 +769,7 @@ handle_info('retry', State) ->
 handle_info({'kz_amqp_assignment', {'new_channel', Reconnected, Channel}}, State) ->
     lager:debug("acquired channel"),
     _ = kz_amqp_channel:consumer_channel(Channel),
-    {'noreply', handle_amqp_channel_available(State, Reconnected)};
+    {'noreply', handle_amqp_channel_available(State#state{live_queues=[]}, Reconnected)};
 handle_info({'kz_amqp_assignment', 'lost_channel'}
            ,#state{bindings=ExistingBindings
                   ,params=Params
@@ -785,6 +786,7 @@ handle_info({'kz_amqp_assignment', 'lost_channel'}
     {'noreply', State#state{is_consuming='false'
                            ,consumer_tags=[]
                            ,bindings=[]
+                           ,live_queues=[]
                            ,params=props:set_value('bindings', NewParams, Params)
                            }};
 handle_info({#'basic.deliver'{}=BD
@@ -1360,34 +1362,62 @@ start_timer(Timeout) when is_integer(Timeout)
     erlang:send_after(Timeout, self(), ?CALLBACK_TIMEOUT_MSG);
 start_timer(_) -> 'undefined'.
 
+%% An extra queue is kept in `other_queues' as `{Bindings, QueueProps}' for
+%% as long as the listener lives, because the channel that replaces a lost
+%% one is set up from there, and is in `live_queues' while it is declared
+%% and consumed on the channel held now. The two differ between channels,
+%% and on a channel whose extra queues were not all restored: restoring
+%% them stops at the first that fails, and the listener goes on holding
+%% them all.
 -spec add_other_queue(binary(), kz_term:proplist(), kz_term:proplist(), state()) -> {kz_term:ne_binary(), state()}.
-add_other_queue(<<>>, QueueProps, Bindings, #state{other_queues=OtherQueues, auto_ack=AutoAck}=State) ->
-    {'ok', Q} = start_amqp(QueueProps, AutoAck),
-    gen_server:cast(self(), {?MODULE, {'created_queue', Q}}),
-
-    _ = [create_binding(Type, BindProps, Q) || {Type, BindProps} <- Bindings],
-    {Q, State#state{other_queues=[{Q, {Bindings, QueueProps}}|OtherQueues]}};
-add_other_queue(QueueName, QueueProps, Bindings, #state{other_queues=OtherQueues, auto_ack=AutoAck}=State) ->
+add_other_queue(<<>>, QueueProps, Bindings, State) ->
+    start_other_queue(QueueProps, QueueProps, Bindings, State);
+add_other_queue(QueueName, QueueProps, Bindings, #state{other_queues=OtherQueues, live_queues=LiveQueues}=State) ->
     case props:get_value(QueueName, OtherQueues) of
         'undefined' ->
-            {'ok', Q} = start_amqp([{'queue_name', QueueName} | QueueProps], AutoAck),
-            gen_server:cast(self(), {?MODULE, {'created_queue', Q}}),
-            _ = [create_binding(Type, BindProps, Q) || {Type, BindProps} <- Bindings],
-            {Q, State#state{other_queues=[{Q, {Bindings, QueueProps}}|OtherQueues]}};
+            start_other_queue([{'queue_name', QueueName} | QueueProps], QueueProps, Bindings, State);
         {OldBindings, OldQueueProps} ->
-            %% Asked for again. The queue is there and consumed, so it is
-            %% not declared or consumed a second time, and the module is
-            %% not told of it again: every consumer takes a turn at a
-            %% queue, and a module that adds a queue on hearing of the one
-            %% before it asks again, on every channel that replaces a lost
-            %% one, for queues just restored from this list. Only a binding
-            %% the queue lacks is made. The bindings kept stay a list with
-            %% each binding once, because that channel is set up from them.
+            %% Asked for again, as a module that adds a queue on hearing of
+            %% the one before it asks on every channel that replaces a lost
+            %% one, for queues just restored there. The bindings kept stay
+            %% a list with each binding once.
             NewBindings = Bindings -- OldBindings,
-            _ = [create_binding(Type, BindProps, QueueName) || {Type, BindProps} <- NewBindings],
-            Kept = {QueueName, {OldBindings ++ NewBindings, OldQueueProps}},
-            {QueueName, State#state{other_queues=lists:keystore(QueueName, 1, OtherQueues, Kept)}}
+            AllBindings = OldBindings ++ NewBindings,
+            case {lists:member(QueueName, LiveQueues), kz_amqp_channel:is_consumer_channel_valid()} of
+                {'true', _} ->
+                    %% There and consumed: not declared or consumed a second
+                    %% time, since every consumer takes a turn at a queue,
+                    %% and the module is not told of it again. Only a
+                    %% binding the queue lacks is made.
+                    _ = [create_binding(Type, BindProps, QueueName) || {Type, BindProps} <- NewBindings],
+                    Kept = {QueueName, {AllBindings, OldQueueProps}},
+                    {QueueName, State#state{other_queues=lists:keystore(QueueName, 1, OtherQueues, Kept)}};
+                {'false', 'true'} ->
+                    %% Kept, but not restored on this channel.
+                    start_other_queue([{'queue_name', QueueName} | QueueProps]
+                                     ,QueueProps
+                                     ,AllBindings
+                                     ,State#state{other_queues=props:delete(QueueName, OtherQueues)}
+                                     );
+                {'false', 'false'} ->
+                    %% No channel to declare it on: the next one restores it.
+                    Kept = {QueueName, {AllBindings, OldQueueProps}},
+                    {QueueName, State#state{other_queues=lists:keystore(QueueName, 1, OtherQueues, Kept)}}
+            end
     end.
+
+-spec start_other_queue(kz_term:proplist(), kz_term:proplist(), kz_term:proplist(), state()) ->
+          {kz_term:ne_binary(), state()}.
+start_other_queue(StartProps, QueueProps, Bindings, #state{other_queues=OtherQueues
+                                                          ,live_queues=LiveQueues
+                                                          ,auto_ack=AutoAck
+                                                          }=State) ->
+    {'ok', Q} = start_amqp(StartProps, AutoAck),
+    gen_server:cast(self(), {?MODULE, {'created_queue', Q}}),
+    _ = [create_binding(Type, BindProps, Q) || {Type, BindProps} <- Bindings],
+    {Q, State#state{other_queues=[{Q, {Bindings, QueueProps}} | OtherQueues]
+                   ,live_queues=[Q | lists:delete(Q, LiveQueues)]
+                   }}.
 
 -spec handle_module_call(any(), kz_term:pid_ref(), state()) -> handle_call_return().
 handle_module_call(Request, From, #state{module=Module
