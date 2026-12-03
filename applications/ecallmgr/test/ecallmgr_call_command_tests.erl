@@ -59,3 +59,37 @@ tones_test() ->
 
 conf_join_options(Props) ->
     kz_json:from_list([{<<"Join-Options">>, kz_json:from_list(Props)}]).
+
+%%------------------------------------------------------------------------------
+%% Cluster channel status: the replies that came when one ecallmgr is silent
+%%------------------------------------------------------------------------------
+
+status_resp(CallId, Status) ->
+    kz_json:from_list([{<<"Call-ID">>, CallId}
+                      ,{<<"Status">>, Status}
+                      ,{<<"Switch-Nodename">>, <<"freeswitch@fs.example.invalid">>}
+                      ,{<<"Msg-ID">>, <<"msg-1">>}
+                       | kz_api:default_headers(<<"channel">>, <<"channel_status_resp">>, <<"ecallmgr">>, <<"1.0">>)
+                      ]).
+
+%% call_collect ends in {timeout, Replies} when one ecallmgr does not answer;
+%% the replies that came are used, not a crash
+status_timeout_uses_replies_test() ->
+    Active = status_resp(<<"target">>, <<"active">>),
+    ?assert(kapi_call:channel_status_resp_v(Active)),
+    {'ok', Replies} = ecallmgr_call_command:channel_status_replies({'timeout', [Active]}),
+    ?assertEqual({'ok', Active}, ecallmgr_call_command:prepare_app_status_filter(Replies)).
+
+status_timeout_without_replies_is_not_found_test() ->
+    {'ok', Replies} = ecallmgr_call_command:channel_status_replies({'timeout', []}),
+    ?assertEqual({'error', 'not_found'}, ecallmgr_call_command:prepare_app_status_filter(Replies)).
+
+status_replies_test_() ->
+    Active = status_resp(<<"target">>, <<"active">>),
+    [?_assertEqual({'ok', [Active]}, ecallmgr_call_command:channel_status_replies({'ok', [Active]}))
+    ,?_assertEqual({'ok', [Active]}, ecallmgr_call_command:channel_status_replies({'ok', Active}))
+    ,?_assertEqual({'error', 'returned'}
+                  ,ecallmgr_call_command:channel_status_replies({'returned', Active, kz_json:new()})
+                  )
+    ,?_assertEqual({'error', 'timeout'}, ecallmgr_call_command:channel_status_replies({'error', 'timeout'}))
+    ].
