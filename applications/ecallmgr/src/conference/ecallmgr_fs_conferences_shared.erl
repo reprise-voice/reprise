@@ -310,6 +310,12 @@ find_media_server(TargetCallId, IssuerNode) ->
             case query_cluster_for_call(TargetCallId) of
                 {'ok', StatusJObjs} ->
                     find_media_server_from_statuses(TargetCallId, IssuerNode, StatusJObjs);
+                {'timeout', StatusJObjs} ->
+                    %% one ecallmgr did not answer: the others' replies still count
+                    lager:info("not every ecallmgr answered the query for ~s, using the ~b replies that came"
+                              ,[TargetCallId, length(StatusJObjs)]
+                              ),
+                    find_media_server_from_statuses(TargetCallId, IssuerNode, StatusJObjs);
                 _E ->
                     lager:info("failed to query for ~s: ~p", [TargetCallId, _E]),
                     find_media_server('undefined', IssuerNode)
@@ -340,8 +346,7 @@ find_media_server_from_statuses(TargetCallId, IssuerNode, [Status|Statuses]) ->
             end
     end.
 
--spec query_cluster_for_call(kz_term:ne_binary()) -> {'ok', kz_json:objects()} |
-          {'error', any()}.
+-spec query_cluster_for_call(kz_term:ne_binary()) -> kz_amqp_worker:request_return().
 query_cluster_for_call(CallId) ->
     Req = [{<<"Call-ID">>, CallId}
           ,{<<"Fields">>, <<"all">>}
