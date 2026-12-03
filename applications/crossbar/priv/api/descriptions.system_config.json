@@ -263,6 +263,7 @@
     "ecallmgr.recording_file_path": "ecallmgr recording file path",
     "ecallmgr.recording_software_name": "ecallmgr recording software name",
     "ecallmgr.redirect_via_proxy": "ecallmgr redirect via proxy",
+    "ecallmgr.registrar_resync_delay_ms": "ecallmgr asks the SBCs for their registrations a second time this long after its registrar queue starts consuming, for bindings the SBCs had not yet written to their tables (0 disables)",
     "ecallmgr.restrict_channel_state_publisher": "ecallmgr restrict channel state publisher",
     "ecallmgr.should_detect_inband_dtmf": "ecallmgr should detect inband dtmf",
     "ecallmgr.sofia_conf": "ecallmgr sofia conf",

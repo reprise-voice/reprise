@@ -98,6 +98,27 @@ All notable changes to Reprise are recorded here. The format follows
   one more copy each tick. A tick that cannot read either side now changes
   nothing and is tried again. `docker/kamailio/test/dispatcher-sync.sh` runs
   the route in the Kamailio image against these cases.
+- A restarted ecallmgr also gets the phones that registered just before it
+  asked. The SBC replays its location table, which usrloc writes on a
+  5-second timer, so a phone that registered inside that window was missing
+  from the replay, and its calls failed until it registered again, up to an
+  hour later. ecallmgr now asks a second time 15 seconds after the first
+  (`registrar_resync_delay_ms`; 0 turns it off). A reconnect replaces the
+  pending second request instead of adding another.
+- A restarted ecallmgr routes a phone that moved between SBCs through the
+  one it moved to. The SBC it left holds its binding until that expires, and
+  both SBCs replay it; whichever replay ecallmgr handled last won, so about
+  half the time calls went to the old SBC, which sent them to the phone's
+  old address. Replayed `reg_success`, and live ones for the contact the
+  REGISTER saved, now carry `Registered-At`, when the phone last registered
+  through that SBC, and ecallmgr keeps the later one. A report without it
+  from the SBC the row already names keeps the time held.
+- A registrar sync replay that could not read the location table says so.
+  db_kazoo returns some read errors (a table locked past its retries, or
+  changed under the query) as an empty result, which the replay took for
+  the end of the table and logged as complete. It now logs a WARNING
+  (`registrar sync to ... incomplete`) when the table cannot be read or the
+  replay ends short of the highest id the table held when it began.
 - A listener whose extra queue the broker will no longer declare comes back
   after a broker outage without it, instead of never coming back. On a
   channel that replaces a lost one, a listener declares its extra queues

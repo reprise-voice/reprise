@@ -81,9 +81,19 @@
 -define(REG_QUEUE_OPTIONS, []).
 -define(REG_CONSUME_OPTIONS, []).
 -define(EXPIRES_MISSING_VALUE, 0).
+%% usrloc on the SBCs writes a new binding to its table on a timer
+%% (REGISTRAR_SYNC_TIMER_INTERVAL, 5 s), and the reg_sync replay reads that
+%% table, so a phone that registered just before this node's queue started
+%% consuming is missing from the first replay. A second request after the
+%% timer has run gets it. One request is pending at a time, and only while
+%% the queue is consuming: a reconnect cancels it and its own sync asks again.
+-define(RESYNC_DELAY_MS
+       ,kapps_config:get_integer(?APP_NAME, <<"registrar_resync_delay_ms">>, 15 * ?MILLISECONDS_IN_SECOND)
+       ).
 
 -record(state, {started = kz_time:now_s()
                ,queue :: kz_term:api_binary()
+               ,resync_timer :: kz_term:api_reference()
                }).
 -type state() :: #state{}.
 
@@ -115,6 +125,7 @@
                       ,proxy_proto :: kz_term:api_binary() | '_'
                       ,realm :: kz_term:api_ne_binary() | '_' | '$1'
                       ,register_overwrite_notify = 'false' :: boolean() | '_'
+                      ,registered_at :: kz_term:api_integer() | '_'
                       ,registrar_hostname :: kz_term:api_ne_binary() | '_'
                       ,registrar_node :: kz_term:api_ne_binary() | '_'
                       ,registrar_zone :: atom() | '_'
@@ -608,7 +619,7 @@ handle_cast('registrar_sync', #state{queue=Q}=State) ->
     {'noreply', State};
 handle_cast({'insert_registration', Registration}, State) ->
     kz_log:put_callid(Registration#registration.call_id),
-    _ = ets:insert(?MODULE, Registration#registration{initial='false'}),
+    _ = maybe_insert(Registration#registration{initial='false'}),
     {'noreply', State};
 handle_cast({'update_registration', {Username, Realm}=Id, Props}, State) ->
     lager:debug("updated registration ~s@~s", [Username, Realm]),
@@ -654,7 +665,9 @@ handle_cast({'gen_listener', {'created_queue', Q}}, State) ->
 handle_cast({'gen_listener',{'is_consuming', 'true'}}, #state{queue=Q}=State) ->
     kz_log:put_callid(?DEFAULT_LOG_SYSTEM_ID),
     kapi_registration:publish_sync(kz_api:default_headers(Q, ?APP_NAME, ?APP_VERSION)),
-    {'noreply', State};
+    {'noreply', schedule_resync(State)};
+handle_cast({'gen_listener',{'is_consuming', 'false'}}, State) ->
+    {'noreply', cancel_resync(State)};
 handle_cast(_Msg, State) ->
     kz_log:put_callid(?DEFAULT_LOG_SYSTEM_ID),
     {'noreply', State}.
@@ -664,6 +677,15 @@ handle_cast(_Msg, State) ->
 %% @end
 %%------------------------------------------------------------------------------
 -spec handle_info(any(), state()) -> kz_types:handle_info_ret_state(state()).
+handle_info({'timeout', Ref, 'registrar_resync'}, #state{resync_timer=Ref, queue=Q}=State) ->
+    kz_log:put_callid(?DEFAULT_LOG_SYSTEM_ID),
+    lager:debug("asking the SBCs again for registrations written back since the first sync"),
+    Payload = kz_api:default_headers(Q, ?APP_NAME, ?APP_VERSION),
+    _ = kz_amqp_worker:cast(Payload, fun kapi_registration:publish_sync/1),
+    {'noreply', State#state{resync_timer='undefined'}};
+handle_info({'timeout', _Ref, 'registrar_resync'}, State) ->
+    %% cancelled after it fired
+    {'noreply', State};
 handle_info('expire', State) ->
     kz_log:put_callid(?DEFAULT_LOG_SYSTEM_ID),
     _ = expire_objects(),
@@ -711,6 +733,57 @@ code_change(_OldVsn, State, _Extra) ->
 %%%=============================================================================
 %%% Internal functions
 %%%=============================================================================
+
+-spec schedule_resync(state()) -> state().
+schedule_resync(State) ->
+    Cancelled = cancel_resync(State),
+    case ?RESYNC_DELAY_MS of
+        Delay when is_integer(Delay), Delay > 0 ->
+            Cancelled#state{resync_timer=erlang:start_timer(Delay, self(), 'registrar_resync')};
+        _ -> Cancelled
+    end.
+
+-spec cancel_resync(state()) -> state().
+cancel_resync(#state{resync_timer='undefined'}=State) -> State;
+cancel_resync(#state{resync_timer=Ref}=State) ->
+    _ = erlang:cancel_timer(Ref),
+    State#state{resync_timer='undefined'}.
+
+%% Two SBCs can report one user: a phone that moved from one to the other is
+%% still held by the first until its binding there expires, and both answer a
+%% reg_sync. Each delivery is handled in its own process, so the reports
+%% reach this server in any order, and a late replay from the first SBC
+%% can also follow the second's live event. The row keeps the binding
+%% registered last: Registered-At is when the phone last registered through
+%% the SBC that reports it. A report from the SBC the row already names
+%% replaces the row but keeps the later time, also when it carries none (an
+%% SBC on an older config), so another SBC's older binding still loses. A
+%% report without one from another SBC is inserted as before.
+-spec maybe_insert(registration()) -> 'true'.
+maybe_insert(#registration{id=Id, proxy=Proxy, registered_at=At}=Registration) when is_integer(At) ->
+    case ets:lookup(?MODULE, Id) of
+        [#registration{proxy=HeldProxy, registered_at=HeldAt}]
+          when is_integer(HeldAt), HeldAt > At, HeldProxy =/= Proxy ->
+            lager:info("ignoring ~s@~s via ~s registered at ~p; holding ~s registered at ~p"
+                      ,[Registration#registration.username
+                       ,Registration#registration.realm
+                       ,Proxy
+                       ,At
+                       ,HeldProxy
+                       ,HeldAt
+                       ]
+                      ),
+            'true';
+        [#registration{registered_at=HeldAt}] when is_integer(HeldAt), HeldAt > At ->
+            ets:insert(?MODULE, Registration#registration{registered_at=HeldAt});
+        _ -> ets:insert(?MODULE, Registration)
+    end;
+maybe_insert(#registration{id=Id, proxy=Proxy}=Registration) ->
+    case ets:lookup(?MODULE, Id) of
+        [#registration{proxy=Proxy, registered_at=HeldAt}] when is_integer(HeldAt) ->
+            ets:insert(?MODULE, Registration#registration{registered_at=HeldAt});
+        _ -> ets:insert(?MODULE, Registration)
+    end.
 
 %%------------------------------------------------------------------------------
 %% @doc
@@ -1048,6 +1121,7 @@ create_registration(RegSuccess) ->
                                          ,proxy_port=ProxyPort
                                          ,proxy_proto=ProxyProto
                                          ,realm=Realm
+                                         ,registered_at=kz_json:get_integer_value(<<"Registered-At">>, RegSuccess)
                                          ,registrar_hostname=RegistrarHostname
                                          ,registrar_node=RegistrarNode
                                          ,registrar_zone=RegistrarZone
@@ -1465,6 +1539,7 @@ to_props(Reg) ->
       ,{<<"Proxy-Protocol">>, Reg#registration.proxy_proto}
       ,{<<"Realm">>, Reg#registration.realm}
       ,{<<"Register-Overwrite-Notify">>, Reg#registration.register_overwrite_notify}
+      ,{<<"Registered-At">>, Reg#registration.registered_at}
       ,{<<"Registrar-Hostname">>, Reg#registration.registrar_hostname}
       ,{<<"Registrar-Node">>, Reg#registration.registrar_node}
       ,{<<"Source-IP">>, Reg#registration.source_ip}
