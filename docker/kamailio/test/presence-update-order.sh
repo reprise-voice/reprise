@@ -1,17 +1,32 @@
 #!/usr/bin/env bash
 # Kamailio's presence role (presence-role.cfg) against a broker and a harness
-# that plays Kazoo and a BLF watcher: a phone subscribes to a presentity, a
-# call to it rings and is answered at once, and the NOTIFYs are checked.
+# that plays Kazoo and BLF watchers: phones subscribe to a presentity, calls
+# and refreshes happen, and the NOTIFYs are checked.
 #
-#   docker/kamailio/test/presence-update-order.sh [rounds]
+#   docker/kamailio/test/presence-update-order.sh [rounds] [updates|refresh|all]
 #
-# ecallmgr publishes a call's early and confirmed dialog updates a few
-# milliseconds apart. Each must reach the watcher as its own NOTIFY, in that
-# order, with its own CSeq and dialog-info version. They do only when one
-# AMQP worker handles every update of a presentity: with subs_db_mode 3 the
-# worker reads the watcher's stored CSeq, adds one and writes it back, and
-# two workers doing that at once send the same CSeq twice, the earlier state
-# last. Each round (default 10) is one subscription and one such call.
+# Every NOTIFY of a subscription must carry its own CSeq and dialog-info
+# version, in increasing order. With subs_db_mode 3 the sender reads the
+# dialog's stored CSeq, adds one and writes it back, so two processes sending
+# on one dialog at once send the same CSeq twice. The role has one notifier
+# process send them all; it visits each dialog once a second and merges the
+# changes of that second into one NOTIFY.
+#
+# updates: two watchers subscribe; ecallmgr publishes a call's early and
+# confirmed dialog updates a few milliseconds apart, then terminated. Each
+# watcher must see ringing then the answer (merged or not, never early after
+# confirmed) and be left on the call's last state. That holds only when one
+# AMQP worker handles every update of a presentity: two workers storing early
+# and confirmed at once can store early last. Each round (default 10) is one
+# presentity and one such call.
+#
+# refresh: the watcher refreshes its subscription (an in-dialog SUBSCRIBE,
+# handled by a SIP worker) while an update for the same presentity is being
+# handled by an AMQP worker. Both call for a NOTIFY in the subscription's
+# dialog. Each round is one subscription and HARNESS_REFRESH_PAIRS (default 5)
+# such refresh-and-update pairs.
+#
+# all (the default) runs updates, then refresh.
 #
 # KAMAILIO_IMAGE (default reprise/reprise-kamailio:dev, what docker/build.sh
 # builds) is the image whose binaries run; this tree's configs/kamailio and
@@ -27,6 +42,12 @@ set -euo pipefail
 cd "$(dirname "$0")/../../.."
 ROOT=$PWD
 ROUNDS=${1:-10}
+SCENARIO=${2:-all}
+case $SCENARIO in
+  updates | refresh) SCENARIOS=$SCENARIO ;;
+  all) SCENARIOS="updates refresh" ;;
+  *) echo "unknown scenario $SCENARIO (updates, refresh or all)" >&2; exit 2 ;;
+esac
 KAMAILIO_IMAGE=${KAMAILIO_IMAGE:-reprise/reprise-kamailio:dev}
 BROKER_IMAGE=${BROKER_IMAGE:-cloudamqp/lavinmq:2.9.3}
 PYTHON_IMAGE=${PYTHON_IMAGE:-python:3.12-slim}
@@ -49,6 +70,7 @@ trap cleanup EXIT
 harness() {
   docker run --rm --network "$NET" \
     -e HARNESS_BROKER_API="http://$MQ:15672/api" -e HARNESS_KAMAILIO="$KAM" \
+    -e HARNESS_REFRESH_PAIRS="${HARNESS_REFRESH_PAIRS:-5}" \
     -v "$ROOT/docker/kamailio/test/presence_update_order_harness.py:/harness.py:ro" \
     "$PYTHON_IMAGE" python3 -I /harness.py "$@"
 }
@@ -100,7 +122,9 @@ if [ -n "${PRESENCE_ORDER_DEBUG:-}" ]; then
 fi
 
 STATUS=0
-harness scenario "$ROUNDS" || STATUS=$?
+for scenario in $SCENARIOS; do
+  harness scenario "$ROUNDS" "$scenario" || STATUS=1
+done
 
 if [ -n "${PRESENCE_ORDER_LOG:-}" ]; then
   kamailio_log >"$PRESENCE_ORDER_LOG"

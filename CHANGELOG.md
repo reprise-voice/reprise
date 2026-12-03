@@ -8,6 +8,20 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Fixed
 
+- A BLF watcher no longer gets two NOTIFYs with one CSeq when it refreshes
+  its subscription while an update for the same presentity is being handled.
+  The presence role ran `subs_db_mode 3` with `notifier_processes 0`, so the
+  SIP worker answering the refresh and the AMQP worker handling the update
+  each read the subscription's stored CSeq and version, added one, wrote it
+  back and sent a NOTIFY; the watcher drops the second as a retransmission.
+  The Kamailio presence module documents this CSeq reuse as the reason its
+  default is one notifier process. One notifier process now sends every
+  NOTIFY (`notifier_processes 1`, `send_fast_notify 0`, the values
+  kazoo-classic uses). A NOTIFY leaves within a second of the change, half a
+  second on average, and changes within that second go out as one NOTIFY
+  with the latest state. The `refresh` scenario of
+  `docker/kamailio/test/presence-update-order.sh` repeated a CSeq in 7 of 10
+  rounds before and in none of 20 now.
 - A BLF lamp follows a call that is answered right after it starts ringing.
   Kamailio's kazoo module dealt presence updates to its AMQP workers in turn,
   so a call's `early` and `confirmed` dialog updates, published milliseconds
