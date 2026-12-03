@@ -1142,7 +1142,7 @@ renew_channels(Node, UUIDs) ->
               ).
 
 -spec renew_channel(atom(), kz_term:ne_binary(), boolean()) ->
-          'added' | 'exists' | 'not_found' | 'timeout' | 'badarg'.
+          'added' | 'exists' | 'gone' | 'not_found' | 'timeout' | 'badarg'.
 renew_channel(Node, UUID, PublishReconnect) ->
     kz_log:put_callid(UUID),
     case ecallmgr_fs_channel:renew(Node, UUID) of
@@ -1157,23 +1157,42 @@ renew_channel(Node, UUID, PublishReconnect) ->
     end.
 
 %%------------------------------------------------------------------------------
-%% @doc Insert a renewed channel unless the table has it already.
+%% @doc Insert a renewed channel unless the table has it already, then make
+%% sure FreeSWITCH still has it.
 %%
 %% A CHANNEL_CREATE (or a later sync) may have inserted the channel while it
 %% was being renewed; that record is kept, the renewal's data is dropped.
+%%
+%% The renewal runs outside the server, so a CHANNEL_DESTROY (or a flush of
+%% the node) handled between the reply and the insert finds nothing to
+%% delete, and the insert would bring the channel back for good. FreeSWITCH
+%% takes a session out of its table before it fires CHANNEL_DESTROY, so
+%% asking it after the insert closes that window: a channel it no longer
+%% has, or that cannot be checked, is removed again (the next sync adds a
+%% live one back). A destroy handled after the insert deletes it as usual.
 %% @end
 %%------------------------------------------------------------------------------
--spec insert_renewed(channel(), boolean()) -> 'added' | 'exists'.
+-spec insert_renewed(channel(), boolean()) -> 'added' | 'exists' | 'gone'.
 insert_renewed(#channel{uuid=UUID, node=Node}=Channel, PublishReconnect) ->
     case ets:insert_new(?CHANNELS_TBL, Channel) of
         'true' ->
-            lager:debug("added channel ~s to cache during sync with ~s", [UUID, Node]),
-            handle_channel_reconnected(Channel, PublishReconnect),
-            'added';
+            confirm_renewed(Channel, PublishReconnect, freeswitch:api(Node, 'uuid_exists', UUID));
         'false' ->
             lager:debug("channel ~s was added during sync with ~s, keeping it", [UUID, Node]),
             'exists'
     end.
+
+-spec confirm_renewed(channel(), boolean(), any()) -> 'added' | 'gone'.
+confirm_renewed(#channel{uuid=UUID, node=Node}=Channel, PublishReconnect, {'ok', <<"true">>}) ->
+    lager:debug("added channel ~s to cache during sync with ~s", [UUID, Node]),
+    handle_channel_reconnected(Channel, PublishReconnect),
+    'added';
+confirm_renewed(#channel{uuid=UUID, node=Node}, _PublishReconnect, Exists) ->
+    _ = ets:select_delete(?CHANNELS_TBL, channel_match_for_delete(UUID, Node)),
+    lager:debug("channel ~s left ~s during its renewal (uuid_exists: ~p), removed it"
+               ,[UUID, Node, Exists]
+               ),
+    'gone'.
 
 -spec count_results([atom() | {'crashed', any()}]) -> kz_term:proplist().
 count_results(Results) ->

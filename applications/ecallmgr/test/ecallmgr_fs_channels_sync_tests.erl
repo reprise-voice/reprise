@@ -75,12 +75,16 @@ table_test_() ->
     ,fun(_) ->
              [{"a renewed channel is added", fun renewed_is_added/0}
              ,{"a channel inserted meanwhile is kept", fun inserted_meanwhile_is_kept/0}
+             ,{"a channel destroyed during its renewal is not kept", fun destroyed_meanwhile_is_removed/0}
+             ,{"a channel that cannot be checked is not kept", fun unconfirmed_is_removed/0}
              ,{"a sync returns at once and renews outside the server", fun sync_does_not_block/0}
              ]
      end
     }.
 
 setup_table() ->
+    meck:new(freeswitch, ['non_strict', 'no_link']),
+    meck:expect(freeswitch, 'api', fun(_Node, 'uuid_exists', UUID) -> uuid_exists(UUID) end),
     case ets:info(?CHANNELS_TBL) of
         'undefined' ->
             _ = ets:new(?CHANNELS_TBL, ['set', 'public', 'named_table', {'keypos', #channel.uuid}]),
@@ -88,13 +92,36 @@ setup_table() ->
         _ -> 'existed'
     end.
 
-cleanup_table('created') -> ets:delete(?CHANNELS_TBL);
-cleanup_table('existed') -> 'ok'.
+cleanup_table(Table) ->
+    meck:unload(freeswitch),
+    cleanup(Table).
+
+cleanup('created') -> ets:delete(?CHANNELS_TBL);
+cleanup('existed') -> 'ok'.
+
+%% what the mocked FreeSWITCH says about a channel
+uuid_exists(<<"gone-", _/binary>>) -> {'ok', <<"false">>};
+uuid_exists(<<"unreachable-", _/binary>>) -> {'error', 'timeout'};
+uuid_exists(_UUID) -> {'ok', <<"true">>}.
 
 renewed_is_added() ->
     UUID = <<"renewed-is-added">>,
     ?assertEqual('added', ecallmgr_fs_channels:insert_renewed(#channel{uuid=UUID, node=?NODE}, 'false')),
     ?assertMatch([#channel{uuid=UUID}], ets:lookup(?CHANNELS_TBL, UUID)).
+
+%% the CHANNEL_DESTROY was handled before the insert, so it deleted nothing:
+%% FreeSWITCH no longer has the channel, the insert is undone
+destroyed_meanwhile_is_removed() ->
+    UUID = <<"gone-during-renewal">>,
+    ?assertEqual('gone', ecallmgr_fs_channels:insert_renewed(#channel{uuid=UUID, node=?NODE}, 'false')),
+    ?assertEqual([], ets:lookup(?CHANNELS_TBL, UUID)).
+
+%% the node went away (flushed) or does not answer: the next sync adds a live
+%% channel back, a ghost would stay
+unconfirmed_is_removed() ->
+    UUID = <<"unreachable-node">>,
+    ?assertEqual('gone', ecallmgr_fs_channels:insert_renewed(#channel{uuid=UUID, node=?NODE}, 'false')),
+    ?assertEqual([], ets:lookup(?CHANNELS_TBL, UUID)).
 
 %% a CHANNEL_CREATE that lands while the channel is being renewed wins
 inserted_meanwhile_is_kept() ->
