@@ -11,6 +11,10 @@
 #!trydef DISPATCHER_ROLE
 #!trydef NAT_TRAVERSAL_ROLE
 #!trydef REGISTRAR_ROLE
+## A restarted ecallmgr asks for every registration (reg_sync) and this SBC
+## replays its live bindings to that node alone, so the node does not fail
+## device calls until each phone registers again (registrar-sync-role.cfg).
+#!trydef REGISTRAR_SYNC_ROLE
 #!trydef PRESENCE_ROLE
 #!trydef RESPONDER_ROLE
 #!trydef NODES_ROLE
