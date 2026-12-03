@@ -52,6 +52,9 @@
 -define(NODE_BINDINGS, [{'conf', [{'doc_type', <<"node">>}]}]).
 -define(SHARED_BINDINGS, [{'conf', [{'doc_type', <<"shared">>}]}]).
 -define(LATER_BINDING, {'conf', [{'doc_type', <<"later">>}]}).
+%% A queue the module never asks for itself: only the test does, once.
+-define(LATE_QUEUE, <<"gen_listener_other_queues_tests_late">>).
+-define(LATE_BINDINGS, [{'conf', [{'doc_type', <<"late">>}]}]).
 
 other_queues_test_() ->
     {'foreach'
@@ -90,6 +93,11 @@ other_queues_test_() ->
      ,fun(Listener) ->
               {"a queue asked for with no channel waits for the next one"
               ,fun() -> waits_for_a_channel(Listener) end
+              }
+      end
+     ,fun(Listener) ->
+              {"a queue first asked for with no channel is consumed once on the next one"
+              ,fun() -> keeps_a_new_queue_for_the_next_channel(Listener) end
               }
       end
      ]
@@ -220,6 +228,47 @@ waits_for_a_channel(Listener) ->
     Heard = heard(Listener),
     ?assertEqual(lists:sort([?OWN_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE]), consumed(Heard)),
     ?assertEqual([?NODE_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE], bound(Heard)).
+
+%% `waits_for_a_channel' starts from a queue the listener already holds. A
+%% queue it has never been asked for is different: declaring one goes to
+%% `kz_amqp_channel:command/1', which with no channel waits in the listener,
+%% with no deadline, for one to be assigned. The mock of `new_queue' here
+%% waits the same way, until the runner says the channel is back.
+keeps_a_new_queue_for_the_next_channel(Listener) ->
+    be_the_runner(),
+    first_channel(Listener),
+    'ok' = meck:expect('kz_amqp_util', 'new_queue'
+                      ,fun(Queue, _Options) ->
+                               case kz_amqp_channel:is_consumer_channel_valid() of
+                                   'true' -> Queue;
+                                   'false' ->
+                                       ?RUNNER ! {'waiting_for_a_channel', Queue},
+                                       receive 'channel_back' -> Queue end
+                               end
+                       end
+                      ),
+
+    Listener ! {'kz_amqp_assignment', 'lost_channel'},
+    'ok' = meck:expect('kz_amqp_channel', 'is_consumer_channel_valid', fun() -> 'false' end),
+    ?assertEqual({'ok', ?LATE_QUEUE}
+                ,gen_server:call(Listener, {'add_queue', ?LATE_QUEUE, ?QUEUE_PARAMS, ?LATE_BINDINGS}, 1000)
+                ),
+    ?assert(lists:member(?LATE_QUEUE, gen_server:call(Listener, 'other_queues', 1000))),
+    ?assertNot(gen_server:call(Listener, 'is_consuming', 1000)),
+    Offline = heard(Listener),
+    ?assertEqual([], [Queue || {'waiting_for_a_channel', Queue} <- Offline]),
+    ?assertEqual([], consumed(Offline)),
+    ?assertEqual([], bound(Offline)),
+
+    'ok' = meck:expect('kz_amqp_channel', 'is_consumer_channel_valid', fun() -> 'true' end),
+    Listener ! {'kz_amqp_assignment', {'new_channel', 'true', self()}},
+    Heard = heard(Listener),
+    ?assertEqual(lists:sort([?OWN_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE, ?LATE_QUEUE]), consumed(Heard)),
+    ?assertEqual([?LATE_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE], bound(Heard)),
+    ?assertEqual(?LATE_BINDINGS, kept_bindings(Listener, ?LATE_QUEUE)),
+
+    Next = replace_channel(Listener),
+    ?assertEqual(lists:sort([?OWN_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE, ?LATE_QUEUE]), consumed(Next)).
 
 %% The process a test runs in is not the one that ran the setup, so each
 %% test takes the runner's name for itself before anything is sent to it.

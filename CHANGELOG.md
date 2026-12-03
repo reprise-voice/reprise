@@ -30,6 +30,13 @@ All notable changes to Reprise are recorded here. The format follows
   one; a broker that gives every consumer a turn hands such an ecallmgr
   three times the shared originate requests of one that has been through
   no outage.
+  A listener asked for an extra queue it has never had, while it has no
+  channel, no longer stops answering until the broker is back. It used to
+  wait for a channel before doing anything else, and then consumed that
+  queue twice on it; the queue is now kept and consumed once on the next
+  channel. ecallmgr's originate listener, and callflow's route listener in
+  `queue` mode, reach this only when a channel is lost just after they
+  start.
 - mod_reprise asks again for a kazoo.conf nobody answered. The module asks
   ecallmgr for its configuration on every broker connection and waited for
   the reply with no deadline. After a broker restart the request can go out
