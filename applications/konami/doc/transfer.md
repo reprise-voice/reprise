@@ -101,7 +101,7 @@ The *transfer* module requires being used with Metaflow "patterns". In the examp
 
 * `takeback_dtmf`: the DTMF sequence the transferor can press to reattach to the transferee leg, canceling the transfer
 * `moh`: a media_id from the account's media holdings, to play to the transferee instead of the default system music-on-hold
-* `ringback`: the tone stream to play to the transferor when the target call leg is being setup. See the [FreeSWITCH TGML](http://wiki.freeswitch.org/wiki/TGML) for samples. Otherwise the transferor hears `default_transfer_ringback` from the `system_config/ecallmgr` doc, or `default_ringback` when that is unset, or `%(2000,4000,440,480)` when neither is set.
+* `ringback`: the tone stream to play to the transferor when the target call leg is being setup. See the [FreeSWITCH TGML](http://wiki.freeswitch.org/wiki/TGML) for samples. Otherwise the transferor hears `default_transfer_ringback` from the `system_config/ecallmgr` doc, or `default_ringback` when that is unset, or `%(2000,4000,440,480)` when neither is set. Konami plays all of these as tones, so it passes over one that is a file or stream (`local_stream://hold`, a URL, a path, or one with `{var=value}` in front), which only ecallmgr can play, and takes the next.
 
 ### API Transfer
 
