@@ -1377,7 +1377,18 @@ add_other_queue(<<>>, QueueProps, Bindings, State) ->
 add_other_queue(QueueName, QueueProps, Bindings, #state{other_queues=OtherQueues, live_queues=LiveQueues}=State) ->
     case props:get_value(QueueName, OtherQueues) of
         'undefined' ->
-            start_other_queue([{'queue_name', QueueName} | QueueProps], QueueProps, Bindings, State);
+            case kz_amqp_channel:is_consumer_channel_valid() of
+                'true' ->
+                    start_other_queue([{'queue_name', QueueName} | QueueProps], QueueProps, Bindings, State);
+                'false' ->
+                    %% No channel to declare it on. Declaring it anyway
+                    %% waits in the listener, with no deadline, for the
+                    %% next channel, and then the restore on that channel
+                    %% consumes it a second time. Kept instead, the next
+                    %% channel restores it once.
+                    Kept = {QueueName, {Bindings, QueueProps}},
+                    {QueueName, State#state{other_queues=[Kept | OtherQueues]}}
+            end;
         {OldBindings, OldQueueProps} ->
             %% Asked for again, as a module that adds a queue on hearing of
             %% the one before it asks on every channel that replaces a lost
