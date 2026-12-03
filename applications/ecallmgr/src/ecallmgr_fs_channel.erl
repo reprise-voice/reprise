@@ -24,6 +24,7 @@
         ,fetch_other_leg/1, fetch_other_leg/2
         ,renew/2
         ,channel_data/2
+        ,channel_sync_call_id/1
         ,get_other_leg/2
         ,new/3
         ,update/3
@@ -39,6 +40,10 @@
 -export([to_api_json/1
         ,to_api_props/1
         ]).
+
+-ifdef(TEST).
+-export([wait_channel_sync/2]).
+-endif.
 
 -compile([{'no_auto_import', [node/1]}]).
 
@@ -177,11 +182,51 @@ renew(Node, UUID) ->
           freeswitch:fs_api_error().
 channel_data(Node, UUID) ->
     freeswitch:sync_channel(Node, UUID),
+    wait_channel_sync(UUID, ?SYNC_TIMEOUT).
+
+%%------------------------------------------------------------------------------
+%% @doc Wait for the CHANNEL_SYNC reply for `UUID'.
+%%
+%% Replies reach the process whose pid the request carried, so a reply that
+%% arrived late for an earlier request from the same process can be waiting
+%% here: only a reply for `UUID' ends the wait, others are discarded.
+%% @end
+%%------------------------------------------------------------------------------
+-spec wait_channel_sync(kz_term:ne_binary(), non_neg_integer()) ->
+          {'ok', kz_json:object()} |
+          {'error', 'timeout'}.
+wait_channel_sync(UUID, Timeout) ->
+    Deadline = erlang:monotonic_time('millisecond') + Timeout,
+    wait_channel_sync_until(UUID, Deadline).
+
+-spec wait_channel_sync_until(kz_term:ne_binary(), integer()) ->
+          {'ok', kz_json:object()} |
+          {'error', 'timeout'}.
+wait_channel_sync_until(UUID, Deadline) ->
+    Timeout = erlang:max(0, Deadline - erlang:monotonic_time('millisecond')),
     receive
-        {'channel_sync', JObj} -> {'ok', JObj}
-    after ?SYNC_TIMEOUT ->
+        {'channel_sync', JObj} ->
+            case channel_sync_call_id(JObj) of
+                UUID -> {'ok', JObj};
+                _Other ->
+                    lager:debug("discarding channel sync reply for ~s while waiting for ~s"
+                               ,[_Other, UUID]
+                               ),
+                    wait_channel_sync_until(UUID, Deadline)
+            end
+    after Timeout ->
             {'error', 'timeout'}
     end.
+
+%%------------------------------------------------------------------------------
+%% @doc The channel a CHANNEL_SYNC reply answers: the call id the request
+%% asked about (`Sync-Call-ID', when the event profile renders it) or else
+%% the channel's own call id.
+%% @end
+%%------------------------------------------------------------------------------
+-spec channel_sync_call_id(kz_json:object()) -> kz_term:api_ne_binary().
+channel_sync_call_id(JObj) ->
+    kz_json:get_first_defined([<<"Sync-Call-ID">>, <<"Call-ID">>], JObj).
 
 -spec to_json(channel()) -> kz_json:object().
 to_json(Channel) ->
