@@ -8,6 +8,20 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Fixed
 
+- ecallmgr takes originate requests again after a second broker outage. A
+  listener that adds an extra queue on hearing of the one before it, as
+  ecallmgr's originate listener does for its node queue and the shared
+  `ecallmgr_fs_resource` queue, asks for those queues again on every channel
+  that replaces a lost one. Each time, the bindings kept for the queue were
+  joined to the whole kept entry instead of to its bindings. The first lost
+  channel left that list malformed with nothing logged; the second failed
+  on it, and the listener then tried again every 30 seconds for good,
+  logging `error handling amqp started: error / {bad_generator,...}` and an
+  `ACCESS_REFUSED ... in exclusive use` for its own queue each time, until
+  ecallmgr was restarted. callflow's route listener adds its
+  `callflow_shared_route` queue the same way. The bindings kept for a queue
+  asked for again are now a list holding each binding once. The mistake
+  dates from 2012; no listener before Kazoo 5.4 asked twice for a queue.
 - mod_reprise asks again for a kazoo.conf nobody answered. The module asks
   ecallmgr for its configuration on every broker connection and waited for
   the reply with no deadline. After a broker restart the request can go out

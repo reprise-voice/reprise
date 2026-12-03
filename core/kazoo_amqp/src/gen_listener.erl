@@ -1374,8 +1374,14 @@ add_other_queue(QueueName, QueueProps, Bindings, #state{other_queues=OtherQueues
     case props:get_value(QueueName, OtherQueues) of
         'undefined' ->
             {Q, State#state{other_queues=[{Q, {Bindings, QueueProps}}|OtherQueues]}};
-        OldBindings ->
-            {Q, State#state{other_queues=[{Q, {Bindings ++ OldBindings, QueueProps}}
+        {OldBindings, _OldQueueProps} ->
+            %% Asked for again. What is kept for a queue is `{Bindings,
+            %% QueueProps}', and its bindings stay a list with each binding
+            %% once: the next channel to replace a lost one is set up from
+            %% it, and a module that adds a queue on hearing of the one
+            %% before it asks again on every such channel.
+            AllBindings = Bindings ++ (OldBindings -- Bindings),
+            {Q, State#state{other_queues=[{Q, {AllBindings, QueueProps}}
                                          | props:delete(QueueName, OtherQueues)
                                          ]}}
     end.
