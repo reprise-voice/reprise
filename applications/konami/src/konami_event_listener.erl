@@ -51,12 +51,9 @@
 
 %% By convention, we put the options here in macros, but not required.
 -define(BINDINGS, [{'self', []}]).
--define(RESPONDERS, [{{?MODULE, 'handle_call_event'}
-                     ,[{<<"call_event">>, <<"*">>}
-                      ,{<<"error">>, <<"dialplan">>}
-                      ]
-                     }
-                    ,{{?MODULE, 'handle_originate_event'}
+%% A call's events have no responder: handle_event/2 relays them itself, in
+%% the order they were delivered.
+-define(RESPONDERS, [{{?MODULE, 'handle_originate_event'}
                      ,[{<<"resource">>, <<"*">>}
                       ,{<<"dialplan">>, <<"originate_ready">>}
                       ,{<<"error">>, <<"originate_resp">>}
@@ -366,12 +363,31 @@ handle_info(_Info, State) ->
     {'noreply', State}.
 
 %%------------------------------------------------------------------------------
-%% @doc Allows listener to pass options to handlers.
+%% @doc Relays a call's events from the listener itself, in the order the
+%% queue delivered them, and leaves every other event to its responder.
+%%
+%% A responder runs each message in a process of its own, and two of those
+%% race. The digits of a feature code pressed in quick succession are
+%% published microseconds apart, and reached the state machine as the code
+%% and then the binding digit: it ignored the first, armed on the second,
+%% and timed out having collected nothing.
 %% @end
 %%------------------------------------------------------------------------------
--spec handle_event(kz_json:object(), kz_term:proplist()) -> gen_listener:handle_event_return().
-handle_event(_JObj, _State) ->
-    {'reply', []}.
+-spec handle_event(kz_json:object(), state()) -> gen_listener:handle_event_return().
+handle_event(JObj, _State) ->
+    case kz_api:event_type(JObj) of
+        {<<"call_event">>, _} -> relay_call_event(JObj);
+        {<<"error">>, <<"dialplan">>} -> relay_call_event(JObj);
+        _ -> {'reply', []}
+    end.
+
+-spec relay_call_event(kz_json:object()) -> 'ignore'.
+relay_call_event(JObj) ->
+    try handle_call_event(JObj, [])
+    catch
+        _E:_R -> lager:debug("dropping a call event that could not be relayed: ~s: ~p", [_E, _R])
+    end,
+    'ignore'.
 
 %%------------------------------------------------------------------------------
 %% @doc This function is called by a `gen_server' when it is about to
