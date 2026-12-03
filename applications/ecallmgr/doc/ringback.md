@@ -5,14 +5,25 @@ codec.
 
 ## Two settings
 
-`system_config/ecallmgr` has two ringback settings. Each applies only when
-the call has no ringback of its own (a `Ringback-Media` on the route, or a
-`Ringback` on the bridge).
+`system_config/ecallmgr` has two ringback settings. Each gives way to the
+call's own ringback for the same caller:
 
-| Setting | Played to | Default |
-|---|---|---|
-| `default_ringback` | a caller not answered yet | unset: none |
-| `default_transfer_ringback` | a caller already answered (after a menu, on a transfer, a queue offering to an agent) | `default_ringback` when that is set, otherwise `%(2000,4000,440,480)` |
+| Setting | Played to | Default | Gives way to |
+|---|---|---|---|
+| `default_ringback` | a caller not answered yet | unset: none | the route's `Ringback-Media` (a callflow's `ringback.early`), a bridge's `Ringback` |
+| `default_transfer_ringback` | a caller already answered (after a menu, on a transfer, a queue offering to an agent) | `default_ringback` when that is set, otherwise `%(2000,4000,440,480)` | the route's `Transfer-Media` (a callflow's `ringback.transfer`), a bridge's `Ringback` |
+
+A route's `Ringback-Media` is not played to a caller already answered: with
+no `Transfer-Media`, that caller hears `default_transfer_ringback`. A bridge's
+`Ringback` is played to its caller answered or not.
+
+The route response marks the ringbacks it set from the call's own media
+(the custom channel vars `Route-Ringback` and `Route-Transfer-Ringback`). A
+bridge without a `Ringback` of its own leaves those to the caller and exports
+the defaults only to the legs it creates (`nolocal:`), as it did before for
+every caller. It reads the marks from ecallmgr's channel record, which has
+them once FreeSWITCH reports the route's channel vars; a bridge that comes
+before that sets the defaults over the route's ringback, as before.
 
 ecallmgr sets these on the call as FreeSWITCH's `ringback` and
 `transfer_ringback`. FreeSWITCH plays `transfer_ringback` to a caller it has

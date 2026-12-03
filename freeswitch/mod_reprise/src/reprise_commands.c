@@ -561,6 +561,28 @@ static void sendevent_headers(cJSON *headers, switch_event_t *event)
 
 /* Fire-Event-Name (+ Fire-Event-Subclass for CUSTOM) with Headers, fired
  * into the switch; with a Call-ID the channel's data is attached first */
+/* the channel's data on an event fired for a call. A CHANNEL_SYNC is
+ * ecallmgr asking about a channel: when the channel is gone the event says
+ * so (Channel-Not-Found) instead of going out without channel data, which
+ * ecallmgr could only wait out. Returns whether the channel was found. */
+static int sendevent_channel_data(switch_event_t *event, switch_event_types_t type, const char *subclass,
+								  const char *call_id)
+{
+	switch_core_session_t *session;
+
+	if (zstr(call_id)) return 0;
+	if ((session = switch_core_session_locate(call_id))) {
+		switch_channel_event_set_data(switch_core_session_get_channel(session), event);
+		switch_core_session_rwunlock(session);
+		return 1;
+	}
+	if (type == SWITCH_EVENT_CUSTOM && !zstr(subclass) && !strcasecmp(subclass, "CHANNEL_SYNC")) {
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Channel-Not-Found", "true");
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "CHANNEL_SYNC for %s: no such channel\n", call_id);
+	}
+	return 0;
+}
+
 static void handle_sendevent(reprise_worker_t *worker, amqp_connection_state_t state, reprise_req_t *req, cJSON *json)
 {
 	const char *name = jstr(json, "Fire-Event-Name");
@@ -568,7 +590,6 @@ static void handle_sendevent(reprise_worker_t *worker, amqp_connection_state_t s
 	const char *call_id = jstr(json, "Call-ID");
 	switch_event_types_t type;
 	switch_event_t *event = NULL;
-	switch_core_session_t *session;
 
 	if (zstr(name) || switch_name_event(name, &type) != SWITCH_STATUS_SUCCESS) {
 		send_reply(worker, state, req->server_id, req->msg_id, req->from_pid, api_reply(0, "-ERR unknown event name"));
@@ -583,10 +604,7 @@ static void handle_sendevent(reprise_worker_t *worker, amqp_connection_state_t s
 		send_reply(worker, state, req->server_id, req->msg_id, req->from_pid, api_reply(0, "-ERR cannot create event"));
 		return;
 	}
-	if (!zstr(call_id) && (session = switch_core_session_locate(call_id))) {
-		switch_channel_event_set_data(switch_core_session_get_channel(session), event);
-		switch_core_session_rwunlock(session);
-	}
+	sendevent_channel_data(event, type, subclass, call_id);
 	sendevent_headers(cJSON_GetObjectItem(json, "Headers"), event);
 	if (type == SWITCH_EVENT_NOTIFY) {
 		/* ecallmgr_fs_notify's contact form (reprise_compat.c) */

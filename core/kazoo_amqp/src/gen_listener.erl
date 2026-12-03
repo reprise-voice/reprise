@@ -1267,20 +1267,28 @@ maybe_event_matches_key(_A, _B) -> 'false'.
           {'ok', binary()} |
           {'error', _}.
 start_amqp(Props, AutoAck) ->
-    QueueProps = props:get_value('queue_options', Props, []),
-    QueueName0 = props:get_value('queue_name', Props, <<>>),
-    ConsumeOptions = props:get_value('consume_options', Props, []),
-
-    case kz_amqp_util:new_queue(QueueName0, QueueProps) of
+    case declare_queue(Props) of
         {'error', _}=E -> E;
-        QueueName1 ->
-            set_qos(QueueName0, props:get_value('basic_qos', Props)),
-            case start_consumer(QueueName1, maybe_configure_auto_ack(ConsumeOptions, AutoAck)) of
-                'ok' ->
-                    lager:debug("queue started: ~s", [QueueName1]),
-                    {'ok', QueueName1};
-                {'error', _}=E -> E
-            end
+        QueueName -> consume_queue(QueueName, Props, AutoAck)
+    end.
+
+-spec declare_queue(kz_term:proplist()) -> binary() | {'error', any()}.
+declare_queue(Props) ->
+    kz_amqp_util:new_queue(props:get_value('queue_name', Props, <<>>)
+                          ,props:get_value('queue_options', Props, [])
+                          ).
+
+-spec consume_queue(binary(), kz_term:proplist(), boolean()) ->
+          {'ok', binary()} |
+          {'error', _}.
+consume_queue(QueueName, Props, AutoAck) ->
+    ConsumeOptions = props:get_value('consume_options', Props, []),
+    set_qos(props:get_value('queue_name', Props, <<>>), props:get_value('basic_qos', Props)),
+    case start_consumer(QueueName, maybe_configure_auto_ack(ConsumeOptions, AutoAck)) of
+        'ok' ->
+            lager:debug("queue started: ~s", [QueueName]),
+            {'ok', QueueName};
+        {'error', _}=E -> E
     end.
 
 -spec set_qos(binary(), 'undefined' | non_neg_integer()) -> 'ok'.
@@ -1370,7 +1378,8 @@ start_timer(_) -> 'undefined'.
 %% and consumed on the channel held now. The two differ between channels,
 %% and on a channel whose extra queues were not all restored: restoring
 %% them stops at the first that fails, and the listener goes on holding
-%% them all.
+%% them all, except one the broker refused to declare (see
+%% `declare_other_queue/1'), which it lets go.
 -spec add_other_queue(binary(), kz_term:proplist(), kz_term:proplist(), state()) -> {kz_term:ne_binary(), state()}.
 add_other_queue(<<>>, QueueProps, Bindings, State) ->
     start_other_queue(QueueProps, QueueProps, Bindings, State);
@@ -1425,12 +1434,50 @@ start_other_queue(StartProps, QueueProps, Bindings, #state{other_queues=OtherQue
                                                           ,live_queues=LiveQueues
                                                           ,auto_ack=AutoAck
                                                           }=State) ->
-    {'ok', Q} = start_amqp(StartProps, AutoAck),
+    Declared = declare_other_queue(StartProps),
+    {'ok', Q} = consume_queue(Declared, StartProps, AutoAck),
     gen_server:cast(self(), {?MODULE, {'created_queue', Q}}),
     _ = [create_binding(Type, BindProps, Q) || {Type, BindProps} <- Bindings],
     {Q, State#state{other_queues=[{Q, {Bindings, QueueProps}} | OtherQueues]
                    ,live_queues=[Q | lists:delete(Q, LiveQueues)]
                    }}.
+
+%% The broker refuses a declaration with 406 PRECONDITION_FAILED when a
+%% queue of that name exists with other arguments, 403 ACCESS_REFUSED
+%% without configure permission, and 404 NOT_FOUND for a passive
+%% declaration of a queue it does not have. Each comes back on every
+%% channel, and closes the channel each time. They are raised as
+%% `queue_refused', so that the restore on a new channel drops that one
+%% queue instead of giving up on all of them. A module's own `add_queue'
+%% still crashes the listener on one, as it did when this was a badmatch.
+%% 405 RESOURCE_LOCKED is left out: an exclusive queue held by another
+%% connection is also what a lost connection leaves until the broker reaps
+%% it, and that clears. Any other failure, such as a timeout, is still a
+%% badmatch.
+-spec declare_other_queue(kz_term:proplist()) -> binary().
+declare_other_queue(StartProps) ->
+    case declare_queue(StartProps) of
+        {'error', Error}=E ->
+            case server_close(Error) of
+                {'server_initiated_close', Code, _Text}=Reason
+                  when Code =:= 403; Code =:= 404; Code =:= 406 ->
+                    erlang:error({'queue_refused', props:get_value('queue_name', StartProps, <<>>), Reason});
+                _ ->
+                    erlang:error({'badmatch', E})
+            end;
+        Declared -> Declared
+    end.
+
+%% The channel's own close, as the error from a declaration carries it.
+%% `kz_amqp_channel' catches the exit of the call to a channel the broker
+%% closes, and returns its reason as it is:
+%% `{{shutdown, {server_initiated_close, Code, Text}}, {gen_server, call, _}}'.
+%% `kz_amqp_util:new_queue/2' unwraps that only from an exit it catches
+%% itself.
+-spec server_close(any()) -> {'server_initiated_close', integer(), binary()} | 'undefined'.
+server_close({'server_initiated_close', _Code, _Text}=Close) -> Close;
+server_close({{'shutdown', {'server_initiated_close', _Code, _Text}=Close}, _Call}) -> Close;
+server_close(_Error) -> 'undefined'.
 
 -spec handle_module_call(any(), kz_term:pid_ref(), state()) -> handle_call_return().
 handle_module_call(Request, From, #state{module=Module
@@ -1832,6 +1879,7 @@ start_other_queue_fold({QueueName, {Bindings, QueueParams}}, State) ->
 -spec handle_amqp_started(state()) -> state().
 handle_amqp_started(#state{params=Params
                           ,queue=QueueName
+                          ,other_queues=OtherQueues
                           }=State) ->
     try
         State1 = start_initial_bindings(State),
@@ -1840,6 +1888,11 @@ handle_amqp_started(#state{params=Params
         gen_server:cast(self(), {?MODULE, {'created_queue', QueueName}}),
         maybe_start_other_queues(State1)
     catch
+        'error':{'queue_refused', Refused, Reason} ->
+            lager:warning("broker refused to declare queue ~s (~p), no longer restoring it"
+                         ,[Refused, Reason]
+                         ),
+            handle_amqp_errored(State#state{other_queues=props:delete(Refused, OtherQueues)});
         Exc:Msg:_ST ->
             lager:warning("error handling amqp started: ~p / ~p", [Exc, Msg]),
             handle_amqp_errored(State)

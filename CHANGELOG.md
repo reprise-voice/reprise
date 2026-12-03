@@ -119,6 +119,20 @@ All notable changes to Reprise are recorded here. The format follows
   the end of the table and logged as complete. It now logs a WARNING
   (`registrar sync to ... incomplete`) when the table cannot be read or the
   replay ends short of the highest id the table held when it began.
+- A listener whose extra queue the broker will no longer declare comes back
+  after a broker outage without it, instead of never coming back. On a
+  channel that replaces a lost one, a listener declares its extra queues
+  again; when the broker refused one, typically with `PRECONDITION_FAILED`
+  because a queue of that name now exists with other arguments, the
+  listener gave up on the channel and tried again on the next one. The
+  broker closes the channel on each refusal and the next one comes at
+  once: against RabbitMQ 3.13 the listener was refused about 400 times a
+  second, logging `error handling amqp started` each time, and its other
+  extra queues went unconsumed. A declaration refused with
+  `PRECONDITION_FAILED`, `ACCESS_REFUSED` or `NOT_FOUND` now drops that
+  queue with a warning, `broker refused to declare queue ...`, and the
+  next channel restores the others. A listener whose module asks for such
+  a queue while consuming still crashes, as before.
 
 ### Changed
 

@@ -69,6 +69,7 @@
         ,running/3
         ,with_queue/2
         ,queued_applications/1
+        ,exception_error/1
         ]).
 -endif.
 
@@ -85,6 +86,8 @@
 -include("ecallmgr.hrl").
 
 -define(KEEP_ALIVE, 2 * ?MILLISECONDS_IN_SECOND).
+%% gen_server:call/2's own default, written out
+-define(CALL_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
 
 -type insert_at_options() :: 'now' | 'head' | 'tail' | 'flush' | 'interrupt'.
 
@@ -147,7 +150,7 @@ hostname(Srv) ->
 
 -spec queue_name(kz_term:api_pid()) -> kz_term:api_ne_binary().
 queue_name('undefined') -> 'undefined';
-queue_name(Srv) when is_pid(Srv) -> gen_server:call(Srv, 'queue_name');
+queue_name(Srv) when is_pid(Srv) -> gen_server:call(Srv, 'queue_name', ?CALL_TIMEOUT);
 queue_name(_) -> 'undefined'.
 
 -spec other_legs(pid()) -> kz_term:ne_binaries().
@@ -1117,8 +1120,27 @@ execute_control_request(Cmd, #state{node=Node
         _A:Error:ST ->
             lager:debug("exception (~s) while executing ~s: ~p", [_A, Application, Error]),
             kz_log:log_stacktrace(ST),
-            send_error_resp(Node, CallId, Cmd, Error)
+            send_error_resp(Node, CallId, Cmd, exception_error(Error))
     end.
+
+%%------------------------------------------------------------------------------
+%% @doc The Dialplan-Error for an exception: the error response carries it
+%% as a binary, and an arbitrary term (a case_clause with its value, say)
+%% has none, so reporting the exception crashed the control process.
+%%
+%% A reason's tag names the exception, not the channel: a tag that reads as
+%% a gone channel (a `{timeout, {gen_server, call, _}}' exit, say) becomes
+%% `exception', so the channel's state is asked for instead of reported DOWN.
+%% @end
+%%------------------------------------------------------------------------------
+-spec exception_error(any()) -> atom() | binary().
+exception_error(Error) when is_atom(Error); is_binary(Error) -> Error;
+exception_error({Error, _}) when is_atom(Error) ->
+    case is_down_error(Error) of
+        'true' -> 'exception';
+        'false' -> Error
+    end;
+exception_error(_Error) -> 'exception'.
 
 -spec which_call_leg(kz_term:ne_binary(), kz_term:ne_binaries(), kz_term:ne_binary()) -> kz_term:ne_binary().
 which_call_leg(CallId, _OtherLegs, CallId) -> CallId;
@@ -1277,20 +1299,21 @@ cancel_timers(#state{sanity_check_tref=SCTRef
     catch (erlang:cancel_timer(KATRef)).
 
 -spec maybe_query_state(atom(), kz_term:ne_binary(), any()) -> {kz_term:ne_binary(), kz_term:ne_binary()}.
-maybe_query_state(_Node, _CallId, 'baduuid') ->
-    {<<"DOWN">>, <<"DOWN">>};
-maybe_query_state(_Node, _CallId, 'NODE_DOWN') ->
-    {<<"DOWN">>, <<"DOWN">>};
-maybe_query_state(_Node, _CallId, 'DOWN') ->
-    {<<"DOWN">>, <<"DOWN">>};
-maybe_query_state(_Node, _CallId, 'nosession') ->
-    {<<"DOWN">>, <<"DOWN">>};
-maybe_query_state(_Node, _CallId, 'timeout') ->
-    {<<"DOWN">>, <<"DOWN">>};
-maybe_query_state(_Node, _CallId, <<"invalid session", _/binary>>) ->
-    {<<"DOWN">>, <<"DOWN">>};
-maybe_query_state(Node, CallId, _Error) ->
-    query_state(Node, CallId).
+maybe_query_state(Node, CallId, Error) ->
+    case is_down_error(Error) of
+        'true' -> {<<"DOWN">>, <<"DOWN">>};
+        'false' -> query_state(Node, CallId)
+    end.
+
+%% errors that mean the channel is gone: reported DOWN without asking
+-spec is_down_error(any()) -> boolean().
+is_down_error('baduuid') -> 'true';
+is_down_error('NODE_DOWN') -> 'true';
+is_down_error('DOWN') -> 'true';
+is_down_error('nosession') -> 'true';
+is_down_error('timeout') -> 'true';
+is_down_error(<<"invalid session", _/binary>>) -> 'true';
+is_down_error(_Error) -> 'false'.
 
 -spec query_state(atom(), kz_term:ne_binary()) -> {kz_term:ne_binary(), kz_term:ne_binary()}.
 query_state(Node, CallId) ->

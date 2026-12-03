@@ -60,6 +60,14 @@
         ,set_channels_update_strategy/1
         ]).
 
+-ifdef(TEST).
+-export([sync_plan/2
+        ,run_bounded/3
+        ,insert_renewed/2
+        ,remove_unlisted/2
+        ]).
+-endif.
+
 -export([init/1
         ,handle_call/3
         ,handle_cast/2
@@ -74,6 +82,8 @@
 -elvis([{elvis_style, no_debug_call, disable}]).
 
 -define(SERVER, ?MODULE).
+%% gen_server:call/2's own default, written out
+-define(CALL_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
 
 -define(RESPONDERS, [{{?MODULE, 'handle_query_auth_id'}
                      ,[{<<"channel">>, <<"query_auth_id_req">>}]
@@ -650,26 +660,8 @@ handle_cast({'sync_channels', Node, Channels}, State) ->
                  ,[{'=:=', '$2', {'const', Node}}]
                  ,['$1']}
                 ],
-    CachedChannels = sets:from_list(ets:select(?CHANNELS_TBL, MatchSpec)),
-    SyncChannels = sets:from_list(Channels),
-    Remove = sets:subtract(CachedChannels, SyncChannels),
-    Add = sets:subtract(SyncChannels, CachedChannels),
-    _ = [delete_and_maybe_disconnect(Node, UUID, ets:lookup(?CHANNELS_TBL, UUID))
-         || UUID <- sets:to_list(Remove)
-        ],
-    _ = [begin
-             lager:debug("trying to add channel ~s to cache during sync with ~s", [UUID, Node]),
-             case ecallmgr_fs_channel:renew(Node, UUID) of
-                 {'error', _R} -> lager:warning("failed to sync channel ~s: ~p", [UUID, _R]);
-                 {'ok', C} ->
-                     lager:debug("added channel ~s to cache during sync with ~s", [UUID, Node]),
-                     ets:insert(?CHANNELS_TBL, C),
-                     PublishReconect = kapps_config:get_boolean(?APP_NAME, <<"publish_channel_reconnect">>, 'false'),
-                     handle_channel_reconnected(C, PublishReconect)
-             end
-         end
-         || UUID <- sets:to_list(Add)
-        ],
+    {Remove, Add} = sync_plan(ets:select(?CHANNELS_TBL, MatchSpec), Channels),
+    _ = start_channels_sync(Node, Remove, Add),
     {'noreply', State, 'hibernate'};
 handle_cast({'flush_node', Node}, State) ->
     lager:debug("flushing all channels in cache associated to node ~s", [Node]),
@@ -1105,6 +1097,166 @@ hangup_old_channel([UUID, Node, Started]) ->
                ,[UUID, Node, kz_time:pretty_print_datetime(Started)]),
     freeswitch:api(Node, 'uuid_kill', UUID).
 
+%%------------------------------------------------------------------------------
+%% @doc Which cached channels the node no longer has, and which of the node's
+%% channels the cache is missing.
+%% @end
+%%------------------------------------------------------------------------------
+-spec sync_plan(kz_term:ne_binaries(), kz_term:ne_binaries()) ->
+          {kz_term:ne_binaries(), kz_term:ne_binaries()}.
+sync_plan(Cached, Listed) ->
+    CachedSet = sets:from_list(Cached),
+    ListedSet = sets:from_list(Listed),
+    {sets:to_list(sets:subtract(CachedSet, ListedSet))
+    ,sets:to_list(sets:subtract(ListedSet, CachedSet))
+    }.
+
+%%------------------------------------------------------------------------------
+%% @doc Bring the cache in line with the node's channels, outside the server.
+%%
+%% Each renewal asks FreeSWITCH for the channel and waits up to 5 s for the
+%% answer; done one after another in the server, a sync of a node with many
+%% channels kept it from serving inserts and queries for minutes. Removals
+%% ask FreeSWITCH too (see remove_unlisted/2). Both run in their own
+%% processes, a bounded number at a time.
+%% @end
+%%------------------------------------------------------------------------------
+-spec start_channels_sync(atom(), kz_term:ne_binaries(), kz_term:ne_binaries()) -> 'ok' | pid().
+start_channels_sync(_Node, [], []) -> 'ok';
+start_channels_sync(Node, Remove, Add) ->
+    kz_process:spawn(fun sync_node_channels/3, [Node, Remove, Add]).
+
+-spec sync_node_channels(atom(), kz_term:ne_binaries(), kz_term:ne_binaries()) -> 'ok'.
+sync_node_channels(Node, Remove, Add) ->
+    Concurrency = erlang:max(1, kapps_config:get_integer(?APP_NAME, <<"sync_channels_concurrency">>, 10)),
+    PublishReconnect = kapps_config:get_boolean(?APP_NAME, <<"publish_channel_reconnect">>, 'false'),
+    lager:info("syncing channels of ~s: ~b cached but not listed, ~b listed but not cached, ~b at a time"
+              ,[Node, length(Remove), length(Add), Concurrency]
+              ),
+    Start = erlang:monotonic_time('millisecond'),
+    Removed = run_bounded(fun(UUID) -> remove_unlisted(Node, UUID) end, Remove, Concurrency),
+    Renewed = run_bounded(fun(UUID) -> renew_channel(Node, UUID, PublishReconnect) end
+                         ,Add
+                         ,Concurrency
+                         ),
+    lager:info("synced channels of ~s in ~b ms: ~p"
+              ,[Node, erlang:monotonic_time('millisecond') - Start, count_results(Removed ++ Renewed)]
+              ).
+
+%%------------------------------------------------------------------------------
+%% @doc Remove a cached channel the node did not list, unless FreeSWITCH
+%% has it.
+%%
+%% The list is taken before the sync is handled: a channel whose
+%% CHANNEL_CREATE was inserted in between is cached but not listed, and
+%% removing it (with a disconnect, if handled here) would drop a live call
+%% from the cache. FreeSWITCH confirming the channel keeps it; a channel it
+%% does not have, or that cannot be checked, is removed as the list says.
+%% @end
+%%------------------------------------------------------------------------------
+-spec remove_unlisted(atom(), kz_term:ne_binary()) -> 'removed' | 'kept'.
+remove_unlisted(Node, UUID) ->
+    kz_log:put_callid(UUID),
+    case freeswitch:api(Node, 'uuid_exists', UUID) of
+        {'ok', <<"true">>} ->
+            lager:debug("channel ~s is on ~s but was not listed (started meanwhile), keeping it", [UUID, Node]),
+            'kept';
+        _Else ->
+            _ = delete_and_maybe_disconnect(Node, UUID, ets:lookup(?CHANNELS_TBL, UUID)),
+            'removed'
+    end.
+
+-spec renew_channel(atom(), kz_term:ne_binary(), boolean()) ->
+          'added' | 'exists' | 'gone' | 'not_found' | 'timeout' | 'badarg'.
+renew_channel(Node, UUID, PublishReconnect) ->
+    kz_log:put_callid(UUID),
+    case ecallmgr_fs_channel:renew(Node, UUID) of
+        {'error', 'not_found'} ->
+            lager:debug("channel ~s is gone from ~s, not syncing it", [UUID, Node]),
+            'not_found';
+        {'error', R} ->
+            lager:warning("failed to sync channel ~s: ~p", [UUID, R]),
+            R;
+        {'ok', Channel} ->
+            insert_renewed(Channel, PublishReconnect)
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Insert a renewed channel unless the table has it already, then make
+%% sure FreeSWITCH still has it.
+%%
+%% A CHANNEL_CREATE (or a later sync) may have inserted the channel while it
+%% was being renewed; that record is kept, the renewal's data is dropped.
+%%
+%% The renewal runs outside the server, so a CHANNEL_DESTROY (or a flush of
+%% the node) handled between the reply and the insert finds nothing to
+%% delete, and the insert would bring the channel back for good. FreeSWITCH
+%% takes a session out of its table before it fires CHANNEL_DESTROY, so
+%% asking it after the insert closes that window: a channel it no longer
+%% has, or that cannot be checked, is removed again (the next sync adds a
+%% live one back). A destroy handled after the insert deletes it as usual.
+%% @end
+%%------------------------------------------------------------------------------
+-spec insert_renewed(channel(), boolean()) -> 'added' | 'exists' | 'gone'.
+insert_renewed(#channel{uuid=UUID, node=Node}=Channel, PublishReconnect) ->
+    case ets:insert_new(?CHANNELS_TBL, Channel) of
+        'true' ->
+            confirm_renewed(Channel, PublishReconnect, freeswitch:api(Node, 'uuid_exists', UUID));
+        'false' ->
+            lager:debug("channel ~s was added during sync with ~s, keeping it", [UUID, Node]),
+            'exists'
+    end.
+
+-spec confirm_renewed(channel(), boolean(), any()) -> 'added' | 'gone'.
+confirm_renewed(#channel{uuid=UUID, node=Node}=Channel, PublishReconnect, {'ok', <<"true">>}) ->
+    lager:debug("added channel ~s to cache during sync with ~s", [UUID, Node]),
+    handle_channel_reconnected(Channel, PublishReconnect),
+    'added';
+confirm_renewed(#channel{uuid=UUID, node=Node}, _PublishReconnect, Exists) ->
+    _ = ets:select_delete(?CHANNELS_TBL, channel_match_for_delete(UUID, Node)),
+    lager:debug("channel ~s left ~s during its renewal (uuid_exists: ~p), removed it"
+               ,[UUID, Node, Exists]
+               ),
+    'gone'.
+
+-spec count_results([atom() | {'crashed', any()}]) -> kz_term:proplist().
+count_results(Results) ->
+    Counts = lists:foldl(fun({'crashed', _}, Acc) -> maps:update_with('crashed', fun(N) -> N + 1 end, 1, Acc);
+                            (R, Acc) -> maps:update_with(R, fun(N) -> N + 1 end, 1, Acc)
+                         end
+                        ,#{}
+                        ,Results
+                        ),
+    lists:sort(maps:to_list(Counts)).
+
+%%------------------------------------------------------------------------------
+%% @doc Apply `Fun' to each item, each in its own process, at most `Max' at a
+%% time. Returns the results in completion order; an item whose process
+%% died gives `{crashed, Reason}'.
+%% @end
+%%------------------------------------------------------------------------------
+-spec run_bounded(fun((A) -> B), [A], pos_integer()) -> [B | {'crashed', any()}].
+run_bounded(Fun, Items, Max) ->
+    run_bounded(Fun, Items, Max, #{}, []).
+
+run_bounded(_Fun, [], _Max, Running, Acc)
+  when map_size(Running) =:= 0 ->
+    Acc;
+run_bounded(Fun, [Item | Items], Max, Running, Acc)
+  when map_size(Running) < Max ->
+    {_Pid, Ref} = kz_process:spawn_monitor(fun(I) -> exit({'run_bounded', Fun(I)}) end, [Item]),
+    run_bounded(Fun, Items, Max, Running#{Ref => Item}, Acc);
+run_bounded(Fun, Items, Max, Running, Acc) ->
+    receive
+        {'DOWN', Ref, 'process', _Pid, Reason}
+          when is_map_key(Ref, Running) ->
+            Result = case Reason of
+                         {'run_bounded', R} -> R;
+                         Other -> {'crashed', Other}
+                     end,
+            run_bounded(Fun, Items, Max, maps:remove(Ref, Running), [Result | Acc])
+    end.
+
 -spec delete_and_maybe_disconnect(atom(), kz_term:ne_binary(), [channel()]) -> 'ok' | 'true'.
 delete_and_maybe_disconnect(Node, UUID, [#channel{handling_locally='true'}=Channel]) ->
     lager:debug("emitting channel disconnect ~s during sync with ~s", [UUID, Node]),
@@ -1162,9 +1314,9 @@ do_channel_insert('concurrency', 'new_channel', #channel{uuid=UUID}=Channel) ->
 do_channel_insert('concurrency', 'new_or_update', Channel) ->
     ets:insert(?CHANNELS_TBL, Channel);
 do_channel_insert('server', Action, Channel) ->
-    gen_server:call(?SERVER, {Action, Channel});
+    gen_server:call(?SERVER, {Action, Channel}, ?CALL_TIMEOUT);
 do_channel_insert(_Other, Action, Channel) ->
-    gen_server:call(?SERVER, {Action, Channel}).
+    gen_server:call(?SERVER, {Action, Channel}, ?CALL_TIMEOUT).
 
 do_channel_destroy(UUID, Node) ->
     Strategy = persistent_term:get('channels_update_strategy', 'server'),

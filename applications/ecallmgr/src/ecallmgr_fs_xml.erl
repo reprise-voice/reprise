@@ -46,6 +46,13 @@
 -export([variables_el/1, variable_el/2]).
 -export([hunt_context/1, context/1, context/2]).
 
+-ifdef(TEST).
+-export([route_resp_ringback/1
+        ,route_resp_transfer_ringback/1
+        ,route_resp_ccvs/1
+        ]).
+-endif.
+
 -include("ecallmgr.hrl").
 
 -spec acl_xml(kz_json:object()) -> {'ok', iolist()}.
@@ -496,9 +503,19 @@ no_channel_data_updates(Bin) ->
 route_resp_ccvs(JObj) ->
     CCVs = [{<<"Application-Name">>, kz_json:get_value(<<"App-Name">>, JObj)}
            ,{<<"Application-Node">>, kz_json:get_value(<<"Node">>, JObj)}
-           | kz_json:to_proplist(<<"Custom-Channel-Vars">>, JObj)
+           | route_ringback_ccvs(JObj) ++ kz_json:to_proplist(<<"Custom-Channel-Vars">>, JObj)
            ],
     action_el(<<"kz_multiset_encoded">>, no_channel_data_updates(route_ccvs_list(CCVs))).
+
+%% Which of ringback and transfer_ringback the route response sets from a
+%% ringback of the call's own, recorded so that a bridge on the channel leaves
+%% them be (ecallmgr_fs_bridge:ringback_exports/3).
+-spec route_ringback_ccvs(kz_json:object()) -> kz_term:proplist().
+route_ringback_ccvs(JObj) ->
+    [{CCV, <<"true">>}
+     || {Key, CCV, _Var} <- ?ROUTE_RINGBACK_CCVS,
+        kz_json:get_value(Key, JObj) =/= 'undefined'
+    ].
 
 -spec route_resp_cavs(kz_json:object()) -> kz_types:xml_el() | 'undefined'.
 route_resp_cavs(JObj) ->

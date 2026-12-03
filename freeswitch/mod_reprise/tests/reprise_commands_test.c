@@ -54,6 +54,33 @@ FST_TEST_BEGIN(channel_headers_do_not_become_body)
 }
 FST_TEST_END()
 
+/* a CHANNEL_SYNC for a channel FreeSWITCH no longer has says so; other
+ * events for an unknown call id go out as before */
+FST_TEST_BEGIN(sendevent_gone_channel)
+{
+	switch_event_t *event = NULL;
+
+	switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, "CHANNEL_SYNC");
+	fst_check_int_equals(sendevent_channel_data(event, SWITCH_EVENT_CUSTOM, "CHANNEL_SYNC",
+												"11111111-2222-3333-4444-555555555555"), 0);
+	fst_check_string_equals(switch_event_get_header(event, "Channel-Not-Found"), "true");
+	fst_check(switch_event_get_header(event, "Unique-ID") == NULL);
+	switch_event_destroy(&event);
+
+	switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, "CHANNEL_METAFLOW");
+	fst_check_int_equals(sendevent_channel_data(event, SWITCH_EVENT_CUSTOM, "CHANNEL_METAFLOW",
+												"11111111-2222-3333-4444-555555555555"), 0);
+	fst_check(switch_event_get_header(event, "Channel-Not-Found") == NULL);
+	switch_event_destroy(&event);
+
+	/* no call id: nothing to look up, nothing to say */
+	switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, "CHANNEL_SYNC");
+	fst_check_int_equals(sendevent_channel_data(event, SWITCH_EVENT_CUSTOM, "CHANNEL_SYNC", NULL), 0);
+	fst_check(switch_event_get_header(event, "Channel-Not-Found") == NULL);
+	switch_event_destroy(&event);
+}
+FST_TEST_END()
+
 FST_TEST_BEGIN(missing_body)
 {
 	switch_event_t *event = NULL;

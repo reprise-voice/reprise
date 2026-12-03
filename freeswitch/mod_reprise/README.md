@@ -147,6 +147,7 @@ counters they drive.
 | `REPRISE_CONNECT_TIMEOUT_MS` | 5000 | TCP connect to a broker (every connection: transport, workers, publishers) |
 | `REPRISE_RPC_TIMEOUT_MS` | 10000 | login, channel open, declares, binds, consume (rabbitmq-c's RPC timeout) |
 | `REPRISE_SEND_TIMEOUT_MS` | 15000 | how long sent frames may sit unacknowledged (`TCP_USER_TIMEOUT`); rabbitmq-c publishes with no deadline of its own, so this is what fails a publisher whose broker stops reading |
+| `REPRISE_KEY_MISSING_LOG_INTERVAL_MS` | 60000 | how often per event binding an event published with a routing key that lost a part is logged; each one is counted (`reprise status`, event bindings, `key-missing`), since a binding on the full key does not get it and the broker drops it without a trace |
 | `REPRISE_CONFIG_RETRY_MAX_MS` | 60000 | the longest wait before asking again for a kazoo.conf nobody answered (`reprise status` counts them as `unanswered`) |
 | `REPRISE_MAX_COMMAND_BYTES` | 1 MiB | a command body; larger ones are dropped after consumption |
 | `REPRISE_MAX_FETCH_REPLY_BYTES` | 4 MiB | a fetch reply body |

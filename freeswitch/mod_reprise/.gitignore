@@ -3,6 +3,7 @@
 reprise_test
 reprise_endpoint_test
 reprise_commands_test
+reprise_events_test
 tests/run/
 tests/security-results/
 

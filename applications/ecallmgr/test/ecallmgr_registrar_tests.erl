@@ -115,3 +115,33 @@ same_binding_test_() ->
 
 same(Held, Contact) ->
     ecallmgr_registrar:same_binding(Held, Contact).
+
+%% the cluster query ends in {timeout, Replies} when one ecallmgr does not
+%% answer: the registration another ecallmgr sent is still found
+fetch_registration_on_timeout_uses_replies_test() ->
+    Registration = kz_json:from_list([{<<"Username">>, <<"user">>}
+                                     ,{<<"Realm">>, <<"realm.example.invalid">>}
+                                     ,{<<"Contact">>, <<"sip:user@192.0.2.1:5060">>}
+                                     ,{<<"Event-Timestamp">>, 63900000000}
+                                     ]),
+    Resp = kz_json:from_list([{<<"Fields">>, [Registration]}
+                             ,{<<"Msg-ID">>, <<"msg-1">>}
+                              | kz_api:default_headers(<<"directory">>, <<"reg_query_resp">>, <<"ecallmgr">>, <<"1.0">>)
+                             ]),
+    ?assert(kapi_registration:query_resp_v(Resp)),
+    meck:new(kz_amqp_worker, ['non_strict', 'no_link']),
+    meck:new(kapps_config, ['non_strict', 'no_link']),
+    try
+        meck:expect(kapps_config, 'get_boolean', fun(_, _, Default) -> Default end),
+        meck:expect(kz_amqp_worker, 'call_collect', fun(_, _, _, _) -> {'timeout', [Resp]} end),
+        ?assertEqual({'ok', Registration}
+                    ,ecallmgr_registrar:fetch_registration(<<"user">>, <<"realm.example.invalid">>)
+                    ),
+        meck:expect(kz_amqp_worker, 'call_collect', fun(_, _, _, _) -> {'timeout', []} end),
+        ?assertEqual({'error', 'not_found'}
+                    ,ecallmgr_registrar:fetch_registration(<<"user">>, <<"realm.example.invalid">>)
+                    )
+    after
+        meck:unload(kapps_config),
+        meck:unload(kz_amqp_worker)
+    end.

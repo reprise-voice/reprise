@@ -18,6 +18,11 @@
 %%% channel that is gone, and did not get to on the one that replaced it,
 %%% is not there to be left alone: asked for, it is declared and consumed.
 %%%
+%%% Except a queue the broker refuses to declare on a new channel, as it
+%%% does a queue whose arguments differ from those of one it already has of
+%%% that name: refused once, it is refused on every channel after, so the
+%%% listener lets it go and restores the rest.
+%%%
 %%% No broker: the channel and the util calls that would reach it are
 %%% mocked, and this module is the listener's own callback module.
 %%%
@@ -45,6 +50,7 @@
 -define(OWN_QUEUE, <<"gen_listener_other_queues_tests">>).
 -define(NODE_QUEUE, <<"gen_listener_other_queues_tests_node">>).
 -define(SHARED_QUEUE, <<"gen_listener_other_queues_tests_shared">>).
+-define(HELD_QUEUE, <<"gen_listener_other_queues_tests_held">>).
 
 -define(QUEUE_PARAMS, [{'queue_options', [{'exclusive', 'false'}]}
                       ,{'consume_options', [{'exclusive', 'false'}]}
@@ -55,6 +61,7 @@
 %% A queue the module never asks for itself: only the test does, once.
 -define(LATE_QUEUE, <<"gen_listener_other_queues_tests_late">>).
 -define(LATE_BINDINGS, [{'conf', [{'doc_type', <<"late">>}]}]).
+-define(HELD_BINDINGS, [{'conf', [{'doc_type', <<"held">>}]}]).
 
 other_queues_test_() ->
     {'foreach'
@@ -98,6 +105,11 @@ other_queues_test_() ->
      ,fun(Listener) ->
               {"a queue first asked for with no channel is consumed once on the next one"
               ,fun() -> keeps_a_new_queue_for_the_next_channel(Listener) end
+              }
+      end
+     ,fun(Listener) ->
+              {"a queue the broker refuses to declare on a new channel is let go, and the rest restored"
+              ,fun() -> lets_go_of_a_refused_queue(Listener) end
               }
       end
      ]
@@ -270,6 +282,53 @@ keeps_a_new_queue_for_the_next_channel(Listener) ->
     Next = replace_channel(Listener),
     ?assertEqual(lists:sort([?OWN_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE, ?LATE_QUEUE]), consumed(Next)).
 
+%% The held queue is one the module asked for once, and does not ask for
+%% again on hearing of another. On the next channel the broker refuses its
+%% declaration as it would a queue whose arguments are not those of the
+%% queue of that name it has. It is the first the listener restores, so
+%% none of the others are restored by the listener on that channel; the
+%% module asks for those as it always does. On the channel after, the
+%% listener restores them, and does not try the held queue again.
+lets_go_of_a_refused_queue(Listener) ->
+    be_the_runner(),
+    first_channel(Listener),
+    {'ok', ?HELD_QUEUE} = gen_listener:add_queue(Listener, ?HELD_QUEUE, ?QUEUE_PARAMS, ?HELD_BINDINGS),
+    _ = heard(Listener),
+    'ok' = meck:expect('kz_amqp_util', 'new_queue'
+                      ,fun(?HELD_QUEUE=Queue, _Options) ->
+                               ?RUNNER ! {'declared', Queue},
+                               refused(Queue);
+                          (Queue, _Options) -> Queue
+                       end
+                      ),
+
+    Refused = replace_channel(Listener),
+    ?assertEqual([?HELD_QUEUE], declared(Refused)),
+    ?assertEqual(lists:sort([?NODE_QUEUE, ?SHARED_QUEUE])
+                ,lists:sort(gen_listener:other_queues(Listener))
+                ),
+    ?assertEqual(lists:sort([?OWN_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE]), consumed(Refused)),
+    ?assertEqual([?NODE_QUEUE, ?SHARED_QUEUE], bound(Refused)),
+
+    Next = replace_channel(Listener),
+    ?assertEqual([], declared(Next)),
+    ?assertEqual(lists:sort([?OWN_QUEUE, ?NODE_QUEUE, ?SHARED_QUEUE]), consumed(Next)),
+    ?assertEqual([?NODE_QUEUE, ?SHARED_QUEUE], bound(Next)),
+    ?assert(lists:member({'notified', 'true'}, Next)),
+    ?assert(gen_listener:is_consuming(Listener)).
+
+%% What `kz_amqp_util:new_queue/2' returns when the broker refuses a
+%% declaration and closes the channel: the exit of the call to the channel,
+%% caught by `kz_amqp_channel' and returned with its call context.
+refused(Queue) ->
+    Text = <<"PRECONDITION_FAILED - inequivalent arg 'x-message-ttl' for queue '"
+             ,Queue/binary, "' in vhost '/'"
+           >>,
+    Declare = {'queue.declare', 0, Queue, 'false', 'false', 'false', 'true', 'false', []},
+    {'error', {{'shutdown', {'server_initiated_close', 406, Text}}
+              ,{'gen_server', 'call', [self(), {'call', Declare, 'none', self()}, 60000]}
+              }}.
+
 %% The process a test runs in is not the one that ran the setup, so each
 %% test takes the runner's name for itself before anything is sent to it.
 be_the_runner() ->
@@ -305,6 +364,8 @@ mailbox() ->
 bound(Heard) -> lists:sort([Queue || {'bound', Queue} <- Heard]).
 
 consumed(Heard) -> lists:sort([Queue || {'consumed', Queue} <- Heard]).
+
+declared(Heard) -> lists:sort([Queue || {'declared', Queue} <- Heard]).
 
 %% The bindings the listener keeps for one of its extra queues, found in its
 %% state as the entry `{Queue, {Bindings, QueueParams}}' rather than by where

@@ -78,8 +78,19 @@ channel_sync(#{node := Node, call_id := UUID, payload := JObj}) ->
         andalso kz_json:get_ne_binary_value(<<"Event-PID">>, JObj)
     of
         'false' -> lager:warning("sync not for this node ~s / ~s", [Node, EventNode]);
-        'undefined' -> ecallmgr_fs_channel:new_or_update(Node, UUID, JObj);
+        'undefined' -> maybe_new_or_update(Node, UUID, JObj);
         Pid -> kz_term:to_pid(Pid) ! {'channel_sync', JObj}
+    end.
+
+%% a sync nobody waits for: only a live channel goes into the table
+-spec maybe_new_or_update(atom(), kz_term:api_ne_binary(), kz_json:object()) -> any().
+maybe_new_or_update(Node, UUID, JObj) ->
+    case ecallmgr_fs_channel:is_channel_sync_found(JObj) of
+        'true' -> ecallmgr_fs_channel:new_or_update(Node, UUID, JObj);
+        'false' ->
+            lager:debug("channel ~s not found on ~s, nothing to sync"
+                       ,[ecallmgr_fs_channel:channel_sync_call_id(JObj), Node]
+                       )
     end.
 
 -spec channel_bridge(map()) -> any().

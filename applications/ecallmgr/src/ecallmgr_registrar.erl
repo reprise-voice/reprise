@@ -45,7 +45,8 @@
         ]).
 
 -ifdef(TEST).
--export([breakup_contact/1]).
+-export([fetch_registration/2
+        ,breakup_contact/1]).
 -export([same_binding/2]).
 -endif.
 
@@ -831,14 +832,18 @@ fetch_registration(Username, Realm) ->
     case query_for_registration(Reg) of
         {'ok', JObjs} ->
             find_newest_fetched_registration(Username, Realm, JObjs);
+        {'timeout', JObjs} ->
+            %% one ecallmgr did not answer: the others' replies still count
+            lager:debug("not every ecallmgr answered the registration query for ~s@~s, using the ~b replies that came"
+                       ,[Username, Realm, length(JObjs)]
+                       ),
+            find_newest_fetched_registration(Username, Realm, JObjs);
         _Else ->
             lager:info("registration query for user ~s@~s failed: ~p", [Username, Realm, _Else]),
             {'error', 'not_found'}
     end.
 
--spec query_for_registration(kz_term:api_terms()) ->
-          {'ok', kz_json:objects()} |
-          {'error', any()}.
+-spec query_for_registration(kz_term:api_terms()) -> kz_amqp_worker:request_return().
 query_for_registration(Reg) ->
     kz_amqp_worker:call_collect(Reg
                                ,fun kapi_registration:publish_query_req/1
