@@ -8,6 +8,15 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Fixed
 
+- Kamailio no longer exits when an AMQP message has a field of the wrong
+  type. The kazoo module read string fields such as `Event-Category`,
+  `Msg-ID` and `Call-ID` out of each delivery without checking their type,
+  and a number, a null or an object there ended its AMQP process and Kamailio
+  with it. One such delivery on the `presence` exchange stopped every SBC
+  consuming it until each was restarted. The delivery is now logged and
+  dropped. The same goes for a websocket frame on the AMQP relay and for a
+  publish from the Kamailio script. The image pins the fork commit that has
+  the fix (reprise-voice/kamailio#6).
 - A BLF watcher no longer gets two NOTIFYs with one CSeq when it refreshes
   its subscription while an update for the same presentity is being handled.
   The presence role ran `subs_db_mode 3` with `notifier_processes 0`, so the
