@@ -369,9 +369,10 @@ static void reprise_config_fetch_service(reprise_conn_t *conn)
 		reprise_config_fetch_give_up(conn, why);
 	}
 
-	asked = reprise_globals.refetch_requested;
+	/* taken and cleared in one step: a refetch asked for in between would
+	 * otherwise be cleared unseen, and its request sent unmarked */
+	asked = __atomic_exchange_n(&reprise_globals.refetch_requested, 0, __ATOMIC_SEQ_CST);
 	if (!asked && !(conn->fetch_retry_at && now >= conn->fetch_retry_at)) return;
-	reprise_globals.refetch_requested = 0;
 	if (reprise_config_fetch_request(conn, asked) != SWITCH_STATUS_SUCCESS && asked) {
 		reprise_globals.refetch_requested = 1;
 	}
