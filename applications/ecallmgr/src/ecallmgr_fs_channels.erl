@@ -64,6 +64,7 @@
 -export([sync_plan/2
         ,run_bounded/3
         ,insert_renewed/2
+        ,remove_unlisted/2
         ]).
 -endif.
 
@@ -658,10 +659,7 @@ handle_cast({'sync_channels', Node, Channels}, State) ->
                  ,['$1']}
                 ],
     {Remove, Add} = sync_plan(ets:select(?CHANNELS_TBL, MatchSpec), Channels),
-    _ = [delete_and_maybe_disconnect(Node, UUID, ets:lookup(?CHANNELS_TBL, UUID))
-         || UUID <- Remove
-        ],
-    _ = start_channels_renewal(Node, Add),
+    _ = start_channels_sync(Node, Remove, Add),
     {'noreply', State, 'hibernate'};
 handle_cast({'flush_node', Node}, State) ->
     lager:debug("flushing all channels in cache associated to node ~s", [Node]),
@@ -1112,34 +1110,59 @@ sync_plan(Cached, Listed) ->
     }.
 
 %%------------------------------------------------------------------------------
-%% @doc Renew the channels a sync found missing, outside the server.
+%% @doc Bring the cache in line with the node's channels, outside the server.
 %%
 %% Each renewal asks FreeSWITCH for the channel and waits up to 5 s for the
 %% answer; done one after another in the server, a sync of a node with many
-%% channels kept it from serving inserts and queries for minutes. The
-%% renewals run in their own processes, a bounded number at a time.
+%% channels kept it from serving inserts and queries for minutes. Removals
+%% ask FreeSWITCH too (see remove_unlisted/2). Both run in their own
+%% processes, a bounded number at a time.
 %% @end
 %%------------------------------------------------------------------------------
--spec start_channels_renewal(atom(), kz_term:ne_binaries()) -> 'ok' | pid().
-start_channels_renewal(_Node, []) -> 'ok';
-start_channels_renewal(Node, UUIDs) ->
-    kz_process:spawn(fun renew_channels/2, [Node, UUIDs]).
+-spec start_channels_sync(atom(), kz_term:ne_binaries(), kz_term:ne_binaries()) -> 'ok' | pid().
+start_channels_sync(_Node, [], []) -> 'ok';
+start_channels_sync(Node, Remove, Add) ->
+    kz_process:spawn(fun sync_node_channels/3, [Node, Remove, Add]).
 
--spec renew_channels(atom(), kz_term:ne_binaries()) -> 'ok'.
-renew_channels(Node, UUIDs) ->
+-spec sync_node_channels(atom(), kz_term:ne_binaries(), kz_term:ne_binaries()) -> 'ok'.
+sync_node_channels(Node, Remove, Add) ->
     Concurrency = erlang:max(1, kapps_config:get_integer(?APP_NAME, <<"sync_channels_concurrency">>, 10)),
     PublishReconnect = kapps_config:get_boolean(?APP_NAME, <<"publish_channel_reconnect">>, 'false'),
-    lager:info("renewing ~b channel(s) missing from the cache of ~s, ~b at a time"
-              ,[length(UUIDs), Node, Concurrency]
+    lager:info("syncing channels of ~s: ~b cached but not listed, ~b listed but not cached, ~b at a time"
+              ,[Node, length(Remove), length(Add), Concurrency]
               ),
     Start = erlang:monotonic_time('millisecond'),
-    Results = run_bounded(fun(UUID) -> renew_channel(Node, UUID, PublishReconnect) end
-                         ,UUIDs
+    Removed = run_bounded(fun(UUID) -> remove_unlisted(Node, UUID) end, Remove, Concurrency),
+    Renewed = run_bounded(fun(UUID) -> renew_channel(Node, UUID, PublishReconnect) end
+                         ,Add
                          ,Concurrency
                          ),
-    lager:info("renewed channels of ~s in ~b ms: ~p"
-              ,[Node, erlang:monotonic_time('millisecond') - Start, count_results(Results)]
+    lager:info("synced channels of ~s in ~b ms: ~p"
+              ,[Node, erlang:monotonic_time('millisecond') - Start, count_results(Removed ++ Renewed)]
               ).
+
+%%------------------------------------------------------------------------------
+%% @doc Remove a cached channel the node did not list, unless FreeSWITCH
+%% has it.
+%%
+%% The list is taken before the sync is handled: a channel whose
+%% CHANNEL_CREATE was inserted in between is cached but not listed, and
+%% removing it (with a disconnect, if handled here) would drop a live call
+%% from the cache. FreeSWITCH confirming the channel keeps it; a channel it
+%% does not have, or that cannot be checked, is removed as the list says.
+%% @end
+%%------------------------------------------------------------------------------
+-spec remove_unlisted(atom(), kz_term:ne_binary()) -> 'removed' | 'kept'.
+remove_unlisted(Node, UUID) ->
+    kz_log:put_callid(UUID),
+    case freeswitch:api(Node, 'uuid_exists', UUID) of
+        {'ok', <<"true">>} ->
+            lager:debug("channel ~s is on ~s but was not listed (started meanwhile), keeping it", [UUID, Node]),
+            'kept';
+        _Else ->
+            _ = delete_and_maybe_disconnect(Node, UUID, ets:lookup(?CHANNELS_TBL, UUID)),
+            'removed'
+    end.
 
 -spec renew_channel(atom(), kz_term:ne_binary(), boolean()) ->
           'added' | 'exists' | 'gone' | 'not_found' | 'timeout' | 'badarg'.

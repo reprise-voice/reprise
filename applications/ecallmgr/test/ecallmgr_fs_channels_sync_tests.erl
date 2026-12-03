@@ -17,6 +17,7 @@
 
 -define(NODE, 'freeswitch@fs.example.invalid').
 -define(SYNC_NODE, 'freeswitch@sync.example.invalid').
+-define(REMOVE_NODE, 'freeswitch@remove.example.invalid').
 
 sync_plan_test_() ->
     Plan = fun(Cached, Listed) ->
@@ -77,7 +78,11 @@ table_test_() ->
              ,{"a channel inserted meanwhile is kept", fun inserted_meanwhile_is_kept/0}
              ,{"a channel destroyed during its renewal is not kept", fun destroyed_meanwhile_is_removed/0}
              ,{"a channel that cannot be checked is not kept", fun unconfirmed_is_removed/0}
+             ,{"an unlisted channel FreeSWITCH has is kept", fun unlisted_live_is_kept/0}
+             ,{"an unlisted channel FreeSWITCH does not have is removed", fun unlisted_gone_is_removed/0}
+             ,{"an unlisted channel that cannot be checked is removed", fun unlisted_unconfirmed_is_removed/0}
              ,{"a sync returns at once and renews outside the server", fun sync_does_not_block/0}
+             ,{"a sync removes only the unlisted channels that are gone", fun sync_removes_only_gone/0}
              ]
      end
     }.
@@ -132,6 +137,27 @@ inserted_meanwhile_is_kept() ->
                 ),
     ?assertMatch([#channel{destination = <<"from-create">>}], ets:lookup(?CHANNELS_TBL, UUID)).
 
+%% its CHANNEL_CREATE was inserted after FreeSWITCH listed the node's
+%% channels: not in the list, but live
+unlisted_live_is_kept() ->
+    UUID = <<"started-after-listing">>,
+    'true' = ets:insert_new(?CHANNELS_TBL, #channel{uuid=UUID, node=?NODE}),
+    ?assertEqual('kept', ecallmgr_fs_channels:remove_unlisted(?NODE, UUID)),
+    ?assertMatch([#channel{uuid=UUID}], ets:lookup(?CHANNELS_TBL, UUID)).
+
+unlisted_gone_is_removed() ->
+    UUID = <<"gone-unlisted">>,
+    'true' = ets:insert_new(?CHANNELS_TBL, #channel{uuid=UUID, node=?NODE}),
+    ?assertEqual('removed', ecallmgr_fs_channels:remove_unlisted(?NODE, UUID)),
+    ?assertEqual([], ets:lookup(?CHANNELS_TBL, UUID)).
+
+%% the list is what the node said: without an answer, it stands
+unlisted_unconfirmed_is_removed() ->
+    UUID = <<"unreachable-unlisted">>,
+    'true' = ets:insert_new(?CHANNELS_TBL, #channel{uuid=UUID, node=?NODE}),
+    ?assertEqual('removed', ecallmgr_fs_channels:remove_unlisted(?NODE, UUID)),
+    ?assertEqual([], ets:lookup(?CHANNELS_TBL, UUID)).
+
 %% the cast is handled while every renewal still waits on FreeSWITCH; the
 %% renewals then run at most sync_channels_concurrency at a time
 sync_does_not_block() ->
@@ -165,6 +191,25 @@ sync_does_not_block() ->
         ?assertEqual(2, counters:get(Counter, 2))
     after
         meck:unload(ecallmgr_fs_channel),
+        meck:unload(kapps_config)
+    end.
+
+%% the node listed none of the cached channels; one started after the listing
+sync_removes_only_gone() ->
+    Gone = <<"gone-at-sync">>,
+    Live = <<"live-at-sync">>,
+    'true' = ets:insert_new(?CHANNELS_TBL, #channel{uuid=Gone, node=?REMOVE_NODE}),
+    'true' = ets:insert_new(?CHANNELS_TBL, #channel{uuid=Live, node=?REMOVE_NODE}),
+    meck:new(kapps_config, ['non_strict', 'no_link']),
+    try
+        meck:expect(kapps_config, 'get_integer', fun(_, _, Default) -> Default end),
+        meck:expect(kapps_config, 'get_boolean', fun(_, _, Default) -> Default end),
+        ?assertMatch({'noreply', 'state', 'hibernate'}
+                    ,ecallmgr_fs_channels:handle_cast({'sync_channels', ?REMOVE_NODE, []}, 'state')
+                    ),
+        wait_until(fun() -> not ets:member(?CHANNELS_TBL, Gone) end, 1000),
+        ?assert(ets:member(?CHANNELS_TBL, Live))
+    after
         meck:unload(kapps_config)
     end.
 
