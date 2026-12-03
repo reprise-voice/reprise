@@ -16490,6 +16490,11 @@
                     "description": "ecallmgr redirect via proxy",
                     "type": "boolean"
                 },
+                "registrar_resync_delay_ms": {
+                    "default": 15000,
+                    "description": "ecallmgr asks the SBCs for their registrations a second time this long after its registrar queue starts consuming, for bindings the SBCs had not yet written to their tables (0 disables)",
+                    "type": "integer"
+                },
                 "restrict_channel_event_publisher": {
                     "default": true,
                     "description": "ecallmgr restrict_channel_event_publisher",

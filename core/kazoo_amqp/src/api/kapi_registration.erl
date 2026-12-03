@@ -163,6 +163,7 @@ success_definition() ->
                                                             ,<<"Proxy-Port">>
                                                             ,<<"Proxy-Protocol">>
                                                             ,<<"Register-Overwrite-Notify">>
+                                                            ,<<"Registered-At">>
                                                             ,<<"Registrar-Node">>
                                                             ,<<"RPid">>
                                                             ,<<"RUID">>

@@ -62,6 +62,7 @@ Key | Description | Type | Default | Required | Support Level
 `recording_file_path` | ecallmgr recording file path | `string()` | `/tmp/` | `false` |
 `recording_software_name` | ecallmgr recording software name | `string()` | `2600Hz, Inc.'s Kazoo` | `false` |
 `redirect_via_proxy` | ecallmgr redirect via proxy | `boolean()` | `true` | `false` |
+`registrar_resync_delay_ms` | ecallmgr asks the SBCs for their registrations a second time this long after its registrar queue starts consuming, for bindings the SBCs had not yet written to their tables (0 disables) | `integer()` | `15000` | `false` |
 `restrict_channel_state_publisher` | ecallmgr restrict channel state publisher | `boolean()` | `false` | `false` |
 `sanitize_fs_value_regex` | ecallmgr sanitize_fs_value_regex | `string()` | `[^0-9\w\s-]` | `false` |
 `should_detect_inband_dtmf` | ecallmgr should detect inband dtmf | `boolean()` | `false` | `false` |
