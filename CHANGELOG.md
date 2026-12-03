@@ -74,13 +74,15 @@ All notable changes to Reprise are recorded here. The format follows
   channel that replaces a lost one, a listener declares its extra queues
   again; when the broker refused one, typically with `PRECONDITION_FAILED`
   because a queue of that name now exists with other arguments, the
-  listener gave up on the channel, tried again on the next one, and was
-  refused again each time, logging `error handling amqp started` on every
-  try. A declaration refused with `PRECONDITION_FAILED`,
-  `ACCESS_REFUSED` or `NOT_FOUND` now drops that queue with a warning,
-  `broker refused to declare queue ...`, and the next channel restores the
-  others. A listener whose module asks for such a queue while consuming
-  still crashes, as before.
+  listener gave up on the channel and tried again on the next one. The
+  broker closes the channel on each refusal and the next one comes at
+  once: against RabbitMQ 3.13 the listener was refused about 400 times a
+  second, logging `error handling amqp started` each time, and its other
+  extra queues went unconsumed. A declaration refused with
+  `PRECONDITION_FAILED`, `ACCESS_REFUSED` or `NOT_FOUND` now drops that
+  queue with a warning, `broker refused to declare queue ...`, and the
+  next channel restores the others. A listener whose module asks for such
+  a queue while consuming still crashes, as before.
 
 ### Changed
 
