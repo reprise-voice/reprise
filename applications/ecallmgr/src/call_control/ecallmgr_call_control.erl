@@ -69,6 +69,7 @@
         ,running/3
         ,with_queue/2
         ,queued_applications/1
+        ,exception_error/1
         ]).
 -endif.
 
@@ -1117,8 +1118,19 @@ execute_control_request(Cmd, #state{node=Node
         _A:Error:ST ->
             lager:debug("exception (~s) while executing ~s: ~p", [_A, Application, Error]),
             kz_log:log_stacktrace(ST),
-            send_error_resp(Node, CallId, Cmd, Error)
+            send_error_resp(Node, CallId, Cmd, exception_error(Error))
     end.
+
+%%------------------------------------------------------------------------------
+%% @doc The Dialplan-Error for an exception: the error response carries it
+%% as a binary, and an arbitrary term (a case_clause with its value, say)
+%% has none, so reporting the exception crashed the control process.
+%% @end
+%%------------------------------------------------------------------------------
+-spec exception_error(any()) -> atom() | binary().
+exception_error(Error) when is_atom(Error); is_binary(Error) -> Error;
+exception_error({Error, _}) when is_atom(Error) -> Error;
+exception_error(_Error) -> 'exception'.
 
 -spec which_call_leg(kz_term:ne_binary(), kz_term:ne_binaries(), kz_term:ne_binary()) -> kz_term:ne_binary().
 which_call_leg(CallId, _OtherLegs, CallId) -> CallId;
