@@ -69,6 +69,18 @@ All notable changes to Reprise are recorded here. The format follows
   WebRTC phones get their media flags), and the proxy and source addresses.
   The location table is read a page at a time (`REGISTRAR_SYNC_PAGE_SIZE`,
   400) instead of whole into shared memory.
+- A listener whose extra queue the broker will no longer declare comes back
+  after a broker outage without it, instead of never coming back. On a
+  channel that replaces a lost one, a listener declares its extra queues
+  again; when the broker refused one, typically with `PRECONDITION_FAILED`
+  because a queue of that name now exists with other arguments, the
+  listener gave up on the channel, tried again on the next one, and was
+  refused again each time, logging `error handling amqp started` on every
+  try. A declaration refused with `PRECONDITION_FAILED`,
+  `ACCESS_REFUSED` or `NOT_FOUND` now drops that queue with a warning,
+  `broker refused to declare queue ...`, and the next channel restores the
+  others. A listener whose module asks for such a queue while consuming
+  still crashes, as before.
 
 ### Changed
 
