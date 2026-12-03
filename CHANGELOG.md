@@ -41,8 +41,11 @@ All notable changes to Reprise are recorded here. The format follows
   returned by the broker as unroutable, is now asked again, after
   `reconnect-interval-ms` and doubling up to a minute, with one WARNING per
   run of unanswered requests; `reprise status` counts them as `unanswered`.
-  A reply that does not parse is asked again the same way, logged at
-  ERROR, where before it too left the module waiting for a reload.
+  A reply that does not parse, or is over the size cap, is asked again the
+  same way, logged at ERROR, where before it too left the module waiting
+  for a reload. That includes the reply to the request sent after one
+  given up, when the late reply to the one given up has already configured
+  the module: it stays on that configuration while it asks again.
 - Kamailio replaces an AMQP channel the broker closed. A publish to an
   exchange that does not exist closes its channel, and at start-up the
   exchanges Kamailio publishes to may not exist yet. The channel then lost

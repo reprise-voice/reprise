@@ -131,7 +131,7 @@ this module's file had before the module was renamed (logged at WARNING).
 |---|---|---|
 | `node-name` | `freeswitch@<hostname -f>` | what kz_nodes knows us as |
 | `reconnect-interval-ms` | 2000 | broker reconnect pacing |
-| `fetch-timeout-ms` | 3500 | kazoo.conf fetch RPC timeout: a request unanswered this long is given up and asked again on the same connection, after `reconnect-interval-ms` and doubling per failed request up to 60 s. A reply that does not parse is asked again the same way |
+| `fetch-timeout-ms` | 3500 | kazoo.conf fetch RPC timeout: a request unanswered this long is given up and asked again on the same connection, after `reconnect-interval-ms` and doubling per failed request up to 60 s. A reply that does not parse, or is over the size cap, is asked again the same way |
 | `advertise-interval-ms` | 5000 | kz_nodes heartbeat period (expires at 30 s) |
 | `trace-fetch` | false | log every fetch document and reply at INFO |
 | `presence-dialog` | true | fire KZ_PRESENCE_DIALOG from PRESENCE_IN (BLF) |
@@ -202,7 +202,7 @@ queue is administrative access.
   for (just after a broker restart) comes back as `basic.return` and is
   asked again, as is one unanswered within `fetch-timeout-ms`. A reply
   to a request given up still counts, and so does the reply to a request
-  sent after it
+  sent after it; if that reply is rejected, it is asked again
 - kz_nodes advertise `Expires` is milliseconds; the freeswitch kapp's
   `Startup` is unix seconds; `Modules.loaded` claims `mod_sofia` so the
   monitor skips its node-start batch

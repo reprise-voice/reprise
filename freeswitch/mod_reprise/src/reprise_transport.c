@@ -521,11 +521,15 @@ static void reprise_handle_delivery(reprise_conn_t *conn, amqp_envelope_t *envel
 				switch_copy_string(conn->late_uuid, conn->fetch_uuid, sizeof(conn->late_uuid));
 				conn->fetch_uuid[0] = '\0';
 			}
-		} else if (current) {
+		} else if (current || (!conn->fetch_uuid[0] && !conn->fetch_retry_at)) {
+			/* rejected, and no request is outstanding or planned to ask
+			 * for it again: the current request's reply, or that of the
+			 * newer request a late reply left waiting with no deadline.
+			 * The configuration in service stays. */
 			reprise_config_fetch_retry(conn, uuid, why, SWITCH_LOG_ERROR);
 		} else {
-			/* a late reply rejected: the request outstanding, or the
-			 * retry already planned, asks for it again */
+			/* a reply to a request given up, rejected: the request sent
+			 * after it, or the retry already planned, asks again */
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "kazoo.conf fetch %s %s\n", uuid, why);
 		}
 		return;
