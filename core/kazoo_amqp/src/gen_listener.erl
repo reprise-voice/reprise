@@ -125,6 +125,8 @@
 
 -define(SERVER_RETRY_PERIOD, 30 * ?MILLISECONDS_IN_SECOND).
 -define(TIMEOUT_RETRY_CONN, 5 * ?MILLISECONDS_IN_SECOND).
+%% gen_server:call/2's own default, written out
+-define(CALL_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
 -define(CALLBACK_TIMEOUT_MSG, 'callback_timeout').
 
 -define(BIND_WAIT, 100).
@@ -150,6 +152,7 @@
                ,module_state :: module_state()
                ,module_timeout_ref :: kz_term:api_reference() % when the client sets a timeout, gen_listener calls shouldn't negate it, only calls that pass through to the client
                ,other_queues = [] :: other_queues()
+               ,live_queues = [] :: kz_term:ne_binaries() % the other queues consumed on the channel held now
                ,federators = [] :: federator_listeners()
                ,waiting_federators = [] :: kz_term:ne_binaries() % list of brokers
                ,self = self() :: pid()
@@ -278,10 +281,10 @@ start_listener(Srv, Params) ->
     gen_server:cast(Srv, {'start_listener', Params}).
 
 -spec queue_name(kz_types:server_ref()) -> kz_term:api_ne_binary().
-queue_name(Srv) -> gen_server:call(Srv, 'queue_name').
+queue_name(Srv) -> gen_server:call(Srv, 'queue_name', ?CALL_TIMEOUT).
 
 -spec is_consuming(kz_types:server_ref()) -> boolean().
-is_consuming(Srv) -> gen_server:call(Srv, 'is_consuming').
+is_consuming(Srv) -> gen_server:call(Srv, 'is_consuming', ?CALL_TIMEOUT).
 
 %% @doc block caller until gen_listener is consuming from the bound queue(s)
 -spec wait_until_consuming(kz_types:server_ref(), timeout()) -> 'ok' | {'error', 'timeout'}.
@@ -289,18 +292,18 @@ wait_until_consuming(Srv, Timeout) ->
     gen_server:call(Srv, {'wait_until_consuming', Timeout}, Timeout + ?MILLISECONDS_IN_SECOND).
 
 -spec responders(kz_types:server_ref()) -> listener_utils:responders().
-responders(Srv) -> gen_server:call(Srv, 'responders').
+responders(Srv) -> gen_server:call(Srv, 'responders', ?CALL_TIMEOUT).
 
 -spec bindings(kz_types:server_ref()) -> bindings().
-bindings(Srv) -> gen_server:call(Srv, 'bindings').
+bindings(Srv) -> gen_server:call(Srv, 'bindings', ?CALL_TIMEOUT).
 
 -spec federators(kz_types:server_ref()) -> kz_term:pids().
-federators(Srv) -> gen_server:call(Srv, 'federators').
+federators(Srv) -> gen_server:call(Srv, 'federators', ?CALL_TIMEOUT).
 
 %% @doc returns the remote AMQP brokers who don't have a federator yet
 %% for this listener
 -spec waiting_federators(kz_types:server_ref()) -> kz_term:ne_binaries().
-waiting_federators(Srv) -> gen_server:call(Srv, 'waiting_federators').
+waiting_federators(Srv) -> gen_server:call(Srv, 'waiting_federators', ?CALL_TIMEOUT).
 
 -spec routing_key_used(basic_deliver()) -> kz_term:ne_binary().
 routing_key_used(#'basic.deliver'{routing_key=RoutingKey}) ->
@@ -332,7 +335,7 @@ reject(Srv, Delivery, Requeue) -> gen_server:cast(Srv, {'reject', Delivery, Requ
 %% @end
 %%------------------------------------------------------------------------------
 -spec call(kz_types:server_ref(), any()) -> any().
-call(Name, Request) -> gen_server:call(Name, {'$client_call', Request}).
+call(Name, Request) -> gen_server:call(Name, {'$client_call', Request}, ?CALL_TIMEOUT).
 
 -spec call(kz_types:server_ref(), any(), timeout()) -> any().
 call(Name, Request, Timeout) -> gen_server:call(Name, {'$client_call', Request}, Timeout).
@@ -408,15 +411,15 @@ b_add_binding(Srv, {Binding, Props}) when is_list(Props)
                                           ,(is_atom(Binding)
                                             orelse is_binary(Binding)
                                            ) ->
-    gen_server:call(Srv, {'add_binding', kz_term:to_binary(Binding), Props});
+    gen_server:call(Srv, {'add_binding', kz_term:to_binary(Binding), Props}, ?CALL_TIMEOUT);
 b_add_binding(Srv, Binding) when is_binary(Binding)
                                  orelse is_atom(Binding) ->
-    gen_server:call(Srv, {'add_binding', kz_term:to_binary(Binding), []}).
+    gen_server:call(Srv, {'add_binding', kz_term:to_binary(Binding), []}, ?CALL_TIMEOUT).
 
 -spec b_add_binding(kz_types:server_ref(), kz_term:ne_binary() | atom(), kz_term:proplist()) -> 'ok'.
 b_add_binding(Srv, Binding, Props) when is_binary(Binding)
                                         orelse is_atom(Binding) ->
-    gen_server:call(Srv, {'add_binding', kz_term:to_binary(Binding), Props}).
+    gen_server:call(Srv, {'add_binding', kz_term:to_binary(Binding), Props}, ?CALL_TIMEOUT).
 
 %%------------------------------------------------------------------------------
 %% @doc Add responder to a queue.
@@ -430,14 +433,14 @@ b_add_binding(Srv, Binding, Props) when is_binary(Binding)
 add_queue(Srv, QueueName, QueueProps, {_Type, _Props}=Binding) ->
     add_queue(Srv, QueueName, QueueProps, [Binding]);
 add_queue(Srv, QueueName, QueueProps, [{_,_}|_]=Bindings) ->
-    gen_server:call(Srv, {'add_queue', QueueName, QueueProps, Bindings}).
+    gen_server:call(Srv, {'add_queue', QueueName, QueueProps, Bindings}, ?CALL_TIMEOUT).
 
 -spec rm_queue(kz_types:server_ref(), kz_term:ne_binary()) -> 'ok'.
 rm_queue(Srv, ?NE_BINARY = QueueName) ->
     gen_server:cast(Srv, {'rm_queue', QueueName}).
 
 -spec other_queues(kz_types:server_ref()) -> kz_term:ne_binaries().
-other_queues(Srv) -> gen_server:call(Srv, 'other_queues').
+other_queues(Srv) -> gen_server:call(Srv, 'other_queues', ?CALL_TIMEOUT).
 
 -spec rm_binding(kz_types:server_ref(), binding()) -> 'ok'.
 rm_binding(Srv, {Binding, Props}) ->
@@ -452,15 +455,15 @@ b_rm_binding(Srv, {Binding, Props}) when is_list(Props)
                                          ,(is_atom(Binding)
                                            orelse is_binary(Binding)
                                           ) ->
-    gen_server:call(Srv, {'rm_binding', kz_term:to_binary(Binding), Props});
+    gen_server:call(Srv, {'rm_binding', kz_term:to_binary(Binding), Props}, ?CALL_TIMEOUT);
 b_rm_binding(Srv, Binding) when is_binary(Binding)
                                 orelse is_atom(Binding) ->
-    gen_server:call(Srv, {'rm_binding', kz_term:to_binary(Binding), []}).
+    gen_server:call(Srv, {'rm_binding', kz_term:to_binary(Binding), []}, ?CALL_TIMEOUT).
 
 -spec b_rm_binding(kz_types:server_ref(), kz_term:ne_binary() | atom(), kz_term:proplist()) -> 'ok'.
 b_rm_binding(Srv, Binding, Props) when is_binary(Binding)
                                        orelse is_atom(Binding) ->
-    gen_server:call(Srv, {'rm_binding', kz_term:to_binary(Binding), Props}).
+    gen_server:call(Srv, {'rm_binding', kz_term:to_binary(Binding), Props}, ?CALL_TIMEOUT).
 
 -spec federated_event(kz_types:server_ref(), kz_json:object(), kz_term:proplist()) -> 'ok'.
 federated_event(Srv, JObj, Props) ->
@@ -768,7 +771,7 @@ handle_info('retry', State) ->
 handle_info({'kz_amqp_assignment', {'new_channel', Reconnected, Channel}}, State) ->
     lager:debug("acquired channel"),
     _ = kz_amqp_channel:consumer_channel(Channel),
-    {'noreply', handle_amqp_channel_available(State, Reconnected)};
+    {'noreply', handle_amqp_channel_available(State#state{live_queues=[]}, Reconnected)};
 handle_info({'kz_amqp_assignment', 'lost_channel'}
            ,#state{bindings=ExistingBindings
                   ,params=Params
@@ -785,6 +788,7 @@ handle_info({'kz_amqp_assignment', 'lost_channel'}
     {'noreply', State#state{is_consuming='false'
                            ,consumer_tags=[]
                            ,bindings=[]
+                           ,live_queues=[]
                            ,params=props:set_value('bindings', NewParams, Params)
                            }};
 handle_info({#'basic.deliver'{}=BD
@@ -1360,25 +1364,62 @@ start_timer(Timeout) when is_integer(Timeout)
     erlang:send_after(Timeout, self(), ?CALLBACK_TIMEOUT_MSG);
 start_timer(_) -> 'undefined'.
 
+%% An extra queue is kept in `other_queues' as `{Bindings, QueueProps}' for
+%% as long as the listener lives, because the channel that replaces a lost
+%% one is set up from there, and is in `live_queues' while it is declared
+%% and consumed on the channel held now. The two differ between channels,
+%% and on a channel whose extra queues were not all restored: restoring
+%% them stops at the first that fails, and the listener goes on holding
+%% them all.
 -spec add_other_queue(binary(), kz_term:proplist(), kz_term:proplist(), state()) -> {kz_term:ne_binary(), state()}.
-add_other_queue(<<>>, QueueProps, Bindings, #state{other_queues=OtherQueues, auto_ack=AutoAck}=State) ->
-    {'ok', Q} = start_amqp(QueueProps, AutoAck),
-    gen_server:cast(self(), {?MODULE, {'created_queue', Q}}),
-
-    _ = [create_binding(Type, BindProps, Q) || {Type, BindProps} <- Bindings],
-    {Q, State#state{other_queues=[{Q, {Bindings, QueueProps}}|OtherQueues]}};
-add_other_queue(QueueName, QueueProps, Bindings, #state{other_queues=OtherQueues, auto_ack=AutoAck}=State) ->
-    {'ok', Q} = start_amqp([{'queue_name', QueueName} | QueueProps], AutoAck),
-    gen_server:cast(self(), {?MODULE, {'created_queue', Q}}),
-    _ = [create_binding(Type, BindProps, Q) || {Type, BindProps} <- Bindings],
+add_other_queue(<<>>, QueueProps, Bindings, State) ->
+    start_other_queue(QueueProps, QueueProps, Bindings, State);
+add_other_queue(QueueName, QueueProps, Bindings, #state{other_queues=OtherQueues, live_queues=LiveQueues}=State) ->
     case props:get_value(QueueName, OtherQueues) of
         'undefined' ->
-            {Q, State#state{other_queues=[{Q, {Bindings, QueueProps}}|OtherQueues]}};
-        OldBindings ->
-            {Q, State#state{other_queues=[{Q, {Bindings ++ OldBindings, QueueProps}}
-                                         | props:delete(QueueName, OtherQueues)
-                                         ]}}
+            start_other_queue([{'queue_name', QueueName} | QueueProps], QueueProps, Bindings, State);
+        {OldBindings, OldQueueProps} ->
+            %% Asked for again, as a module that adds a queue on hearing of
+            %% the one before it asks on every channel that replaces a lost
+            %% one, for queues just restored there. The bindings kept stay
+            %% a list with each binding once.
+            NewBindings = Bindings -- OldBindings,
+            AllBindings = OldBindings ++ NewBindings,
+            case {lists:member(QueueName, LiveQueues), kz_amqp_channel:is_consumer_channel_valid()} of
+                {'true', _} ->
+                    %% There and consumed: not declared or consumed a second
+                    %% time, since every consumer takes a turn at a queue,
+                    %% and the module is not told of it again. Only a
+                    %% binding the queue lacks is made.
+                    _ = [create_binding(Type, BindProps, QueueName) || {Type, BindProps} <- NewBindings],
+                    Kept = {QueueName, {AllBindings, OldQueueProps}},
+                    {QueueName, State#state{other_queues=lists:keystore(QueueName, 1, OtherQueues, Kept)}};
+                {'false', 'true'} ->
+                    %% Kept, but not restored on this channel.
+                    start_other_queue([{'queue_name', QueueName} | QueueProps]
+                                     ,QueueProps
+                                     ,AllBindings
+                                     ,State#state{other_queues=props:delete(QueueName, OtherQueues)}
+                                     );
+                {'false', 'false'} ->
+                    %% No channel to declare it on: the next one restores it.
+                    Kept = {QueueName, {AllBindings, OldQueueProps}},
+                    {QueueName, State#state{other_queues=lists:keystore(QueueName, 1, OtherQueues, Kept)}}
+            end
     end.
+
+-spec start_other_queue(kz_term:proplist(), kz_term:proplist(), kz_term:proplist(), state()) ->
+          {kz_term:ne_binary(), state()}.
+start_other_queue(StartProps, QueueProps, Bindings, #state{other_queues=OtherQueues
+                                                          ,live_queues=LiveQueues
+                                                          ,auto_ack=AutoAck
+                                                          }=State) ->
+    {'ok', Q} = start_amqp(StartProps, AutoAck),
+    gen_server:cast(self(), {?MODULE, {'created_queue', Q}}),
+    _ = [create_binding(Type, BindProps, Q) || {Type, BindProps} <- Bindings],
+    {Q, State#state{other_queues=[{Q, {Bindings, QueueProps}} | OtherQueues]
+                   ,live_queues=[Q | lists:delete(Q, LiveQueues)]
+                   }}.
 
 -spec handle_module_call(any(), kz_term:pid_ref(), state()) -> handle_call_return().
 handle_module_call(Request, From, #state{module=Module
