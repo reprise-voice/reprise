@@ -30,6 +30,13 @@ All notable changes to Reprise are recorded here. The format follows
   one; a broker that gives every consumer a turn hands such an ecallmgr
   three times the shared originate requests of one that has been through
   no outage.
+  A listener asked for an extra queue it has never had, while it has no
+  channel, no longer stops answering until the broker is back. It used to
+  wait for a channel before doing anything else, and then consumed that
+  queue twice on it; the queue is now kept and consumed once on the next
+  channel. ecallmgr's originate listener, and callflow's route listener in
+  `queue` mode, reach this only when a channel is lost just after they
+  start.
 - mod_reprise asks again for a kazoo.conf nobody answered. The module asks
   ecallmgr for its configuration on every broker connection and waited for
   the reply with no deadline. After a broker restart the request can go out
@@ -41,8 +48,14 @@ All notable changes to Reprise are recorded here. The format follows
   returned by the broker as unroutable, is now asked again, after
   `reconnect-interval-ms` and doubling up to a minute, with one WARNING per
   run of unanswered requests; `reprise status` counts them as `unanswered`.
-  A reply that does not parse is asked again the same way, logged at
-  ERROR, where before it too left the module waiting for a reload.
+  A reply that does not parse, or is over the size cap, is asked again the
+  same way, logged at ERROR, where before it too left the module waiting
+  for a reload. That includes the reply to the request sent after one
+  given up, when the late reply to the one given up has already configured
+  the module: it stays on that configuration while it asks again. A
+  `reprise refetch` is not answered by a late reply to a request sent
+  before it was asked for: it keeps its deadline, so if the broker drops
+  it or returns it unroutable, it is asked again.
 - Kamailio replaces an AMQP channel the broker closed. A publish to an
   exchange that does not exist closes its channel, and at start-up the
   exchanges Kamailio publishes to may not exist yet. The channel then lost
