@@ -34,6 +34,8 @@ typedef struct reprise_binding_s {
 	switch_event_node_t *node;
 	reprise_target_t *targets;
 	uint64_t seen, published, filtered;
+	uint64_t key_missing;           /* published with a routing key that lost a part */
+	switch_time_t key_missing_logged;
 	struct reprise_binding_s *next;
 } reprise_binding_t;
 
@@ -181,6 +183,27 @@ static const char *hash_value(reprise_routing_key_t *spec, cJSON *json, switch_e
 	return NULL;
 }
 
+/* a routing key that lost a part (the event had no value for it) is one a
+ * binding on the full shape does not match: the broker drops the message
+ * unrouted and nothing else would say so. Counted per binding, logged at
+ * most once per REPRISE_KEY_MISSING_LOG_INTERVAL_MS per binding. */
+static void routing_key_missing(reprise_binding_t *binding, reprise_event_t *ev, reprise_event_profile_t *profile,
+								const char *field, const char *routing_key)
+{
+	switch_time_t now = switch_micro_time_now();
+
+	binding->key_missing++;
+	if (binding->key_missing_logged
+		&& now - binding->key_missing_logged < (switch_time_t) REPRISE_KEY_MISSING_LOG_INTERVAL_MS * 1000) {
+		return;
+	}
+	binding->key_missing_logged = now;
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+					  "event %s: profile %s published with routing key %s, which has no %s"
+					  " (%" SWITCH_UINT64_T_FMT " such on this binding); a binding on the full key does not get it\n",
+					  ev->name, profile->name, routing_key, switch_str_nil(field), binding->key_missing);
+}
+
 static void publish_target(reprise_binding_t *binding, reprise_target_t *target, switch_event_t *event)
 {
 	reprise_event_profile_t *profile = target->profile;
@@ -191,6 +214,8 @@ static void publish_target(reprise_binding_t *binding, reprise_target_t *target,
 	cJSON *json;
 	char routing_key[1024];
 	const char *hash;
+	const char *missing = NULL;
+	int n_missing;
 	reprise_stream_t *stream;
 	reprise_msg_t *msg;
 
@@ -223,7 +248,7 @@ static void publish_target(reprise_binding_t *binding, reprise_target_t *target,
 	if (profile->override_fields) {
 		reprise_fields_add(json, copy, profile->override_fields->head, profile->name);
 	}
-	reprise_routing_key_build(spec, json, copy, routing_key, sizeof(routing_key));
+	n_missing = reprise_routing_key_build_parts(spec, json, copy, routing_key, sizeof(routing_key), &missing);
 	hash = hash_value(spec, json, copy);
 
 	if (zstr(routing_key)) {
@@ -267,6 +292,7 @@ static void publish_target(reprise_binding_t *binding, reprise_target_t *target,
 		switch_mutex_unlock(stream->mutex);
 		stream->queued++;
 		binding->published++;
+		if (n_missing) routing_key_missing(binding, ev, profile, missing, routing_key);
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "event %s -> %s [%s] via %s\n",
 						  ev->name, profile->amqp_exchange, routing_key, profile->amqp_profile);
 	} else {
@@ -494,11 +520,13 @@ void reprise_events_status(switch_stream_handle_t *stream)
 							   s->name, s->pub->connected_broker ? s->pub->connected_broker : "(idle)",
 							   s->queued, s->published, s->failed, s->dropped, bytes);
 	}
-	stream->write_function(stream, "event bindings (seen/published/filtered):\n");
+	stream->write_function(stream, "event bindings (seen/published/filtered/key-missing):\n");
 	for (b = events.bindings; b; b = b->next) {
 		if (!b->seen) continue;
-		stream->write_function(stream, "  %-32s %" SWITCH_UINT64_T_FMT "/%" SWITCH_UINT64_T_FMT "/%" SWITCH_UINT64_T_FMT "\n",
-							   b->subclass ? b->subclass : switch_event_name(b->type), b->seen, b->published, b->filtered);
+		stream->write_function(stream, "  %-32s %" SWITCH_UINT64_T_FMT "/%" SWITCH_UINT64_T_FMT "/%" SWITCH_UINT64_T_FMT
+							   "/%" SWITCH_UINT64_T_FMT "\n",
+							   b->subclass ? b->subclass : switch_event_name(b->type), b->seen, b->published,
+							   b->filtered, b->key_missing);
 	}
 	switch_mutex_unlock(events.mutex);
 }
