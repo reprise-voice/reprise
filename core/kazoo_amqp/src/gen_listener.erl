@@ -125,6 +125,8 @@
 
 -define(SERVER_RETRY_PERIOD, 30 * ?MILLISECONDS_IN_SECOND).
 -define(TIMEOUT_RETRY_CONN, 5 * ?MILLISECONDS_IN_SECOND).
+%% gen_server:call/2's own default, written out
+-define(CALL_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
 -define(CALLBACK_TIMEOUT_MSG, 'callback_timeout').
 
 -define(BIND_WAIT, 100).
@@ -279,10 +281,10 @@ start_listener(Srv, Params) ->
     gen_server:cast(Srv, {'start_listener', Params}).
 
 -spec queue_name(kz_types:server_ref()) -> kz_term:api_ne_binary().
-queue_name(Srv) -> gen_server:call(Srv, 'queue_name').
+queue_name(Srv) -> gen_server:call(Srv, 'queue_name', ?CALL_TIMEOUT).
 
 -spec is_consuming(kz_types:server_ref()) -> boolean().
-is_consuming(Srv) -> gen_server:call(Srv, 'is_consuming').
+is_consuming(Srv) -> gen_server:call(Srv, 'is_consuming', ?CALL_TIMEOUT).
 
 %% @doc block caller until gen_listener is consuming from the bound queue(s)
 -spec wait_until_consuming(kz_types:server_ref(), timeout()) -> 'ok' | {'error', 'timeout'}.
@@ -290,18 +292,18 @@ wait_until_consuming(Srv, Timeout) ->
     gen_server:call(Srv, {'wait_until_consuming', Timeout}, Timeout + ?MILLISECONDS_IN_SECOND).
 
 -spec responders(kz_types:server_ref()) -> listener_utils:responders().
-responders(Srv) -> gen_server:call(Srv, 'responders').
+responders(Srv) -> gen_server:call(Srv, 'responders', ?CALL_TIMEOUT).
 
 -spec bindings(kz_types:server_ref()) -> bindings().
-bindings(Srv) -> gen_server:call(Srv, 'bindings').
+bindings(Srv) -> gen_server:call(Srv, 'bindings', ?CALL_TIMEOUT).
 
 -spec federators(kz_types:server_ref()) -> kz_term:pids().
-federators(Srv) -> gen_server:call(Srv, 'federators').
+federators(Srv) -> gen_server:call(Srv, 'federators', ?CALL_TIMEOUT).
 
 %% @doc returns the remote AMQP brokers who don't have a federator yet
 %% for this listener
 -spec waiting_federators(kz_types:server_ref()) -> kz_term:ne_binaries().
-waiting_federators(Srv) -> gen_server:call(Srv, 'waiting_federators').
+waiting_federators(Srv) -> gen_server:call(Srv, 'waiting_federators', ?CALL_TIMEOUT).
 
 -spec routing_key_used(basic_deliver()) -> kz_term:ne_binary().
 routing_key_used(#'basic.deliver'{routing_key=RoutingKey}) ->
@@ -333,7 +335,7 @@ reject(Srv, Delivery, Requeue) -> gen_server:cast(Srv, {'reject', Delivery, Requ
 %% @end
 %%------------------------------------------------------------------------------
 -spec call(kz_types:server_ref(), any()) -> any().
-call(Name, Request) -> gen_server:call(Name, {'$client_call', Request}).
+call(Name, Request) -> gen_server:call(Name, {'$client_call', Request}, ?CALL_TIMEOUT).
 
 -spec call(kz_types:server_ref(), any(), timeout()) -> any().
 call(Name, Request, Timeout) -> gen_server:call(Name, {'$client_call', Request}, Timeout).
@@ -409,15 +411,15 @@ b_add_binding(Srv, {Binding, Props}) when is_list(Props)
                                           ,(is_atom(Binding)
                                             orelse is_binary(Binding)
                                            ) ->
-    gen_server:call(Srv, {'add_binding', kz_term:to_binary(Binding), Props});
+    gen_server:call(Srv, {'add_binding', kz_term:to_binary(Binding), Props}, ?CALL_TIMEOUT);
 b_add_binding(Srv, Binding) when is_binary(Binding)
                                  orelse is_atom(Binding) ->
-    gen_server:call(Srv, {'add_binding', kz_term:to_binary(Binding), []}).
+    gen_server:call(Srv, {'add_binding', kz_term:to_binary(Binding), []}, ?CALL_TIMEOUT).
 
 -spec b_add_binding(kz_types:server_ref(), kz_term:ne_binary() | atom(), kz_term:proplist()) -> 'ok'.
 b_add_binding(Srv, Binding, Props) when is_binary(Binding)
                                         orelse is_atom(Binding) ->
-    gen_server:call(Srv, {'add_binding', kz_term:to_binary(Binding), Props}).
+    gen_server:call(Srv, {'add_binding', kz_term:to_binary(Binding), Props}, ?CALL_TIMEOUT).
 
 %%------------------------------------------------------------------------------
 %% @doc Add responder to a queue.
@@ -431,14 +433,14 @@ b_add_binding(Srv, Binding, Props) when is_binary(Binding)
 add_queue(Srv, QueueName, QueueProps, {_Type, _Props}=Binding) ->
     add_queue(Srv, QueueName, QueueProps, [Binding]);
 add_queue(Srv, QueueName, QueueProps, [{_,_}|_]=Bindings) ->
-    gen_server:call(Srv, {'add_queue', QueueName, QueueProps, Bindings}).
+    gen_server:call(Srv, {'add_queue', QueueName, QueueProps, Bindings}, ?CALL_TIMEOUT).
 
 -spec rm_queue(kz_types:server_ref(), kz_term:ne_binary()) -> 'ok'.
 rm_queue(Srv, ?NE_BINARY = QueueName) ->
     gen_server:cast(Srv, {'rm_queue', QueueName}).
 
 -spec other_queues(kz_types:server_ref()) -> kz_term:ne_binaries().
-other_queues(Srv) -> gen_server:call(Srv, 'other_queues').
+other_queues(Srv) -> gen_server:call(Srv, 'other_queues', ?CALL_TIMEOUT).
 
 -spec rm_binding(kz_types:server_ref(), binding()) -> 'ok'.
 rm_binding(Srv, {Binding, Props}) ->
@@ -453,15 +455,15 @@ b_rm_binding(Srv, {Binding, Props}) when is_list(Props)
                                          ,(is_atom(Binding)
                                            orelse is_binary(Binding)
                                           ) ->
-    gen_server:call(Srv, {'rm_binding', kz_term:to_binary(Binding), Props});
+    gen_server:call(Srv, {'rm_binding', kz_term:to_binary(Binding), Props}, ?CALL_TIMEOUT);
 b_rm_binding(Srv, Binding) when is_binary(Binding)
                                 orelse is_atom(Binding) ->
-    gen_server:call(Srv, {'rm_binding', kz_term:to_binary(Binding), []}).
+    gen_server:call(Srv, {'rm_binding', kz_term:to_binary(Binding), []}, ?CALL_TIMEOUT).
 
 -spec b_rm_binding(kz_types:server_ref(), kz_term:ne_binary() | atom(), kz_term:proplist()) -> 'ok'.
 b_rm_binding(Srv, Binding, Props) when is_binary(Binding)
                                        orelse is_atom(Binding) ->
-    gen_server:call(Srv, {'rm_binding', kz_term:to_binary(Binding), Props}).
+    gen_server:call(Srv, {'rm_binding', kz_term:to_binary(Binding), Props}, ?CALL_TIMEOUT).
 
 -spec federated_event(kz_types:server_ref(), kz_json:object(), kz_term:proplist()) -> 'ok'.
 federated_event(Srv, JObj, Props) ->
