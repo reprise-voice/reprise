@@ -75,7 +75,10 @@ events are off by default (nothing in Kazoo reads them).
   renderer, the `${...}` expansion engine, the kazoo.conf parser (on a
   synthetic document and on the served one, `tests/fixtures`), routing
   keys, templates and the presence-dialog derivation, against
-  libfreeswitch's minimal core with the in-tree test framework
+  libfreeswitch's minimal core with the in-tree test framework; the
+  transport thread's kazoo.conf RPC against a scripted broker (a reply
+  lost, late or rejected, a request returned unroutable, a return whose
+  content stalls)
 - `ci/` — compile check + unit tests against FS 1.11.4 in the
   `reprise-freeswitch-dev` image (what CI runs); `ci/smoke/` the in-cluster
   smoke harness (image, sipp scenarios, load scripts, command escript)
@@ -128,7 +131,7 @@ this module's file had before the module was renamed (logged at WARNING).
 |---|---|---|
 | `node-name` | `freeswitch@<hostname -f>` | what kz_nodes knows us as |
 | `reconnect-interval-ms` | 2000 | broker reconnect pacing |
-| `fetch-timeout-ms` | 3500 | kazoo.conf fetch RPC timeout |
+| `fetch-timeout-ms` | 3500 | kazoo.conf fetch RPC timeout: a request unanswered this long is given up and asked again on the same connection, after `reconnect-interval-ms` and doubling per failed request up to 60 s. A reply that does not parse is asked again the same way |
 | `advertise-interval-ms` | 5000 | kz_nodes heartbeat period (expires at 30 s) |
 | `trace-fetch` | false | log every fetch document and reply at INFO |
 | `presence-dialog` | true | fire KZ_PRESENCE_DIALOG from PRESENCE_IN (BLF) |
@@ -144,6 +147,7 @@ counters they drive.
 | `REPRISE_CONNECT_TIMEOUT_MS` | 5000 | TCP connect to a broker (every connection: transport, workers, publishers) |
 | `REPRISE_RPC_TIMEOUT_MS` | 10000 | login, channel open, declares, binds, consume (rabbitmq-c's RPC timeout) |
 | `REPRISE_SEND_TIMEOUT_MS` | 15000 | how long sent frames may sit unacknowledged (`TCP_USER_TIMEOUT`); rabbitmq-c publishes with no deadline of its own, so this is what fails a publisher whose broker stops reading |
+| `REPRISE_CONFIG_RETRY_MAX_MS` | 60000 | the longest wait before asking again for a kazoo.conf nobody answered (`reprise status` counts them as `unanswered`) |
 | `REPRISE_MAX_COMMAND_BYTES` | 1 MiB | a command body; larger ones are dropped after consumption |
 | `REPRISE_MAX_FETCH_REPLY_BYTES` | 4 MiB | a fetch reply body |
 | `REPRISE_MAX_CONFIG_BYTES` | 8 MiB | the kazoo.conf document |
@@ -193,7 +197,12 @@ queue is administrative access.
 - config fetch: `freeswitch.configuration.fetch.<core-uuid>.<fetch-uuid>`,
   `Event-Name: GENERAL`, `Fetch-Version: commercial`,
   `Fetch-Key-Value: com.kazoo.conf`; reply is text/xml on the `targeted`
-  queue named in `Server-ID`, `message_id` echoing `Fetch-UUID`
+  queue named in `Server-ID`, `message_id` echoing `Fetch-UUID`. The
+  request is published mandatory: one no ecallmgr fetch queue is bound
+  for (just after a broker restart) comes back as `basic.return` and is
+  asked again, as is one unanswered within `fetch-timeout-ms`. A reply
+  to a request given up still counts, and so does the reply to a request
+  sent after it
 - kz_nodes advertise `Expires` is milliseconds; the freeswitch kapp's
   `Startup` is unix seconds; `Modules.loaded` claims `mod_sofia` so the
   monitor skips its node-start batch

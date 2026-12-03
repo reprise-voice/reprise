@@ -279,9 +279,13 @@ SWITCH_STANDARD_API(reprise_api)
 		stream->write_function(stream, "phase: %s\n", phase);
 		stream->write_function(stream, "broker: %s\n",
 							   reprise_globals.connected_broker ? reprise_globals.connected_broker : "(none)");
-		stream->write_function(stream, "kazoo.conf: %" SWITCH_SIZE_T_FMT " bytes (%u fetches, %u changed, %u worker restarts%s)\n",
+		stream->write_function(stream, "kazoo.conf: %" SWITCH_SIZE_T_FMT " bytes (%u fetches, %u changed, %u worker restarts",
 							   reprise_globals.kazoo_config_len, reprise_globals.config_fetches, reprise_globals.config_changes,
-							   reprise_globals.worker_restarts, reprise_globals.refetch_requested ? ", refetch pending" : "");
+							   reprise_globals.worker_restarts);
+		if (reprise_globals.config_unanswered) {
+			stream->write_function(stream, ", %u unanswered", reprise_globals.config_unanswered);
+		}
+		stream->write_function(stream, "%s)\n", reprise_globals.refetch_requested ? ", refetch pending" : "");
 		if (reprise_globals.config) {
 			stream->write_function(stream, "parsed: %d brokers, %d amqp / %d event / %d fetch profiles\n",
 								   reprise_globals.config->n_brokers,

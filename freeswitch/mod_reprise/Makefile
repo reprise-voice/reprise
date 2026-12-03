@@ -27,7 +27,7 @@ OBJS := $(SRCS:.c=.o)
 # in-tree test framework (test/switch_test.h); `make test`
 FS_LIBDIR := $(shell pkg-config --variable=libdir freeswitch)
 CURL_LIBS := $(shell pkg-config --libs libcurl 2>/dev/null || echo -lcurl) # reprise_kzcommands.c calls libcurl directly
-TEST_SRCS := tests/reprise_test.c tests/reprise_endpoint_test.c tests/reprise_commands_test.c tests/reprise_ring_test.c tests/reprise_cdr_test.c tests/reprise_intercept_test.c tests/reprise_loopback_event_test.c tests/reprise_transfer_event_test.c tests/reprise_hold_dtmf_test.c tests/reprise_record_append_test.c
+TEST_SRCS := tests/reprise_test.c tests/reprise_endpoint_test.c tests/reprise_commands_test.c tests/reprise_transport_test.c tests/reprise_ring_test.c tests/reprise_cdr_test.c tests/reprise_intercept_test.c tests/reprise_loopback_event_test.c tests/reprise_transfer_event_test.c tests/reprise_hold_dtmf_test.c tests/reprise_record_append_test.c
 TEST_OBJS := $(TEST_SRCS:.c=.o)
 
 all: mod_reprise.so
@@ -53,6 +53,11 @@ tests/reprise_commands_test.o: src/reprise_commands.c
 reprise_commands_test: $(filter-out src/reprise_commands.o,$(OBJS)) tests/reprise_commands_test.o
 	$(CC) -o $@ $^ $(FS_LIBS) $(RABBIT_LIBS) $(CURL_LIBS) -lm -Wl,-rpath,$(FS_LIBDIR)
 
+# The transport thread with its rabbitmq-c calls answered by a scripted broker.
+tests/reprise_transport_test.o: src/reprise_transport.c
+reprise_transport_test: $(filter-out src/reprise_transport.o,$(OBJS)) tests/reprise_transport_test.o
+	$(CC) -o $@ $^ $(FS_LIBS) $(RABBIT_LIBS) $(CURL_LIBS) -lm -Wl,-rpath,$(FS_LIBDIR)
+
 tests/reprise_ring_test.o: src/reprise_endpoints.c
 reprise_ring_test: $(filter-out src/reprise_endpoints.o,$(OBJS)) tests/reprise_ring_test.o
 	$(CC) -o $@ $^ $(FS_LIBS) $(RABBIT_LIBS) $(CURL_LIBS) -lm -Wl,-rpath,$(FS_LIBDIR)
@@ -67,17 +72,18 @@ reprise_cdr_test: $(filter-out src/reprise_endpoints.o,$(OBJS)) tests/reprise_cd
 test-cdr: reprise_cdr_test
 	mkdir -p tests/run && cd tests/run && REPRISE_TEST_MODDIR=$(MODDIR) ../../reprise_cdr_test
 
-test: reprise_test reprise_endpoint_test reprise_commands_test
+test: reprise_test reprise_endpoint_test reprise_commands_test reprise_transport_test
 	mkdir -p tests/run && cd tests/run && REPRISE_TEST_FIXTURE=../fixtures/kazoo.conf.xml ../../reprise_test
 	cd tests/run && ../../reprise_endpoint_test
 	cd tests/run && ../../reprise_commands_test
+	cd tests/run && ../../reprise_transport_test
 
 install: mod_reprise.so
 	install -d $(DESTDIR)$(MODDIR)
 	install -m 755 mod_reprise.so $(DESTDIR)$(MODDIR)/
 
 clean:
-	rm -f $(OBJS) $(TEST_OBJS) mod_reprise.so reprise_test reprise_endpoint_test reprise_commands_test reprise_ring_test reprise_cdr_test reprise_intercept_test reprise_loopback_event_test reprise_transfer_event_test reprise_hold_dtmf_test reprise_record_append_test
+	rm -f $(OBJS) $(TEST_OBJS) mod_reprise.so reprise_test reprise_endpoint_test reprise_commands_test reprise_transport_test reprise_ring_test reprise_cdr_test reprise_intercept_test reprise_loopback_event_test reprise_transfer_event_test reprise_hold_dtmf_test reprise_record_append_test
 
 .PHONY: all install clean test test-ring test-cdr test-intercept test-loopback-event test-transfer-event test-hold-dtmf test-record-append
 

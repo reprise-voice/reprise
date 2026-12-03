@@ -90,6 +90,14 @@ typedef struct {
 	reprise_broker_t *broker;         /* the broker we are connected to */
 	amqp_bytes_t reply_queue;     /* server-named queue bound to `targeted` */
 	char fetch_uuid[SWITCH_UUID_FORMATTED_LENGTH + 1]; /* outstanding config fetch */
+	/* the kazoo.conf request nobody answered: a request published before
+	 * ecallmgr's fetch queue is bound again after a broker restart is
+	 * dropped unrouted, and would otherwise leave the phase at `connected`
+	 * and gate every refetch off until the next reconnect */
+	switch_time_t fetch_deadline; /* the outstanding request is given up then */
+	switch_time_t fetch_retry_at; /* 0, or when the next request goes out */
+	uint32_t fetch_unanswered;    /* requests given up since the last reply */
+	char late_uuid[SWITCH_UUID_FORMATTED_LENGTH + 1]; /* the last one given up: a late reply still counts */
 } reprise_conn_t;
 
 static int reprise_amqp_error(amqp_rpc_reply_t reply, const char *context)
@@ -126,6 +134,12 @@ static void reprise_conn_close(reprise_conn_t *conn)
 		conn->reply_queue.len = 0;
 	}
 	conn->broker = NULL;
+	/* the reply queue went with the connection: the next one asks afresh */
+	conn->fetch_uuid[0] = '\0';
+	conn->late_uuid[0] = '\0';
+	conn->fetch_deadline = 0;
+	conn->fetch_retry_at = 0;
+	conn->fetch_unanswered = 0;
 
 	switch_mutex_lock(reprise_globals.mutex);
 	reprise_globals.phase = REPRISE_DISCONNECTED;
@@ -200,8 +214,9 @@ static switch_status_t reprise_reply_queue_setup(reprise_conn_t *conn)
 	return SWITCH_STATUS_SUCCESS;
 }
 
-switch_status_t reprise_amqp_publish_json(amqp_connection_state_t state, amqp_channel_t channel,
-									  const char *exchange, const char *routing_key, cJSON *json)
+static switch_status_t reprise_amqp_publish_json_flags(amqp_connection_state_t state, amqp_channel_t channel,
+													  const char *exchange, const char *routing_key, cJSON *json,
+													  amqp_boolean_t mandatory)
 {
 	amqp_basic_properties_t props;
 	char *body = cJSON_PrintUnformatted(json);
@@ -219,7 +234,7 @@ switch_status_t reprise_amqp_publish_json(amqp_connection_state_t state, amqp_ch
 	status = amqp_basic_publish(state, channel,
 								amqp_cstring_bytes(exchange),
 								amqp_cstring_bytes(routing_key),
-								0 /* mandatory */, 0 /* immediate */,
+								mandatory, 0 /* immediate */,
 								&props, amqp_cstring_bytes(body));
 	free(body);
 
@@ -231,10 +246,18 @@ switch_status_t reprise_amqp_publish_json(amqp_connection_state_t state, amqp_ch
 	return SWITCH_STATUS_SUCCESS;
 }
 
-static switch_status_t reprise_publish_json(reprise_conn_t *conn, const char *exchange,
-										const char *routing_key, cJSON *json)
+switch_status_t reprise_amqp_publish_json(amqp_connection_state_t state, amqp_channel_t channel,
+									  const char *exchange, const char *routing_key, cJSON *json)
 {
-	return reprise_amqp_publish_json(conn->state, REPRISE_CHANNEL, exchange, routing_key, json);
+	return reprise_amqp_publish_json_flags(state, channel, exchange, routing_key, json, 0);
+}
+
+/* mandatory: the broker hands back (basic.return) a request no queue is
+ * bound for, and reprise_consume_once reads it off */
+static switch_status_t reprise_publish_json_mandatory(reprise_conn_t *conn, const char *exchange,
+													 const char *routing_key, cJSON *json)
+{
+	return reprise_amqp_publish_json_flags(conn->state, REPRISE_CHANNEL, exchange, routing_key, json, 1);
 }
 
 /* fetch our own kazoo.conf over AMQP: publish a configuration fetch for
@@ -271,45 +294,118 @@ static switch_status_t reprise_config_fetch_request(reprise_conn_t *conn)
 	cJSON_AddStringToObject(json, "App-Name", REPRISE_APP_NAME);
 	cJSON_AddStringToObject(json, "App-Version", REPRISE_APP_VERSION);
 
-	status = reprise_publish_json(conn, REPRISE_EXCHANGE_FREESWITCH, routing_key, json);
+	status = reprise_publish_json_mandatory(conn, REPRISE_EXCHANGE_FREESWITCH, routing_key, json);
 	cJSON_Delete(json);
 
 	if (status == SWITCH_STATUS_SUCCESS) {
+		conn->fetch_deadline = switch_micro_time_now() + (switch_time_t) reprise_globals.fetch_timeout_ms * 1000;
+		conn->fetch_retry_at = 0;
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
 						  "Requested kazoo.conf (fetch %s)\n", conn->fetch_uuid);
+	} else {
+		conn->fetch_uuid[0] = '\0';
 	}
 	return status;
 }
 
-static void reprise_config_fetch_reply(reprise_conn_t *conn, amqp_envelope_t *envelope)
+/* a request got no usable answer: ask again after reconnect-interval-ms,
+ * doubling for each one in a row up to REPRISE_CONFIG_RETRY_MAX_MS. Calls
+ * keep running on the config they have meanwhile. */
+static void reprise_config_fetch_retry(reprise_conn_t *conn, const char *uuid, const char *why, switch_log_level_t level)
+{
+	uint64_t backoff_ms = reprise_globals.reconnect_interval_ms ? reprise_globals.reconnect_interval_ms : 1;
+	uint32_t i;
+
+	for (i = 0; i < conn->fetch_unanswered && backoff_ms < REPRISE_CONFIG_RETRY_MAX_MS; i++) {
+		backoff_ms <<= 1;
+	}
+	if (backoff_ms > REPRISE_CONFIG_RETRY_MAX_MS) backoff_ms = REPRISE_CONFIG_RETRY_MAX_MS;
+
+	conn->fetch_unanswered++;
+	conn->fetch_retry_at = switch_micro_time_now() + (switch_time_t) backoff_ms * 1000;
+	switch_log_printf(SWITCH_CHANNEL_LOG, level,
+					  "kazoo.conf fetch %s %s; asking again in %" SWITCH_UINT64_T_FMT " ms (%u failed in a row)\n",
+					  uuid, why, backoff_ms, conn->fetch_unanswered);
+}
+
+/* the outstanding request will not be answered (no reply within
+ * fetch-timeout-ms, or the broker returned it unroutable): stop waiting
+ * for it, though a late reply still counts, and ask again */
+static void reprise_config_fetch_give_up(reprise_conn_t *conn, const char *why)
+{
+	/* once per run of failed requests; the requests themselves log at INFO */
+	switch_log_level_t level = conn->fetch_unanswered ? SWITCH_LOG_INFO : SWITCH_LOG_WARNING;
+
+	switch_copy_string(conn->late_uuid, conn->fetch_uuid, sizeof(conn->late_uuid));
+	conn->fetch_uuid[0] = '\0';
+
+	switch_mutex_lock(reprise_globals.mutex);
+	reprise_globals.config_unanswered++;
+	switch_mutex_unlock(reprise_globals.mutex);
+
+	reprise_config_fetch_retry(conn, conn->late_uuid, why, level);
+}
+
+/* the transport thread's turn at the kazoo.conf RPC, every loop: give up
+ * an overdue request, then send the retry when it is due or the refetch
+ * someone asked for. A refetch asked for while a request is outstanding
+ * waits for its reply or for it to be given up, not for the backoff. */
+static void reprise_config_fetch_service(reprise_conn_t *conn)
+{
+	switch_time_t now = switch_micro_time_now();
+	int asked;
+
+	if (!conn->state) return;
+	if (conn->fetch_uuid[0]) {
+		char why[64];
+
+		if (now < conn->fetch_deadline) return;
+		switch_snprintf(why, sizeof(why), "got no reply in %u ms", reprise_globals.fetch_timeout_ms);
+		reprise_config_fetch_give_up(conn, why);
+	}
+
+	asked = reprise_globals.refetch_requested;
+	if (!asked && !(conn->fetch_retry_at && now >= conn->fetch_retry_at)) return;
+	reprise_globals.refetch_requested = 0;
+	if (reprise_config_fetch_request(conn) != SWITCH_STATUS_SUCCESS && asked) {
+		reprise_globals.refetch_requested = 1;
+	}
+}
+
+/* the request's routing key ends in its Fetch-UUID */
+static int reprise_fetch_key_is(amqp_bytes_t routing_key, const char *uuid)
+{
+	size_t len = strlen(uuid);
+
+	return *uuid && routing_key.len > len
+		&& ((char *) routing_key.bytes)[routing_key.len - len - 1] == '.'
+		&& !memcmp((char *) routing_key.bytes + routing_key.len - len, uuid, len);
+}
+
+/* 1 when the reply is taken; 0, with why, when it is rejected */
+static int reprise_config_fetch_reply(reprise_conn_t *conn, amqp_envelope_t *envelope, char *why, size_t why_len)
 {
 	char *body;
 	reprise_config_t *config, *old_config;
 	int changed, first;
 
 	if (envelope->message.body.len > REPRISE_MAX_CONFIG_BYTES) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-						  "kazoo.conf reply of %" SWITCH_SIZE_T_FMT " bytes exceeds the %d byte cap; ignored\n",
-						  (switch_size_t) envelope->message.body.len, REPRISE_MAX_CONFIG_BYTES);
-		conn->fetch_uuid[0] = '\0';
-		return;
+		switch_snprintf(why, why_len, "was answered with %" SWITCH_SIZE_T_FMT " bytes, over the %d byte cap",
+						(switch_size_t) envelope->message.body.len, REPRISE_MAX_CONFIG_BYTES);
+		return 0;
 	}
-	/* the fetch is answered whatever we make of the reply: leaving
-	 * fetch_uuid set would gate every later refetch (`config`, the CLI)
-	 * off until the connection happens to drop */
-	conn->fetch_uuid[0] = '\0';
 	if (!(body = malloc(envelope->message.body.len + 1))) {
-		return;
+		switch_snprintf(why, why_len, "was answered, but there was no memory to copy the reply");
+		return 0;
 	}
 	memcpy(body, envelope->message.body.bytes, envelope->message.body.len);
 	body[envelope->message.body.len] = '\0';
 
 	if (!(config = reprise_config_parse(body))) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-						  "kazoo.conf reply rejected (%" SWITCH_SIZE_T_FMT " bytes); `reprise refetch` asks again\n",
-						  (switch_size_t) envelope->message.body.len);
+		switch_snprintf(why, why_len, "was answered with a kazoo.conf that does not parse (%" SWITCH_SIZE_T_FMT " bytes)",
+						(switch_size_t) envelope->message.body.len);
 		free(body);
-		return;
+		return 0;
 	}
 
 	switch_mutex_lock(reprise_globals.mutex);
@@ -338,7 +434,6 @@ static void reprise_config_fetch_reply(reprise_conn_t *conn, amqp_envelope_t *en
 		}
 		switch_mutex_unlock(reprise_globals.mutex);
 	}
-	conn->fetch_uuid[0] = '\0';
 
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
 					  "kazoo.conf fetched over AMQP (%" SWITCH_SIZE_T_FMT " bytes%s)\n",
@@ -360,6 +455,7 @@ static void reprise_config_fetch_reply(reprise_conn_t *conn, amqp_envelope_t *en
 		reprise_config_apply_variables(config);
 		reprise_workers_restart();
 	}
+	return 1;
 }
 
 void reprise_config_refetch(void)
@@ -389,14 +485,49 @@ void reprise_config_release(reprise_config_t *config)
 	switch_mutex_unlock(reprise_globals.mutex);
 }
 
+static int reprise_message_id_is(amqp_envelope_t *envelope, const char *uuid)
+{
+	return *uuid
+		&& (envelope->message.properties._flags & AMQP_BASIC_MESSAGE_ID_FLAG)
+		&& envelope->message.properties.message_id.len == strlen(uuid)
+		&& !memcmp(envelope->message.properties.message_id.bytes, uuid, envelope->message.properties.message_id.len);
+}
+
 static void reprise_handle_delivery(reprise_conn_t *conn, amqp_envelope_t *envelope)
 {
-	if (conn->fetch_uuid[0]
-		&& (envelope->message.properties._flags & AMQP_BASIC_MESSAGE_ID_FLAG)
-		&& envelope->message.properties.message_id.len == strlen(conn->fetch_uuid)
-		&& !memcmp(envelope->message.properties.message_id.bytes, conn->fetch_uuid,
-				   envelope->message.properties.message_id.len)) {
-		reprise_config_fetch_reply(conn, envelope);
+	int current = reprise_message_id_is(envelope, conn->fetch_uuid);
+
+	if (current || reprise_message_id_is(envelope, conn->late_uuid)) {
+		char uuid[SWITCH_UUID_FORMATTED_LENGTH + 1];
+		char why[160];
+
+		switch_copy_string(uuid, current ? conn->fetch_uuid : conn->late_uuid, sizeof(uuid));
+		/* answered, whatever we make of the reply: leaving fetch_uuid set
+		 * would gate every later refetch (`config`, the CLI) off */
+		if (current) conn->fetch_uuid[0] = '\0';
+		conn->late_uuid[0] = '\0';
+
+		if (reprise_config_fetch_reply(conn, envelope, why, sizeof(why))) {
+			if (conn->fetch_unanswered) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+								  "kazoo.conf fetch %s answered after %u failed in a row\n", uuid, conn->fetch_unanswered);
+			}
+			conn->fetch_retry_at = 0;
+			conn->fetch_unanswered = 0;
+			if (!current) {
+				/* a late reply, and the request outstanding was sent after
+				 * it, so may carry a newer document: its reply is taken
+				 * too if it comes, with no deadline and nothing asked again */
+				switch_copy_string(conn->late_uuid, conn->fetch_uuid, sizeof(conn->late_uuid));
+				conn->fetch_uuid[0] = '\0';
+			}
+		} else if (current) {
+			reprise_config_fetch_retry(conn, uuid, why, SWITCH_LOG_ERROR);
+		} else {
+			/* a late reply rejected: the request outstanding, or the
+			 * retry already planned, asks for it again */
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "kazoo.conf fetch %s %s\n", uuid, why);
+		}
 		return;
 	}
 
@@ -404,6 +535,31 @@ static void reprise_handle_delivery(reprise_conn_t *conn, amqp_envelope_t *envel
 					  "Unhandled delivery on %.*s (%" SWITCH_SIZE_T_FMT " bytes)\n",
 					  (int) envelope->routing_key.len, (char *) envelope->routing_key.bytes,
 					  (switch_size_t) envelope->message.body.len);
+}
+
+/* a returned message's content (a header frame, then its body frames),
+ * read off with the same bound as the method before it: a peer that stalls
+ * mid-message, or sends anything else in between, costs a reconnect, not
+ * the transport thread. 1 once all of it is read. */
+static int reprise_discard_content(reprise_conn_t *conn, amqp_channel_t channel)
+{
+	amqp_frame_t frame;
+	uint64_t body_size, received = 0;
+	const struct timeval wait = {0, 500 * 1000};
+
+	if (amqp_simple_wait_frame_noblock(conn->state, &frame, &wait) != AMQP_STATUS_OK
+		|| frame.frame_type != AMQP_FRAME_HEADER || frame.channel != channel) {
+		return 0;
+	}
+	body_size = frame.payload.properties.body_size;
+	while (received < body_size) {
+		if (amqp_simple_wait_frame_noblock(conn->state, &frame, &wait) != AMQP_STATUS_OK
+			|| frame.frame_type != AMQP_FRAME_BODY || frame.channel != channel || !frame.payload.body_fragment.len) {
+			return 0;
+		}
+		received += frame.payload.body_fragment.len;
+	}
+	return 1;
 }
 
 /* returns 0 to keep consuming on this connection, 1 to tear down */
@@ -421,16 +577,40 @@ static int reprise_consume_once(reprise_conn_t *conn)
 		case AMQP_STATUS_TIMEOUT:
 			return 0;
 		case AMQP_STATUS_UNEXPECTED_STATE: {
-			/* a non-delivery frame (channel/connection close): read it
-			 * off with a bound, never block on a peer that stalls here */
+			/* a non-delivery frame (a channel or connection close, or a
+			 * basic.return): read it off with a bound, never block on a
+			 * peer that stalls here */
 			amqp_frame_t frame;
 			struct timeval wait = {0, 500 * 1000};
-			if (amqp_simple_wait_frame_noblock(conn->state, &frame, &wait) == AMQP_STATUS_OK
-				&& frame.frame_type == AMQP_FRAME_METHOD
-				&& (frame.payload.method.id == AMQP_CONNECTION_CLOSE_METHOD || frame.payload.method.id == AMQP_CHANNEL_CLOSE_METHOD)) {
+			if (amqp_simple_wait_frame_noblock(conn->state, &frame, &wait) != AMQP_STATUS_OK
+				|| frame.frame_type != AMQP_FRAME_METHOD) {
+				return 0;
+			}
+			if (frame.payload.method.id == AMQP_CONNECTION_CLOSE_METHOD || frame.payload.method.id == AMQP_CHANNEL_CLOSE_METHOD) {
 				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "AMQP broker closed the %s, reconnecting\n",
 								  frame.payload.method.id == AMQP_CONNECTION_CLOSE_METHOD ? "connection" : "channel");
 				return 1;
+			}
+			if (frame.payload.method.id == AMQP_BASIC_RETURN_METHOD) {
+				/* a mandatory publish no queue is bound for. Read what we
+				 * need from the method before reading the returned message
+				 * (its header and body frames) off the connection. */
+				amqp_basic_return_t *returned = (amqp_basic_return_t *) frame.payload.method.decoded;
+				int ours = returned && reprise_fetch_key_is(returned->routing_key, conn->fetch_uuid);
+				char why[160];
+
+				switch_snprintf(why, sizeof(why), "was returned unroutable (%u %.*s: no ecallmgr fetch queue bound)",
+								returned ? returned->reply_code : 0,
+								returned ? (int) returned->reply_text.len : 0, returned ? (char *) returned->reply_text.bytes : "");
+				if (!reprise_discard_content(conn, frame.channel)) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "AMQP returned message unreadable, reconnecting\n");
+					return 1;
+				}
+				if (ours) {
+					reprise_config_fetch_give_up(conn, why);
+				} else {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "A message the transport published %s\n", why);
+				}
 			}
 			return 0;
 		}
@@ -486,14 +666,8 @@ static void *SWITCH_THREAD_FUNC reprise_transport_thread(switch_thread_t *thread
 		/* the switch-thread publisher has no thread of its own: its
 		 * heartbeats ride on this loop (500 ms consume timeout) */
 		reprise_publisher_service(reprise_globals.publisher);
-		/* a refetch asked for while a fetch is outstanding waits for it;
-		 * a reconnect fetches anyway */
-		if (reprise_globals.refetch_requested && conn.state && !conn.fetch_uuid[0]) {
-			reprise_globals.refetch_requested = 0;
-			if (reprise_config_fetch_request(&conn) != SWITCH_STATUS_SUCCESS) {
-				reprise_globals.refetch_requested = 1;
-			}
-		}
+		/* a reconnect fetches anyway (above) */
+		reprise_config_fetch_service(&conn);
 	}
 
 	reprise_conn_close(&conn);
