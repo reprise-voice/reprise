@@ -60,6 +60,13 @@
         ,set_channels_update_strategy/1
         ]).
 
+-ifdef(TEST).
+-export([sync_plan/2
+        ,run_bounded/3
+        ,insert_renewed/2
+        ]).
+-endif.
+
 -export([init/1
         ,handle_call/3
         ,handle_cast/2
@@ -650,26 +657,11 @@ handle_cast({'sync_channels', Node, Channels}, State) ->
                  ,[{'=:=', '$2', {'const', Node}}]
                  ,['$1']}
                 ],
-    CachedChannels = sets:from_list(ets:select(?CHANNELS_TBL, MatchSpec)),
-    SyncChannels = sets:from_list(Channels),
-    Remove = sets:subtract(CachedChannels, SyncChannels),
-    Add = sets:subtract(SyncChannels, CachedChannels),
+    {Remove, Add} = sync_plan(ets:select(?CHANNELS_TBL, MatchSpec), Channels),
     _ = [delete_and_maybe_disconnect(Node, UUID, ets:lookup(?CHANNELS_TBL, UUID))
-         || UUID <- sets:to_list(Remove)
+         || UUID <- Remove
         ],
-    _ = [begin
-             lager:debug("trying to add channel ~s to cache during sync with ~s", [UUID, Node]),
-             case ecallmgr_fs_channel:renew(Node, UUID) of
-                 {'error', _R} -> lager:warning("failed to sync channel ~s: ~p", [UUID, _R]);
-                 {'ok', C} ->
-                     lager:debug("added channel ~s to cache during sync with ~s", [UUID, Node]),
-                     ets:insert(?CHANNELS_TBL, C),
-                     PublishReconect = kapps_config:get_boolean(?APP_NAME, <<"publish_channel_reconnect">>, 'false'),
-                     handle_channel_reconnected(C, PublishReconect)
-             end
-         end
-         || UUID <- sets:to_list(Add)
-        ],
+    _ = start_channels_renewal(Node, Add),
     {'noreply', State, 'hibernate'};
 handle_cast({'flush_node', Node}, State) ->
     lager:debug("flushing all channels in cache associated to node ~s", [Node]),
@@ -1104,6 +1096,122 @@ hangup_old_channel([UUID, Node, Started]) ->
     lager:debug("killing channel ~s on ~s, started ~s"
                ,[UUID, Node, kz_time:pretty_print_datetime(Started)]),
     freeswitch:api(Node, 'uuid_kill', UUID).
+
+%%------------------------------------------------------------------------------
+%% @doc Which cached channels the node no longer has, and which of the node's
+%% channels the cache is missing.
+%% @end
+%%------------------------------------------------------------------------------
+-spec sync_plan(kz_term:ne_binaries(), kz_term:ne_binaries()) ->
+          {kz_term:ne_binaries(), kz_term:ne_binaries()}.
+sync_plan(Cached, Listed) ->
+    CachedSet = sets:from_list(Cached),
+    ListedSet = sets:from_list(Listed),
+    {sets:to_list(sets:subtract(CachedSet, ListedSet))
+    ,sets:to_list(sets:subtract(ListedSet, CachedSet))
+    }.
+
+%%------------------------------------------------------------------------------
+%% @doc Renew the channels a sync found missing, outside the server.
+%%
+%% Each renewal asks FreeSWITCH for the channel and waits up to 5 s for the
+%% answer; done one after another in the server, a sync of a node with many
+%% channels kept it from serving inserts and queries for minutes. The
+%% renewals run in their own processes, a bounded number at a time.
+%% @end
+%%------------------------------------------------------------------------------
+-spec start_channels_renewal(atom(), kz_term:ne_binaries()) -> 'ok' | pid().
+start_channels_renewal(_Node, []) -> 'ok';
+start_channels_renewal(Node, UUIDs) ->
+    kz_process:spawn(fun renew_channels/2, [Node, UUIDs]).
+
+-spec renew_channels(atom(), kz_term:ne_binaries()) -> 'ok'.
+renew_channels(Node, UUIDs) ->
+    Concurrency = erlang:max(1, kapps_config:get_integer(?APP_NAME, <<"sync_channels_concurrency">>, 10)),
+    PublishReconnect = kapps_config:get_boolean(?APP_NAME, <<"publish_channel_reconnect">>, 'false'),
+    lager:info("renewing ~b channel(s) missing from the cache of ~s, ~b at a time"
+              ,[length(UUIDs), Node, Concurrency]
+              ),
+    Start = erlang:monotonic_time('millisecond'),
+    Results = run_bounded(fun(UUID) -> renew_channel(Node, UUID, PublishReconnect) end
+                         ,UUIDs
+                         ,Concurrency
+                         ),
+    lager:info("renewed channels of ~s in ~b ms: ~p"
+              ,[Node, erlang:monotonic_time('millisecond') - Start, count_results(Results)]
+              ).
+
+-spec renew_channel(atom(), kz_term:ne_binary(), boolean()) ->
+          'added' | 'exists' | 'not_found' | 'timeout' | 'badarg'.
+renew_channel(Node, UUID, PublishReconnect) ->
+    kz_log:put_callid(UUID),
+    case ecallmgr_fs_channel:renew(Node, UUID) of
+        {'error', 'not_found'} ->
+            lager:debug("channel ~s is gone from ~s, not syncing it", [UUID, Node]),
+            'not_found';
+        {'error', R} ->
+            lager:warning("failed to sync channel ~s: ~p", [UUID, R]),
+            R;
+        {'ok', Channel} ->
+            insert_renewed(Channel, PublishReconnect)
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Insert a renewed channel unless the table has it already.
+%%
+%% A CHANNEL_CREATE (or a later sync) may have inserted the channel while it
+%% was being renewed; that record is kept, the renewal's data is dropped.
+%% @end
+%%------------------------------------------------------------------------------
+-spec insert_renewed(channel(), boolean()) -> 'added' | 'exists'.
+insert_renewed(#channel{uuid=UUID, node=Node}=Channel, PublishReconnect) ->
+    case ets:insert_new(?CHANNELS_TBL, Channel) of
+        'true' ->
+            lager:debug("added channel ~s to cache during sync with ~s", [UUID, Node]),
+            handle_channel_reconnected(Channel, PublishReconnect),
+            'added';
+        'false' ->
+            lager:debug("channel ~s was added during sync with ~s, keeping it", [UUID, Node]),
+            'exists'
+    end.
+
+-spec count_results([atom() | {'crashed', any()}]) -> kz_term:proplist().
+count_results(Results) ->
+    Counts = lists:foldl(fun({'crashed', _}, Acc) -> maps:update_with('crashed', fun(N) -> N + 1 end, 1, Acc);
+                            (R, Acc) -> maps:update_with(R, fun(N) -> N + 1 end, 1, Acc)
+                         end
+                        ,#{}
+                        ,Results
+                        ),
+    lists:sort(maps:to_list(Counts)).
+
+%%------------------------------------------------------------------------------
+%% @doc Apply `Fun' to each item, each in its own process, at most `Max' at a
+%% time. Returns the results in completion order; an item whose process
+%% died gives `{crashed, Reason}'.
+%% @end
+%%------------------------------------------------------------------------------
+-spec run_bounded(fun((A) -> B), [A], pos_integer()) -> [B | {'crashed', any()}].
+run_bounded(Fun, Items, Max) ->
+    run_bounded(Fun, Items, Max, #{}, []).
+
+run_bounded(_Fun, [], _Max, Running, Acc)
+  when map_size(Running) =:= 0 ->
+    Acc;
+run_bounded(Fun, [Item | Items], Max, Running, Acc)
+  when map_size(Running) < Max ->
+    {_Pid, Ref} = kz_process:spawn_monitor(fun(I) -> exit({'run_bounded', Fun(I)}) end, [Item]),
+    run_bounded(Fun, Items, Max, Running#{Ref => Item}, Acc);
+run_bounded(Fun, Items, Max, Running, Acc) ->
+    receive
+        {'DOWN', Ref, 'process', _Pid, Reason}
+          when is_map_key(Ref, Running) ->
+            Result = case Reason of
+                         {'run_bounded', R} -> R;
+                         Other -> {'crashed', Other}
+                     end,
+            run_bounded(Fun, Items, Max, maps:remove(Ref, Running), [Result | Acc])
+    end.
 
 -spec delete_and_maybe_disconnect(atom(), kz_term:ne_binary(), [channel()]) -> 'ok' | 'true'.
 delete_and_maybe_disconnect(Node, UUID, [#channel{handling_locally='true'}=Channel]) ->

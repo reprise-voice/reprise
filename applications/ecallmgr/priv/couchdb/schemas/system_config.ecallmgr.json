@@ -372,6 +372,12 @@
             "description": "ecallmgr sofia conf",
             "type": "boolean"
         },
+        "sync_channels_concurrency": {
+            "default": 10,
+            "description": "ecallmgr how many channels a channel sync with a FreeSWITCH node renews at once",
+            "minimum": 1,
+            "type": "integer"
+        },
         "tcp_packet_type": {
             "default": 2,
             "description": "ecallmgr tcp packet type",
