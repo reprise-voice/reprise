@@ -14,7 +14,8 @@ round publishes the dialog updates of one answered call as ecallmgr does
 
 refresh: one watcher subscribes, and the round refreshes the subscription
 (an in-dialog SUBSCRIBE) while publishing a dialog update for the presentity,
-HARNESS_REFRESH_PAIRS times.
+HARNESS_REFRESH_PAIRS times. Each update starts a call of its own, which ends
+before the next pair.
 
 Checked per round and watcher, on its subscription dialog (a retransmission,
 the same Via branch again, counts once):
@@ -25,7 +26,8 @@ the same Via branch again, counts once):
   - updates: the watcher sees ringing, then the answer (the notifier may merge
     the two into one NOTIFY, but never sends early after confirmed), and is
     left on confirmed, then on terminated once the call ends
-  - refresh: a NOTIFY follows each refresh and its update
+  - refresh: the broker routes each update, and a NOTIFY that follows the
+    refresh shows that update's call in the state it published
 
 The scenario prints one line per round and a summary, and exits 1 if any
 round failed.
@@ -78,9 +80,10 @@ def publish(exchange, routing_key, payload):
     properties = {"content_type": "application/json"}
     if "Msg-ID" in payload:
         properties["message_id"] = payload["Msg-ID"]
-    api("POST", "/exchanges/%2F/" + exchange + "/publish",
-        {"routing_key": routing_key, "payload": json.dumps(payload),
-         "payload_encoding": "string", "properties": properties})
+    reply = api("POST", "/exchanges/%2F/" + exchange + "/publish",
+                {"routing_key": routing_key, "payload": json.dumps(payload),
+                 "payload_encoding": "string", "properties": properties})
+    return bool((reply or {}).get("routed"))
 
 
 def get(queue_name, count=100):
@@ -125,7 +128,8 @@ def answer_authn(stop):
 # -- ecallmgr: the dialog updates of one call to a presentity -----------------
 
 def dialog_update(user, state, call_id):
-    """What ecallmgr_presence_event_publisher sends for the called leg."""
+    """What ecallmgr_presence_event_publisher sends for the called leg.
+    Returns whether the broker routed it to a queue."""
     presence_id = "%s@%s" % (user, REALM)
     payload = dict(headers())
     payload.update({
@@ -141,7 +145,7 @@ def dialog_update(user, state, call_id):
     })
     if state != "early":
         payload.update({"From-Tag": "tag-a-" + call_id[-6:], "To-Tag": "tag-b-" + call_id[-6:]})
-    publish("presence", "dialog.%s.%s" % (amqp_encode(REALM), amqp_encode(call_id)), payload)
+    return publish("presence", "dialog.%s.%s" % (amqp_encode(REALM), amqp_encode(call_id)), payload)
 
 
 # -- a phone that registers and watches ---------------------------------------
@@ -165,6 +169,11 @@ class Notify:
         version = re.search(r'<dialog-info[^>]*\bversion="(\d+)"', body)
         self.version = int(version.group(1)) if version else None
         self.states = re.findall(r"<state>([^<]*)</state>", body)
+
+    def shows(self, call_id, state):
+        """Whether the body has call_id's dialog in that state."""
+        return re.search(r"<dialog\b[^>]*%s[^>]*>\s*<state>%s</state>"
+                         % (re.escape(call_id), re.escape(state)), self.body) is not None
 
     def describe(self):
         return "CSeq %d version %s %s (%d bytes)" % (
@@ -442,9 +451,12 @@ def refresh_round(phones, number):
     """One subscription that is refreshed (in-dialog SUBSCRIBE) while a
     dialog update for its presentity is being handled, REFRESH_PAIRS times.
     The refresh is handled by a SIP worker and the update by an AMQP worker,
-    and each calls for a NOTIFY in the subscription's dialog: at least one
-    must follow (the two may be merged). Returns the faults and what the
-    watcher saw."""
+    and each calls for a NOTIFY in the subscription's dialog (the two may be
+    merged). Each pair's update starts a call of its own, and a NOTIFY after
+    the refresh must show that call in the state published: a NOTIFY for the
+    refresh alone does not pass. The call then ends, so the next pair's call
+    is the one the watcher is shown. Returns the faults and what the watcher
+    saw."""
     phone = phones[0]
     presentity = "22%02d" % number
     dialog_id = "blf-refresh-%d-%s" % (number, uuid.uuid4().hex[:12])
@@ -460,9 +472,17 @@ def refresh_round(phones, number):
     for pair in range(REFRESH_PAIRS):
         before = len(phone.notifies_of(dialog_id))
         call = "call-r%d-%d-%s" % (number, pair, uuid.uuid4().hex[:12])
+        state = "early" if pair % 2 == 0 else "confirmed"
         delay = REFRESH_DELAYS_MS[(number * REFRESH_PAIRS + pair) % len(REFRESH_DELAYS_MS)]
-        publisher = threading.Thread(
-            target=dialog_update, args=(presentity, "early" if pair % 2 == 0 else "confirmed", call))
+        published = {}
+
+        def publish_update():
+            try:
+                published["routed"] = dialog_update(presentity, state, call)
+            except Exception as error:  # reported as the pair's fault below
+                published["error"] = error
+
+        publisher = threading.Thread(target=publish_update)
         publisher.start()
         time.sleep(delay / 1000.0)
         phone.refresh(dialog)
@@ -470,10 +490,25 @@ def refresh_round(phones, number):
         code = phone.refresh_response(dialog)
         if code not in (200, 202):
             faults.append("refresh %d answered %s" % (pair, code))
-        # the refresh's NOTIFY and the update's, or one carrying both
-        if not wait_for(lambda: len(phone.notifies_of(dialog_id)) > before, 5):
-            faults.append("no NOTIFY followed refresh %d and its update" % pair)
+        if "error" in published:
+            faults.append("update %d was not published: %s" % (pair, published["error"]))
+        elif not published.get("routed"):
+            faults.append("the broker routed update %d to no queue" % pair)
+        # the refresh's NOTIFY and the update's, or one carrying both: the
+        # update's call must be in one of them
+        if not wait_for(lambda: any(n.shows(call, state)
+                                    for n in phone.notifies_of(dialog_id)[before:]), 5):
+            faults.append("no NOTIFY after refresh %d showed its update (%s %s)" % (pair, call, state))
         time.sleep(SETTLE)
+
+        # the call ends, outside the race, so it does not hide the next one
+        ended = len(phone.notifies_of(dialog_id))
+        if not dialog_update(presentity, "terminated", call):
+            faults.append("the broker routed the end of call %d to no queue" % pair)
+        if not wait_for(lambda: any(not {"early", "confirmed"} & set(n.states)
+                                    for n in phone.notifies_of(dialog_id)[ended:]), 5):
+            faults.append("no NOTIFY showed the end of call %d" % pair)
+        time.sleep(0.3)
     if dialog.get("challenged"):
         faults.append("the refresh was challenged %d times, which delays it" % dialog["challenged"])
 

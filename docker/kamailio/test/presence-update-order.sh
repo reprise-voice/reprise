@@ -24,7 +24,9 @@
 # handled by a SIP worker) while an update for the same presentity is being
 # handled by an AMQP worker. Both call for a NOTIFY in the subscription's
 # dialog. Each round is one subscription and HARNESS_REFRESH_PAIRS (default 5)
-# such refresh-and-update pairs.
+# such refresh-and-update pairs. Each update starts a call of its own, and a
+# NOTIFY after the refresh must show that call in the state published, so a
+# lost update fails the round. The call ends before the next pair.
 #
 # all (the default) runs updates, then refresh.
 #
