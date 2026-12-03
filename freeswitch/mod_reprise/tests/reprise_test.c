@@ -1044,6 +1044,72 @@ FST_TEST_BEGIN(routing_key)
 }
 FST_TEST_END()
 
+/* the served CHANNEL_SYNC: the reply for a channel FreeSWITCH no longer
+ * has (no Unique-ID, marked Channel-Not-Found) is routed on the Call-ID the
+ * request carried, so the key keeps the third word ecallmgr's
+ * call.CHANNEL_SYNC.* binding needs, and names the channel it answers */
+FST_TEST_BEGIN(channel_sync_served_routing)
+{
+	const char *path = getenv("REPRISE_TEST_FIXTURE") ? getenv("REPRISE_TEST_FIXTURE") : "tests/fixtures/kazoo.conf.xml";
+	const char *uuid = "11111111-2222-3333-4444-555555555555";
+	char *xml = read_file(path);
+	reprise_config_t *config;
+	reprise_event_profile_t *ep;
+	reprise_event_t *ev;
+	switch_event_t *event = NULL;
+	cJSON *json;
+	char key[256];
+
+	fst_requires(xml);
+	config = reprise_config_parse(xml);
+	free(xml);
+	fst_requires(config);
+	ep = event_profile(config, "channel_events");
+	fst_requires(ep);
+	ev = profile_event(ep, "CHANNEL_SYNC");
+	fst_requires(ev);
+	fst_check(ev->has_routing_key);
+	fst_check_string_equals(ev->routing_key.hash_event_field, "Unique-ID|Call-ID");
+	/* the profile's other events keep its key */
+	fst_check(!profile_event(ep, "DTMF")->has_routing_key);
+
+	/* gone: what handle_sendevent fires for an unknown call id */
+	switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, "CHANNEL_SYNC");
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Channel-Not-Found", "true");
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Call-ID", uuid);
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Event-PID", "<0.1234.0>");
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Event-Node", "ecallmgr@example.invalid");
+	json = reprise_fields_render(ev->fields, event, ep->name);
+	fst_requires(json);
+	reprise_routing_key_build(&ev->routing_key, json, event, key, sizeof(key));
+	fst_check_string_equals(key, "call.CHANNEL_SYNC.11111111-2222-3333-4444-555555555555");
+	/* the profile's key, which the event used before, lost the third word */
+	reprise_routing_key_build(&ep->routing_key, json, event, key, sizeof(key));
+	fst_check_string_equals(key, "call.CHANNEL_SYNC");
+	fst_check_string_equals(jstr(json, "Sync-Call-ID"), uuid);
+	fst_check_string_equals(jstr(json, "Channel-Not-Found"), "true");
+	fst_check_string_equals(jstr(json, "Event-PID"), "<0.1234.0>");
+	fst_check(jstr(json, "Call-ID") == NULL);
+	cJSON_Delete(json);
+	switch_event_destroy(&event);
+
+	/* live: the channel's Unique-ID routes it, as before */
+	switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, "CHANNEL_SYNC");
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Unique-ID", "live-channel");
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Call-ID", "live-channel");
+	json = reprise_fields_render(ev->fields, event, ep->name);
+	fst_requires(json);
+	reprise_routing_key_build(&ev->routing_key, json, event, key, sizeof(key));
+	fst_check_string_equals(key, "call.CHANNEL_SYNC.live-channel");
+	fst_check_string_equals(jstr(json, "Call-ID"), "live-channel");
+	fst_check(jstr(json, "Channel-Not-Found") == NULL);
+	cJSON_Delete(json);
+	switch_event_destroy(&event);
+
+	reprise_config_destroy(&config);
+}
+FST_TEST_END()
+
 FST_TEST_BEGIN(template_expand)
 {
 	char buf[128];
