@@ -82,6 +82,22 @@ All notable changes to Reprise are recorded here. The format follows
   WebRTC phones get their media flags), and the proxy and source addresses.
   The location table is read a page at a time (`REGISTRAR_SYNC_PAGE_SIZE`,
   400) instead of whole into shared memory.
+- Kamailio no longer empties its dispatcher when it cannot read the
+  dispatcher table. Since 5.4.1 a media server joining or leaving is
+  applied one destination at a time, by comparing the table with the
+  dispatcher's memory. A tick that could not read the table compared memory
+  with nothing and removed a destination, healthy ones included; with the
+  database still unavailable the next ticks removed the rest, and every call
+  was answered "480 All servers busy" until it came back. Each re-added
+  destination then waited for its first ping. db_kazoo also reports a
+  failure partway through a read (a busy or changed database) as a short or
+  empty result rather than an error, so the table is now counted as well,
+  and read whole only when the rows match the count. A tick that could not
+  list the dispatcher's memory added a destination already there; the copy
+  stayed until that server left, and a failure lasting several ticks added
+  one more copy each tick. A tick that cannot read either side now changes
+  nothing and is tried again. `docker/kamailio/test/dispatcher-sync.sh` runs
+  the route in the Kamailio image against these cases.
 - A listener whose extra queue the broker will no longer declare comes back
   after a broker outage without it, instead of never coming back. On a
   channel that replaces a lost one, a listener declares its extra queues
