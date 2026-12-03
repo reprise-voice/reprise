@@ -86,6 +86,8 @@
 -include("ecallmgr.hrl").
 
 -define(KEEP_ALIVE, 2 * ?MILLISECONDS_IN_SECOND).
+%% gen_server:call/2's own default, written out
+-define(CALL_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
 
 -type insert_at_options() :: 'now' | 'head' | 'tail' | 'flush' | 'interrupt'.
 
@@ -148,7 +150,7 @@ hostname(Srv) ->
 
 -spec queue_name(kz_term:api_pid()) -> kz_term:api_ne_binary().
 queue_name('undefined') -> 'undefined';
-queue_name(Srv) when is_pid(Srv) -> gen_server:call(Srv, 'queue_name');
+queue_name(Srv) when is_pid(Srv) -> gen_server:call(Srv, 'queue_name', ?CALL_TIMEOUT);
 queue_name(_) -> 'undefined'.
 
 -spec other_legs(pid()) -> kz_term:ne_binaries().

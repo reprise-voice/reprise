@@ -82,6 +82,8 @@
 -elvis([{elvis_style, no_debug_call, disable}]).
 
 -define(SERVER, ?MODULE).
+%% gen_server:call/2's own default, written out
+-define(CALL_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
 
 -define(RESPONDERS, [{{?MODULE, 'handle_query_auth_id'}
                      ,[{<<"channel">>, <<"query_auth_id_req">>}]
@@ -1312,9 +1314,9 @@ do_channel_insert('concurrency', 'new_channel', #channel{uuid=UUID}=Channel) ->
 do_channel_insert('concurrency', 'new_or_update', Channel) ->
     ets:insert(?CHANNELS_TBL, Channel);
 do_channel_insert('server', Action, Channel) ->
-    gen_server:call(?SERVER, {Action, Channel});
+    gen_server:call(?SERVER, {Action, Channel}, ?CALL_TIMEOUT);
 do_channel_insert(_Other, Action, Channel) ->
-    gen_server:call(?SERVER, {Action, Channel}).
+    gen_server:call(?SERVER, {Action, Channel}, ?CALL_TIMEOUT).
 
 do_channel_destroy(UUID, Node) ->
     Strategy = persistent_term:get('channels_update_strategy', 'server'),
