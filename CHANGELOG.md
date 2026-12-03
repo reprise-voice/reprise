@@ -8,6 +8,43 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Fixed
 
+- Kamailio no longer exits when an AMQP message has a field of the wrong
+  type. The kazoo module read string fields such as `Event-Category`,
+  `Msg-ID` and `Call-ID` out of each delivery without checking their type,
+  and a number, a null or an object there ended its AMQP process and Kamailio
+  with it. One such delivery on the `presence` exchange stopped every SBC
+  consuming it until each was restarted. The delivery is now logged and
+  dropped. The same goes for a websocket frame on the AMQP relay and for a
+  publish from the Kamailio script. The image pins the fork commit that has
+  the fix (reprise-voice/kamailio#6).
+- A BLF watcher no longer gets two NOTIFYs with one CSeq when it refreshes
+  its subscription while an update for the same presentity is being handled.
+  The presence role ran `subs_db_mode 3` with `notifier_processes 0`, so the
+  SIP worker answering the refresh and the AMQP worker handling the update
+  each read the subscription's stored CSeq and version, added one, wrote it
+  back and sent a NOTIFY; the watcher drops the second as a retransmission.
+  The Kamailio presence module documents this CSeq reuse as the reason its
+  default is one notifier process. One notifier process now sends every
+  NOTIFY (`notifier_processes 1`, `send_fast_notify 0`, the values
+  kazoo-classic uses). A NOTIFY leaves within a second of the change, half a
+  second on average, and changes within that second go out as one NOTIFY
+  with the latest state. The `refresh` scenario of
+  `docker/kamailio/test/presence-update-order.sh` repeated a CSeq in 7 of 10
+  rounds before and in none of 20 now.
+- A BLF lamp follows a call that is answered right after it starts ringing.
+  Kamailio's kazoo module dealt presence updates to its AMQP workers in turn,
+  so a call's `early` and `confirmed` dialog updates, published milliseconds
+  apart, were handled by two processes at once. With `subs_db_mode 3` each
+  read the subscription's stored CSeq and dialog-info version, added one and
+  wrote it back. Both NOTIFYs could then carry the same CSeq, and a watcher
+  that follows RFC 6665 drops the second as a retransmission. Whichever
+  process finished last also decided the state the watcher was left on, so
+  `early` could arrive after `confirmed` and leave the lamp on ringing for a
+  call that was up. The presence listener now hashes each update to a worker
+  by its `Presence-ID` (`consistent-worker`), so one process handles a
+  presentity's updates, in the order they were published.
+  `docker/kamailio/test/presence-update-order.sh` runs subscriptions and such
+  calls against the Kamailio image: 7 of 10 failed before, none of 20 now.
 - ecallmgr takes originate requests again after a second broker outage. A
   listener that adds an extra queue on hearing of the one before it, as
   ecallmgr's originate listener does for its node queue and the shared
