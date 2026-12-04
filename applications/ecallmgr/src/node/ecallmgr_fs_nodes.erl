@@ -58,6 +58,8 @@
 -elvis([{elvis_style, no_debug_call, disable}]).
 
 -define(SERVER, ?MODULE).
+%% gen_server's default, spelled out
+-define(CALL_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
 -define(READY_CALL_TIMEOUT, 2 * ?MILLISECONDS_IN_SECOND).
 
 -define(RESPONDERS, [{{?MODULE, 'handle_directory_cache_clear'}
@@ -164,7 +166,7 @@ connected() ->
 -spec connected('false') -> [atom()];
                ('true') -> [{atom(), kz_time:gregorian_seconds()}].
 connected(Verbose) ->
-    gen_server:call(?SERVER, {'connected_nodes', Verbose}).
+    gen_server:call(?SERVER, {'connected_nodes', Verbose}, ?CALL_TIMEOUT).
 
 %%------------------------------------------------------------------------------
 %% @doc ecallmgr's readiness check, named in its application environment for
@@ -218,15 +220,15 @@ filter_release(#node{connected = true, client_version = ClientVersion}) ->
 
 -spec is_node_up(atom()) -> boolean().
 is_node_up(Node) when is_atom(Node) ->
-    gen_server:call(?SERVER, {'is_node_up', Node}).
+    gen_server:call(?SERVER, {'is_node_up', Node}, ?CALL_TIMEOUT).
 
 -spec is_node_down(atom()) -> boolean().
 is_node_down(Node) when is_atom(Node) ->
-    not gen_server:call(?SERVER, {'is_node_up', Node}).
+    not gen_server:call(?SERVER, {'is_node_up', Node}, ?CALL_TIMEOUT).
 
 -spec is_node(atom()) -> boolean().
 is_node(Node) when is_atom(Node) ->
-    gen_server:call(?SERVER, {'is_node', Node}).
+    gen_server:call(?SERVER, {'is_node', Node}, ?CALL_TIMEOUT).
 
 -spec sip_url(atom() | kz_term:text()) -> kz_term:api_binary().
 sip_url(Node) when not is_atom(Node) ->
@@ -272,18 +274,18 @@ all_nodes_connected() ->
 
 -spec summary() -> 'ok'.
 summary() ->
-    print_summary(gen_server:call(?SERVER, 'nodes')).
+    print_summary(gen_server:call(?SERVER, 'nodes', ?CALL_TIMEOUT)).
 
 
 -spec details() -> 'ok'.
 details() ->
-    print_details(gen_server:call(?SERVER, 'nodes')).
+    print_details(gen_server:call(?SERVER, 'nodes', ?CALL_TIMEOUT)).
 
 -spec details(kz_term:text() | atom()) -> 'ok'.
 details(NodeName) when not is_atom(NodeName) ->
     details(kz_term:to_atom(NodeName, 'true'));
 details(NodeName) when is_atom(NodeName) ->
-    case gen_server:call(?SERVER, {'node', NodeName}) of
+    case gen_server:call(?SERVER, {'node', NodeName}, ?CALL_TIMEOUT) of
         {'error', 'not_found'} ->
             io:format("Node ~s not found!~n", [NodeName]);
         {'ok', Node} ->
@@ -379,13 +381,13 @@ format_capability(_, []) -> 'undefined'.
 
 -spec set_capability(atom(), kz_term:ne_binary(), boolean()) -> 'ok'.
 set_capability(Node, Capability, Toggle) when is_boolean(Toggle) ->
-    gen_server:call(?SERVER, {'set_capability', Node, Capability, Toggle}).
+    gen_server:call(?SERVER, {'set_capability', Node, Capability, Toggle}, ?CALL_TIMEOUT).
 
 -spec add_capability(atom(), kz_json:object()) -> 'ok'.
 add_capability(Node, Capability) ->
     case has_capability(Node, Capability) of
         'true' -> 'ok';
-        'false' -> gen_server:call(?SERVER, {'add_capability', Node, Capability})
+        'false' -> gen_server:call(?SERVER, {'add_capability', Node, Capability}, ?CALL_TIMEOUT)
     end.
 
 capability_to_json(#capability{node=Node
@@ -874,7 +876,7 @@ default_fs_host() ->
 
 -spec default_fs_node() -> atom().
 default_fs_node() ->
-    erlang:list_to_atom("freeswitch" ++ default_fs_host()).
+    kz_term:to_atom("freeswitch" ++ default_fs_host(), 'true').
 
 -spec default_fs_nodename() -> string().
 default_fs_nodename() -> "freeswitch".
@@ -883,13 +885,13 @@ default_fs_nodename() -> "freeswitch".
 registered_names() ->
     Mod = net_kernel:epmd_module(),
     case Mod:names() of
-        {'ok', Names} -> lists:map(fun({K,_V}) -> erlang:list_to_atom(K) end, Names);
+        {'ok', Names} -> lists:map(fun({K,_V}) -> kz_term:to_atom(K, 'true') end, Names);
         _Else -> []
     end.
 
 -spec try_connect_to_default_fs() -> 'skip' | 'ok' | {'error', 'no_connection'}.
 try_connect_to_default_fs() ->
-    FSNode = erlang:list_to_atom(default_fs_nodename()),
+    FSNode = kz_term:to_atom(default_fs_nodename(), 'true'),
     case props:is_defined(FSNode, registered_names()) of
         'true' -> try_connect_to_default_fs(default_fs_node());
         'false' -> 'skip'
@@ -1025,4 +1027,4 @@ instance_uuid(Node) ->
 
 -spec fs_nodes() -> fs_node_kvs().
 fs_nodes() ->
-    gen_server:call(?SERVER, 'nodes').
+    gen_server:call(?SERVER, 'nodes', ?CALL_TIMEOUT).

@@ -17,6 +17,9 @@
 -export([start/2, stop/1]).
 -export([start/0]).
 
+%% the console is where a node that cannot start says why
+-elvis([{elvis_style, no_debug_call, disable}]).
+
 
 -spec start() -> {'ok', kz_term:atoms()}.
 start() ->
