@@ -38,6 +38,19 @@ All notable changes to Reprise are recorded here. The format follows
   settings, `ra.pg.check_period_ms` and `ra.pg.retry_sleep_ms`, beside
   `ra.pg.restart_sleep_ms`.
 
+- An outbound fax job the fax cluster refused to start is offered again
+  on the next tick. A tick locks an account's due jobs and asks the
+  cluster to start a worker for each; a job it did not start went back
+  to pending with the wait between two attempts to send it
+  (`default_retry_period`, 300 s), although it had not been tried. When
+  there was no server to take the command, or the machine said no, the
+  job now goes back due at once. When the command got no answer in time
+  it keeps the 300 s: it is still in the leader's log and may commit
+  later and start a worker, and offering the job again meanwhile could
+  give it a second one and send the fax twice. The error logged on the
+  way, "failed to rollback to pending", listed the jobs that had been
+  put back; it now lists the ones that could not be, which stay locked.
+
 - A feature code pressed quickly is no longer lost. konami took a call's
   events through a responder, which handles each one in a process of its
   own, so two events published together could reach the call's state
