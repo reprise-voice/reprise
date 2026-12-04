@@ -110,6 +110,7 @@ users and writable paths are in [docker/README.md](../docker/README.md).
 | `KAZOO_ZONE` | unset | Zone of this node (default `local`). |
 | `KAZOO_CONFIG` | `/etc/kazoo/config.ini` | Path of `config.ini`. |
 | `NODE_STARTUP_FILE_PATH` | `/etc/kazoo/core` | Where the launcher looks for `vm.args` and `sys.config` overrides. |
+| `KAZOO_HEALTH_PORT` | `8090` | Port of the node's health listener, `/live` and `/ready` ([Health endpoints](#health-endpoints)). `0` turns it off. |
 | `ERL_EPMD_ADDRESS` | `127.0.0.1` | epmd listens on loopback only; it serves local `sup` connections. |
 | `STIR_KEK`, `STIR_KEK_NEXT` | unset | The `stir` application's key-encryption key and its successor during a rotation ([STIR/SHAKEN guide](guides/stir-shaken.md)). |
 
@@ -195,6 +196,40 @@ to the stored list.
 `sup kapps_controller start_app <app>`. At every start a node also runs
 `kapps_maintenance:init_system()`, which creates the system databases and
 views, so a new cluster needs no separate database initialisation.
+
+## Health endpoints
+
+Every node (kazoo_apps and ecallmgr alike) answers plain HTTP on
+`KAZOO_HEALTH_PORT` (8090) for an orchestrator's probes
+(`core/kazoo_apps/src/kapps_health.erl`). It listens on every IPv6 and IPv4
+address, or on IPv4 alone where the host has no IPv6.
+
+Two nodes on one host, such as kazoo_apps and ecallmgr on the same server or
+on a host network, need a port each: set `KAZOO_HEALTH_PORT` on one of them.
+The node that starts second otherwise logs a critical error and runs without
+the endpoints.
+
+
+- `GET /live`: 200 whenever the node can answer at all. It checks nothing the
+  node depends on, so a broker or database outage never restarts the node.
+- `GET /ready`: 200 when the node can take work, otherwise 503 with one line
+  per reason. Ready means the broker connection is up and every application
+  `kapps_controller` chose to start when the node came up (the list above)
+  has finished starting and has its top supervisor alive. An empty list,
+  `KAZOO_APPS` set to nothing, is never ready. Running is enough: an application that reports trouble
+  of its own does not make the node unready. An application may add a check
+  of its own by naming it in its environment as
+  `{ready_check, {Module, Function}}`; ecallmgr's (`ecallmgr_fs_nodes:ready/0`)
+  requires at least one connected media server.
+
+The checks run under a 4-second deadline, so a probe needs a timeout of at
+least 5 seconds. Both routes answer `HEAD` too.
+
+Probe with these, not with `kazoo ping` or `sup`: each of those starts a
+second Erlang node that visits this one under a new name, and the node keeps
+every visitor's name as an atom until it restarts. A probe every 10 seconds
+adds 360 atoms an hour, and a node that reaches the atom limit (1,048,576 by
+default) aborts.
 
 ## system_config on day one
 
@@ -301,6 +336,7 @@ Defaults in this tree:
 | kazoo_apps (`crossbar`) | 8000/tcp (8443 with TLS) | REST API (`system_config/crossbar.port`, `ssl_port`) |
 | kazoo_apps (`blackhole`) | 5555/tcp | Websocket API (`system_config/blackhole.port`) |
 | kazoo_apps (`media_mgr`) | 24517/tcp | Media for FreeSWITCH (`system_config/media.proxy_port`) |
+| Erlang nodes | 8090/tcp | Health endpoints `/live` and `/ready` (`KAZOO_HEALTH_PORT`) |
 | Erlang nodes | 11500-11999/tcp on 127.0.0.1 | Local distribution for `sup` (`rel/vm.args`); epmd on 127.0.0.1:4369 |
 | FreeSWITCH | 11000/udp+tcp, 11001/tcp TLS | SIP (`sip_profiles/sipinterface_1.xml`) |
 | FreeSWITCH | 16384-32768/udp | RTP (`autoload_configs/switch.conf.xml`) |

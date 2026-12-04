@@ -17,6 +17,9 @@
 -export([start/2, stop/1]).
 -export([start/0]).
 
+%% the console is where a node that cannot start says why
+-elvis([{elvis_style, no_debug_call, disable}]).
+
 
 -spec start() -> {'ok', kz_term:atoms()}.
 start() ->
@@ -40,6 +43,7 @@ start(_StartType, _StartArgs) ->
 %%------------------------------------------------------------------------------
 -spec stop(any()) -> any().
 stop(_State) ->
+    _ = kapps_health:stop(),
     'ok'.
 
 -spec does_system_have_network_subsystem() -> boolean().
