@@ -51,6 +51,12 @@ All notable changes to Reprise are recorded here. The format follows
   way, "failed to rollback to pending", listed the jobs that had been
   put back; it now lists the ones that could not be, which stay locked.
 
+- A fax job whose document URL cannot be fetched no longer crashes the
+  process saving it. `kz_fax_attachment:fetch_url/2` returned the result
+  of its own log call, `ok`, when the URL answered anything but 200 or
+  could not be reached, and `cb_faxes:prepare_attachment/4` crashed on it
+  with `{case_clause,ok}`. It now returns an error, as its spec says.
+
 - A feature code pressed quickly is no longer lost. konami took a call's
   events through a responder, which handles each one in a process of its
   own, so two events published together could reach the call's state
