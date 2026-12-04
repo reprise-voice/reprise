@@ -34,12 +34,32 @@
         ,worker_info/2
         ]).
 
+-ifdef(TEST).
+-export([rollback_to_pending/2]).
+-endif.
+
 -include("fax.hrl").
 
 -define(DEFAULT_LIMITS(AccountId)
        ,kapps_account_config:get_global(AccountId, ?CONFIG_CAT, <<"max_outbound">>, 10)
        ).
 -define(TICK_INTERVAL, 5 * ?MILLISECONDS_IN_SECOND).
+
+%% lifted from fax_worker
+-define(DEFAULT_RETRY_PERIOD, kapps_config:get_integer(?CONFIG_CAT, <<"default_retry_period">>, 300)).
+
+%% A job the cluster refused (no server to give the command to, or the machine
+%% said no) has not been tried, and no command for it is left anywhere. It is
+%% offered again on the next tick, not after the wait between two attempts to
+%% send it.
+-define(REFUSED_RETRY_PERIOD, 0).
+
+%% A command that got no answer in time is still in the leader's log and may
+%% commit later, starting a worker then. Offering the job again meanwhile
+%% could give it a second worker (another cluster taking it during a split,
+%% say), and a worker sends whatever job it is given. So it waits as long as a
+%% job that was tried.
+-define(UNANSWERED_RETRY_PERIOD, ?DEFAULT_RETRY_PERIOD).
 
 %%%=============================================================================
 %%% Command functions
@@ -198,78 +218,87 @@ process_account(AccountId) ->
 start_processing_account(AccountId, JobIds) ->
     lager:debug("found ~b jobs for account ~s, locking the jobs and start workers", [length(JobIds), AccountId]),
     LockedJobs = lock_jobs(AccountId, JobIds),
-    Failed = lists:foldl(fun(JobId, Acc) ->
-                                 start_account_worker(AccountId, JobId, Acc)
-                         end
-                        ,[]
-                        ,LockedJobs
-                        ),
-    maybe_rollback_to_pending(AccountId, Failed).
+    {Refused, Unanswered} = lists:foldl(fun(JobId, Acc) ->
+                                                start_account_worker(AccountId, JobId, Acc)
+                                        end
+                                       ,{[], []}
+                                       ,LockedJobs
+                                       ),
+    maybe_rollback_to_pending(AccountId, Refused, ?REFUSED_RETRY_PERIOD),
+    maybe_rollback_to_pending(AccountId, Unanswered, ?UNANSWERED_RETRY_PERIOD).
 
--spec start_account_worker(kz_term:ne_binary(), kz_term:ne_binary(), kz_term:ne_binaries()) -> kz_term:ne_binaries().
-start_account_worker(AccountId, JobId, Acc) ->
+%% The jobs no worker was started for: those the cluster refused, and those
+%% whose command got no answer and may yet commit.
+-type not_started() :: {Refused :: kz_term:ne_binaries(), Unanswered :: kz_term:ne_binaries()}.
+
+-spec start_account_worker(kz_term:ne_binary(), kz_term:ne_binary(), not_started()) -> not_started().
+start_account_worker(AccountId, JobId, {Refused, Unanswered}=Acc) ->
     case ra:process_command(fax_ra:ra_node(), {'start_worker', {AccountId, JobId, make_ref()}}) of
         {'ok', {'error', {'exists', _Job}}, _ServerId} ->
             Acc;
         {'ok', {'error', Error}, _} ->
             lager:debug("failed to start job ~s: ~p", [JobId, Error]),
-            [JobId | Acc];
+            {[JobId | Refused], Unanswered};
         {'ok', _Ok, _ServerId} ->
             Acc;
+        {'error', Reason}
+          when Reason =:= 'noproc'
+               orelse Reason =:= 'nodedown' ->
+            lager:debug("no server to start job ~s: ~p", [JobId, Reason]),
+            {[JobId | Refused], Unanswered};
         {'error', _Reason} ->
-            lager:debug("failed to start job ~s: ~p", [JobId, _Reason]),
-            [JobId | Acc];
+            %% the server went away with the command in hand
+            lager:debug("no answer to start job ~s: ~p", [JobId, _Reason]),
+            {Refused, [JobId | Unanswered]};
         {'timeout', _ServerId} ->
             lager:debug("timeout to start job ~s", [JobId]),
-            [JobId | Acc]
+            {Refused, [JobId | Unanswered]}
     end.
 
 -spec lock_jobs(kz_term:ne_binary(), kz_term:ne_binaries()) -> kz_term:ne_binaries().
 lock_jobs(AccountId, JobIds) ->
-    LockedJobs = lists:foldl(fun(JobId, Acc) ->
-                                     update_job_state(JobId, <<"locked">>, Acc)
-                             end
-                            ,[]
-                            ,JobIds
-                            ),
+    LockedJobs = [JobId
+                  || JobId <- JobIds,
+                     'ok' =:= update_job_state(JobId, <<"locked">>, ?DEFAULT_RETRY_PERIOD)
+                 ],
     lager:debug("locked ~b pending jobs for account ~s", [length(LockedJobs), AccountId]),
     LockedJobs.
 
--spec maybe_rollback_to_pending(kz_term:ne_binary(), kz_term:ne_binaries()) -> 'ok'.
-maybe_rollback_to_pending(_, []) -> 'ok';
-maybe_rollback_to_pending(AccountId, JobIds) ->
-    lager:debug("failed to ~b jobs start worker for account ~s, rolling back to pending", [length(JobIds), AccountId]),
-    case rollback_to_pending(JobIds) of
+-spec maybe_rollback_to_pending(kz_term:ne_binary(), kz_term:ne_binaries(), non_neg_integer()) -> 'ok'.
+maybe_rollback_to_pending(_, [], _) -> 'ok';
+maybe_rollback_to_pending(AccountId, JobIds, RetryAfter) ->
+    lager:debug("failed to start a worker for ~b jobs of account ~s, rolling back to pending, due in ~b s"
+               ,[length(JobIds), AccountId, RetryAfter]
+               ),
+    case rollback_to_pending(JobIds, RetryAfter) of
         [] -> 'ok';
-        Failed ->
-            lager:error("failed to rollback to pending: ~s", [kz_binary:join(Failed)])
+        StillLocked ->
+            lager:error("failed to rollback to pending: ~s", [kz_binary:join(StillLocked)])
     end.
 
-rollback_to_pending(JobIds) ->
-    lists:foldl(fun rollback_to_pending_fold/2, [], JobIds).
+%% The jobs that could not be put back, and so stay locked.
+-spec rollback_to_pending(kz_term:ne_binaries(), non_neg_integer()) -> kz_term:ne_binaries().
+rollback_to_pending(JobIds, RetryAfter) ->
+    [JobId
+     || JobId <- JobIds,
+        'ok' =/= update_job_state(JobId, <<"pending">>, RetryAfter)
+    ].
 
-rollback_to_pending_fold(JobId, Acc) ->
-    update_job_state(JobId, <<"pending">>, Acc).
-
-%% lifted from fax_worker
--define(DEFAULT_RETRY_PERIOD, kapps_config:get_integer(?CONFIG_CAT, <<"default_retry_period">>, 300)).
-
--spec update_job_state(kz_term:ne_binary(), kz_term:ne_binary(), kz_term:ne_binaries()) -> kz_term:ne_binaries().
-update_job_state(JobId, State, Acc) ->
+-spec update_job_state(kz_term:ne_binary(), kz_term:ne_binary(), non_neg_integer()) -> 'ok' | 'error'.
+update_job_state(JobId, State, RetryAfter) ->
     Options = [{'should_create', 'false'}
               ,{'ensure_saved', 'true'}
               ,{'update', [{[<<"pvt_job_status">>], State}
                           ,{[<<"pvt_modified">>], kz_time:now_s()}
-                          ,{[<<"retry_after">>], ?DEFAULT_RETRY_PERIOD}
+                          ,{[<<"retry_after">>], RetryAfter}
                           ]
                }
               ],
     case kz_datamgr:update_doc(?KZ_FAXES_DB, JobId, Options) of
-        {'ok', _} ->
-            [JobId | Acc];
+        {'ok', _} -> 'ok';
         {'error', _Reason} ->
-            lager:debug("failed to lock job ~s: ~p", [JobId, _Reason]),
-            Acc
+            lager:debug("failed to set job ~s to ~s: ~p", [JobId, State, _Reason]),
+            'error'
     end.
 
 %%------------------------------------------------------------------------------

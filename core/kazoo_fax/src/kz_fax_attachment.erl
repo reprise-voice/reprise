@@ -441,9 +441,11 @@ fetch_url(Url, FetchRequest) ->
             ContentType = fetch_result_content_type(RespHeaders, kz_mime:from_filename(Url)),
             {'ok', Contents, ContentType};
         {'ok', Status, _, _} ->
-            lager:error("failed to fetch file for job from: ~s, http response: ~b", [Url, Status]);
+            lager:error("failed to fetch file for job from: ~s, http response: ~b", [Url, Status]),
+            {'error', <<"failed to fetch document: http response ", (kz_term:to_binary(Status))/binary>>};
         {'error', Reason} ->
-            lager:error("failed to fetch file from: ~s for job: ~p", [Url, Reason])
+            lager:error("failed to fetch file from: ~s for job: ~p", [Url, Reason]),
+            {'error', <<"failed to fetch document">>}
     end.
 
 fetch_result_content_type(RespHeaders, DefaultCt) ->
