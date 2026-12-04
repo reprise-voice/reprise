@@ -71,26 +71,62 @@ static int array_has_string(cJSON *array, const char *s)
 	return 0;
 }
 
-/* {"loaded": [...], "available": [...]} from the loadable-module API.
- * claim_sofia: the advertise lists mod_sofia even before it is loaded --
- * mod_com_kazoo_monitor runs its node-start command batch whenever
- * mod_sofia is absent from the heartbeat's Modules.loaded, and the node
- * comes up without that batch. */
-static cJSON *modules_json(int claim_sofia)
+/* the module names in mod_dir (every "<name>.so", as
+ * switch_loadable_module_enumerate_available lists them), read in a pool of
+ * our own. The core function opens the directory in loadable_modules.pool,
+ * which is never freed: APR copies every entry name into it, about 2 KB a
+ * scan, for the life of the process. */
+static cJSON *available_modules_json(void)
+{
+	cJSON *available = cJSON_CreateArray();
+	switch_memory_pool_t *pool = NULL;
+	switch_dir_t *dir = NULL;
+	char buffer[256];
+	const char *fname;
+
+	if (switch_core_new_memory_pool(&pool) != SWITCH_STATUS_SUCCESS) {
+		return available;
+	}
+	if (switch_dir_open(&dir, SWITCH_GLOBAL_dirs.mod_dir, pool) == SWITCH_STATUS_SUCCESS) {
+		while ((fname = switch_dir_next_file(dir, buffer, sizeof(buffer)))) {
+			const char *ext = strrchr(fname, '.');
+			if (ext && !strcmp(ext, ".so")) {
+				char name[256];
+				switch_snprintf(name, sizeof(name), "%.*s", (int) (ext - fname), fname);
+				module_name_callback(available, name);
+			}
+		}
+		switch_dir_close(dir);
+	}
+	switch_core_destroy_memory_pool(&pool);
+	return available;
+}
+
+/* {"loaded": [...]} for the advertise, {"loaded": [...], "available": [...]}
+ * for node.info.
+ *
+ * advertise: the heartbeat carries Modules.loaded only, and lists mod_sofia
+ * even before it is loaded -- mod_com_kazoo_monitor runs its node-start
+ * command batch whenever mod_sofia is absent from the heartbeat's
+ * Modules.loaded, and the node comes up without that batch. Nothing reads
+ * Modules.available from the advertise (kz_nodes and mod_com_kazoo_monitor
+ * use only loaded), so the heartbeat does not read mod_dir at all; ecallmgr
+ * reads available from node.info. */
+static cJSON *modules_json(int advertise)
 {
 	cJSON *modules = cJSON_CreateObject();
 	cJSON *loaded = cJSON_CreateArray();
-	cJSON *available = cJSON_CreateArray();
 
 	switch_loadable_module_enumerate_loaded(module_name_callback, loaded);
-	switch_loadable_module_enumerate_available(SWITCH_GLOBAL_dirs.mod_dir, module_name_callback, available);
 
-	if (claim_sofia && !array_has_string(loaded, "mod_sofia")) {
+	if (advertise && !array_has_string(loaded, "mod_sofia")) {
 		cJSON_AddItemToArray(loaded, cJSON_CreateString("mod_sofia"));
 	}
-
 	cJSON_AddItemToObject(modules, "loaded", loaded);
-	cJSON_AddItemToObject(modules, "available", available);
+
+	if (!advertise) {
+		cJSON_AddItemToObject(modules, "available", available_modules_json());
+	}
 	return modules;
 }
 
