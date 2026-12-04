@@ -40,6 +40,7 @@ start(_StartType, _StartArgs) ->
 %%------------------------------------------------------------------------------
 -spec stop(any()) -> any().
 stop(_State) ->
+    _ = kapps_health:stop(),
     'ok'.
 
 -spec does_system_have_network_subsystem() -> boolean().

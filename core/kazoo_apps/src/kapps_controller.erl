@@ -22,6 +22,7 @@
         ,running_apps/0, running_apps/1
         ,list_apps/0
         ,start_which_kapps/0
+        ,configured_kapps/0
         ]).
 
 -export([binding_fetch_app/2, binding_fetch_app/3
@@ -31,6 +32,8 @@
         ]).
 
 -include("kazoo_apps.hrl").
+
+-define(CONFIGURED_KAPPS, {?MODULE, 'configured_kapps'}).
 
 %%%=============================================================================
 %%% API
@@ -97,6 +100,16 @@ ready(Verbose) ->
             'false';
         _Size -> 'false'
     end.
+
+%%------------------------------------------------------------------------------
+%% @doc The applications this node chose to start when it came up, as atoms,
+%% or `undefined' before it has chosen. Read by the health listener's
+%% readiness check, which must not read configuration on every probe.
+%% @end
+%%------------------------------------------------------------------------------
+-spec configured_kapps() -> kz_term:atoms() | 'undefined'.
+configured_kapps() ->
+    persistent_term:get(?CONFIGURED_KAPPS, 'undefined').
 
 -spec start_default_apps() -> [{atom(), 'ok' | {'error', any()}}].
 start_default_apps() ->
@@ -219,6 +232,7 @@ initialize_kapps() ->
                         ,[kz_term:to_atom(KApp, 'true')
                           || KApp <- start_which_kapps()
                          ]),
+    persistent_term:put(?CONFIGURED_KAPPS, ToStart),
     Started = [KApp || KApp <- ToStart,
                        {'ok',_} <- [start_app(KApp)]
               ],

@@ -19,6 +19,7 @@
 
 -export([start_link/0]).
 -export([connected/0, connected/1]).
+-export([ready/0]).
 -export([all_nodes_connected/0]).
 -export([add/1, add/2, add/3]).
 -export([remove/1]).
@@ -57,6 +58,7 @@
 -elvis([{elvis_style, no_debug_call, disable}]).
 
 -define(SERVER, ?MODULE).
+-define(READY_CALL_TIMEOUT, 2 * ?MILLISECONDS_IN_SECOND).
 
 -define(RESPONDERS, [{{?MODULE, 'handle_directory_cache_clear'}
                      ,[{<<"cache">>, <<"clear">>}]
@@ -163,6 +165,25 @@ connected() ->
                ('true') -> [{atom(), kz_time:gregorian_seconds()}].
 connected(Verbose) ->
     gen_server:call(?SERVER, {'connected_nodes', Verbose}).
+
+%%------------------------------------------------------------------------------
+%% @doc ecallmgr's readiness check, named in its application environment for
+%% kazoo_apps' health listener (`kapps_health'): ecallmgr can take work once at
+%% least one media server is connected. One, not all: with all, a single media
+%% server down would make every ecallmgr unready. The call is bounded well
+%% inside the listener's own deadline, so a busy registry is reported as that
+%% and the other reasons still reach the probe.
+%% @end
+%%------------------------------------------------------------------------------
+-spec ready() -> 'ok' | {'error', kz_term:ne_binary()}.
+ready() ->
+    try gen_server:call(?SERVER, {'connected_nodes', 'false'}, ?READY_CALL_TIMEOUT) of
+        [] -> {'error', <<"no media server connected">>};
+        [_|_] -> 'ok'
+    catch
+        'exit':{'timeout', _} -> {'error', <<"media server registry not answering">>};
+        'exit':{'noproc', _} -> {'error', <<"media server registry not running">>}
+    end.
 
 -spec flush() -> 'ok'.
 flush() -> do_flush(<<>>).

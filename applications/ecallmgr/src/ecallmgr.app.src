@@ -10,5 +10,7 @@
               {mod,{ecallmgr_app,[]}},
               {modules,[]},
               {registered,[]},
-              {env,[{is_kazoo_app,true},{schemas_to_priv,true}]},
+              {env,[{is_kazoo_app,true},
+                    {ready_check,{ecallmgr_fs_nodes,ready}},
+                    {schemas_to_priv,true}]},
               {vsn,"5.0.0"}]}.

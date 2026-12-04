@@ -6,6 +6,19 @@ All notable changes to Reprise are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Every node answers HTTP on port 8090 (`KAZOO_HEALTH_PORT`) for an
+  orchestrator's probes. `/live` answers whenever the node does and checks
+  nothing it depends on. `/ready` answers 200 once the broker is connected
+  and every application the node was told to start is running, and on an
+  ecallmgr node once at least one media server is connected too; otherwise
+  503 with the reasons. Probing with `kazoo ping` cost the probed node an
+  atom per probe: `rel/nodetool` visits it under a name made of its own
+  process id, and the node keeps every name it has seen. At the chart's
+  probe rates that was 480 atoms an hour on ecallmgr, which reaches the
+  default atom limit, where the runtime aborts, after about 88 days up.
+
 ### Fixed
 
 - A node that restarts with no Ra data rejoins the cluster it left,
