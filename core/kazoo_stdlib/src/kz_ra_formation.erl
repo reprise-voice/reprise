@@ -35,6 +35,9 @@
 -define(PERIODIC_CHECK_PERIOD_MS, 15 * ?MILLISECONDS_IN_SECOND).
 -define(PERIODIC_CHECK_MAX_COUNT, 10).
 
+%% gen_server's default, spelled out
+-define(STARTUP_TIME_TIMEOUT_MS, 5 * ?MILLISECONDS_IN_SECOND).
+
 -type state() :: map().
 
 -type context() :: map().
@@ -666,7 +669,7 @@ do_leave(#{leader := Leader} = Context) ->
 
 -spec startup_time(term()) -> kz_time:datetime().
 startup_time(Name) ->
-    gen_server:call(server(Name), 'startup_time').
+    gen_server:call(server(Name), 'startup_time', ?STARTUP_TIME_TIMEOUT_MS).
 
 -spec ra_name(context()) -> atom().
 ra_name(#{ra_name := Name}) -> Name;

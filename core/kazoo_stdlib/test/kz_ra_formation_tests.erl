@@ -28,7 +28,7 @@
 -define(SCOPE, 'kz_ra_formation_test_scope').
 -define(APP, 'kz_ra_formation_test_app').
 -define(HOST, "127.0.0.1").
--define(COOKIE, "kz_ra_formation_tests").
+-define(COOKIE, 'kz_ra_formation_tests').
 
 %% the periodic check runs CHECK_PERIOD_MS apart, ten times after a start
 -define(CHECK_PERIOD_MS, 200).
@@ -74,7 +74,7 @@ follower_back_out_of_reach() ->
                          ?assertMatch({'ok', [_, _], {?NAME, _}}, view(Nodes, A)),
                          timer:sleep(?CHECKS_OVER_MS),
 
-                         'true' = call(Nodes, A, 'erlang', 'set_cookie', [node_name(B), list_to_atom(?COOKIE)]),
+                         'true' = call(Nodes, A, 'erlang', 'set_cookie', [node_name(B), ?COOKIE]),
                          eventually(fun() -> 'true' =:= call(Nodes, A, 'net_kernel', 'connect_node', [node_name(B)]) end),
                          assert_one_cluster(Nodes)
                  end).
@@ -124,7 +124,7 @@ start_node(#{name := Name, dir := Dir}, Nodes) ->
                     ,host => ?HOST
                     ,longnames => 'true'
                     ,connection => 'standard_io'
-                    ,args => ["-setcookie", ?COOKIE, "-pa" | code_paths()]
+                    ,args => ["-setcookie", atom_to_list(?COOKIE), "-pa" | code_paths()]
                     }),
     put('peers', [Peer | get('peers')]),
     'ok' = call(Peer, ?MODULE, 'start_formation', [Dir]),
@@ -135,7 +135,7 @@ code_paths() ->
     [Path || Path <- code:get_path(), Path =/= ".", not lists:prefix(Root, Path)].
 
 node_name(#{name := Name}) ->
-    list_to_atom(Name ++ "@" ++ ?HOST).
+    kz_term:to_atom(Name ++ "@" ++ ?HOST, 'true').
 
 call(Nodes, #{name := Name}, M, F, A) ->
     call(maps:get({'peer', Name}, Nodes), M, F, A).
