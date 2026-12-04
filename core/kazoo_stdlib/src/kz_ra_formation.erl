@@ -82,7 +82,9 @@ init(Options) ->
 handle_continue(Options, null) ->
     kz_log:put_callid(ra_name(Options)),
     kz_process:spawn(fun verify_ra/1, [self()]),
-    {noreply, init_state(Options)}.
+    State = init_state(Options),
+    _ = schedule_connect_members(State),
+    {noreply, State}.
 
 init_state(Options) ->
     maps:merge(init_state_defaults(Options), Options).
@@ -97,6 +99,14 @@ init_state_defaults(#{ra_machine := Module}) ->
                                                    ,['ra', 'pg', 'restart_sleep_ms']
                                                    ,?RESTART_SLEEP_MS
                                                    )
+     ,check_period_ms => kz_app_config:get_integer(Application
+                                                  ,['ra', 'pg', 'check_period_ms']
+                                                  ,?PERIODIC_CHECK_PERIOD_MS
+                                                  )
+     ,retry_sleep_ms => kz_app_config:get_integer(Application
+                                                 ,['ra', 'pg', 'retry_sleep_ms']
+                                                 ,?RETRY_SLEEP_MS
+                                                 )
      ,startup_time => kz_time:now_us()
      }.
 
@@ -121,12 +131,16 @@ handle_cast(_Msg, State) ->
 -spec handle_info(any(), state()) -> {'noreply', state()}.
 handle_info({Ref, join, Group, Join}, #{monitor := Ref, ra_name:= Group, pids := Pids} = State) ->
     lager:debug("pids ~p are joining group ~s", [Join, Group]),
-    {noreply, maps:put(pids, Pids ++ Join, State)};
+    {noreply, recheck(maps:put(pids, Pids ++ Join, State))};
 handle_info({Ref, leave, Group, Leave}, #{monitor := Ref, ra_name:= Group, pids := Pids} = State) ->
     lager:debug("pids ~p are leaving group ~s", [Leave, Group]),
     {noreply, maps:put(pids, Pids -- Leave, State)};
 handle_info(scheduled_check, State) ->
-    {noreply, do_scheduled_check(State)};
+    {noreply, do_scheduled_check(maps:without(['check_pending'], State))};
+handle_info('connect_members', State) ->
+    _ = connect_members(State),
+    _ = schedule_connect_members(State),
+    {'noreply', State};
 handle_info(_Msg, State) ->
     lager:debug("unhandled info: ~p", [_Msg]),
     {'noreply', State}.
@@ -293,9 +307,6 @@ pg_sleep(#{restart_sleep_ms := Sleep} = Context) ->
 sleep_count(Context) ->
     maps:get('sleep_count', Context, 0) + 1.
 
-pg_restart(Pid) ->
-    pg_restart(Pid, ?RETRY_SLEEP_MS).
-
 pg_restart(Pid, 0) ->
     gen_server:cast(Pid, 'start');
 pg_restart(Pid, Sleep) ->
@@ -435,7 +446,7 @@ ra_retry(#{running := 'true'} = Context) ->
         'false' -> do_reset(Context)
     end;
 ra_retry(Context) ->
-    kz_process:spawn(fun pg_restart/1, [self()]),
+    kz_process:spawn(fun pg_restart/2, [self(), retry_sleep_ms(Context)]),
     maps:without(['sleeping', 'sleep_count'], Context).
 
 is_stable(Context) ->
@@ -450,8 +461,10 @@ schedule_check(#{sleeping := true} = Context) -> Context;
 schedule_check(#{check_count := _} = Context) -> Context;
 schedule_check(#{running := true} = Context) ->
     lager:debug("scheduling check for ~s", [ra_name(Context)]),
-    _ = timer:send_after(?PERIODIC_CHECK_PERIOD_MS, scheduled_check),
-    maps:put(check_count, maps:get(check_count, Context, 0) + 1, Context);
+    _ = erlang:send_after(check_period_ms(Context), self(), scheduled_check),
+    Context#{check_count => maps:get(check_count, Context, 0) + 1
+            ,check_pending => 'true'
+            };
 schedule_check(Context) -> Context.
 
 reschedule_check(#{check_count := ?PERIODIC_CHECK_MAX_COUNT} = Context) ->
@@ -459,9 +472,52 @@ reschedule_check(#{check_count := ?PERIODIC_CHECK_MAX_COUNT} = Context) ->
     Context;
 reschedule_check(#{check_count := Count} = Context) ->
     lager:debug("rescheduling check (~B) for ~s", [Count + 1, ra_name(Context)]),
-    _ = timer:send_after(?PERIODIC_CHECK_PERIOD_MS, scheduled_check),
-    maps:put(check_count, Count + 1, Context);
+    _ = erlang:send_after(check_period_ms(Context), self(), scheduled_check),
+    Context#{check_count => Count + 1, check_pending => 'true'};
 reschedule_check(Context) -> Context.
+
+%% The periodic check stops a while after this node's server starts. A
+%% formation process joining the group later is a node that was not there, or
+%% could not be seen, when it stopped: a member back from a restart, or the
+%% far side of a partition, either of which may have started a cluster of its
+%% own meanwhile. Check again for as long as after a start: count afresh from
+%% the check that is on its way, or schedule one when the last has run.
+recheck(#{running := 'true', check_pending := 'true'} = Context) ->
+    Context#{check_count => 1};
+recheck(#{running := 'true'} = Context) ->
+    schedule_check(maps:without(['check_count'], Context));
+recheck(Context) ->
+    schedule_check(Context).
+
+check_period_ms(#{check_period_ms := Period}) -> Period;
+check_period_ms(_) -> ?PERIODIC_CHECK_PERIOD_MS.
+
+retry_sleep_ms(#{retry_sleep_ms := Sleep}) -> Sleep;
+retry_sleep_ms(_) -> ?RETRY_SLEEP_MS.
+
+schedule_connect_members(Context) ->
+    erlang:send_after(check_period_ms(Context), self(), 'connect_members').
+
+%% Ra sends to its peers without connecting to them, and connects only when a
+%% server changes state. So a leader that stays leader never dials a member
+%% whose node went away and came back, and that member, back with no data,
+%% knows no one to dial: it sees an empty group and starts a cluster of its
+%% own. Dial the members this node knows of that are not connected.
+connect_members(Context) ->
+    case member_nodes(Context) -- [node() | nodes()] of
+        [] -> 'ok';
+        Away ->
+            lager:debug("connecting to members of ~s : ~p", [ra_name(Context), Away]),
+            kz_process:spawn(fun lists:foreach/2, [fun net_kernel:connect_node/1, Away])
+    end.
+
+member_nodes(Context) ->
+    try ra_leaderboard:lookup_members(ra_name(Context)) of
+        Members when is_list(Members) -> [Node || {_, Node} <- Members];
+        _ -> []
+    catch
+        _:_ -> []
+    end.
 
 do_scheduled_check(#{running := 'true'} = Context) ->
     case is_stable(Context) of
@@ -509,9 +565,14 @@ check_leader(Context, Nodes) ->
 check_leader_fun(Context) ->
     RACount = length(ra_nodes(Context)),
     RALeaderNode = ra_leader_node(Context),
-    ServerUp = whereis(ra_name(Context)) =/= 'undefined',
+    %% A server that leads is not waiting for anyone's log: when another
+    %% leader lists this node, this node's server is a second cluster under
+    %% the same name (started while the first could not be seen), and the
+    %% first one's AppendEntries will reach it.
+    Following = whereis(ra_name(Context)) =/= 'undefined'
+        andalso RALeaderNode =/= node(),
     fun({_Node, LeaderNode, _Members, _IsMember}) when LeaderNode =:= RALeaderNode -> 'true';
-       ({_Node, _LeaderNode, _Members, 'true'}) when ServerUp ->
+       ({_Node, _LeaderNode, _Members, 'true'}) when Following ->
             lager:debug("node ~s with leader ~s lists us as a member, waiting for its log", [_Node, _LeaderNode]),
             'true';
        ({_Node, _LeaderNode, Members, _IsMember}) when length(Members) =< RACount -> 'true';

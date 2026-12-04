@@ -8,6 +8,36 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Fixed
 
+- A node that restarts with no Ra data rejoins the cluster it left,
+  instead of running a second one beside it. `kz_ra_formation`, which
+  forms the cluster fax keeps its outbound jobs in, finds its peers in a
+  `pg` group, and a `pg` group only shows nodes that are already
+  connected. Nothing connected them: Ra sends to its peers without
+  connecting, and a leader that stays leader never dials. So a follower
+  whose pod was deleted came back, saw an empty group for 30 s, and
+  started a cluster of its own under the same name, leading it in term 1
+  while the old leader, also in term 1, still listed it as a member. The
+  periodic check read "another leader lists this node" as "waiting for
+  that leader's log" and left both running, and the check stops for good
+  150 s after a server starts. The old leader had lost its quorum, so the
+  next fax job it tried to start timed out after 5 s and went back to
+  pending, and its AppendEntries crashed the new server with
+  `leader_saw_append_entries_rpc_in_same_term`. When the leader was the
+  one restarted, the member it left behind stayed without a leader. Each
+  node now dials the members it knows of that are not connected, a server
+  that leads is no longer taken for one waiting on another leader, and
+  the periodic check starts again when a formation process joins the
+  group. With two nodes and the stock waits: a follower back on a node
+  the leader can reach is dialled within the 15 s check period and joins
+  with no second cluster (it had the leader's log 15 s after booting);
+  one that cannot be reached for 45 s gives up the cluster it started
+  15 s after the nodes connect; and a restarted leader and the member it
+  left are one cluster 45 s after it boots. Before, all three stayed
+  split. The
+  check's period and the wait before another try at forming are now
+  settings, `ra.pg.check_period_ms` and `ra.pg.retry_sleep_ms`, beside
+  `ra.pg.restart_sleep_ms`.
+
 - A feature code pressed quickly is no longer lost. konami took a call's
   events through a responder, which handles each one in a process of its
   own, so two events published together could reach the call's state
