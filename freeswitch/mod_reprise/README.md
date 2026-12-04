@@ -208,6 +208,11 @@ queue is administrative access.
 - kz_nodes advertise `Expires` is milliseconds; the freeswitch kapp's
   `Startup` is unix seconds; `Modules.loaded` claims `mod_sofia` so the
   monitor skips its node-start batch
+- the advertise carries `Modules.loaded` only; `node.info` carries
+  `loaded` and `available`. The module reads the module directory for
+  `available` in a pool of its own: the core's
+  `switch_loadable_module_enumerate_available` scans it in a pool that is
+  never freed (~2 KB a call)
 - command replies address by `Reply-To-PID` and must be `API` /
   `BACKGROUND_JOB` / `json_api.reply`; bgapi's ack is `+OK<job-uuid>`
   byte-identical; `conference xml_list` must be XML
