@@ -4,6 +4,7 @@
 
 import gleam/bit_array
 import gleam/erlang/charlist.{type Charlist}
+import gleam/int
 import gleam/string
 import stir/secret
 import stir/system
@@ -49,8 +50,11 @@ pub fn reseal_test() {
 pub fn tamper_test() {
   let sealer = kek()
   let blob = vault.seal(sealer, "kid", secret.new("s", <<"secret">>))
-  let assert Ok(prefix) = bit_array.slice(blob, 0, 33)
-  let tampered = bit_array.append(prefix, <<0>>)
+  // Flip a bit of the last ciphertext byte. Writing a fixed byte over it
+  // would leave the blob as it was whenever that byte came out the same.
+  let assert <<prefix:bytes-size(33), last>> = blob
+  let tampered = <<prefix:bits, { int.bitwise_exclusive_or(last, 1) }>>
+  assert tampered != blob
   assert vault.open(sealer, "kid", "s", tampered) == Error(Nil)
   assert vault.open(sealer, "kid", "s", <<>>) == Error(Nil)
   assert vault.open(sealer, "kid", "s", bit_array.append(blob, <<0>>))
