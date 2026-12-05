@@ -181,10 +181,15 @@ handle_call(_Msg, _From, State) ->
 %%------------------------------------------------------------------------------
 -spec handle_cast(any(), state()) -> kz_types:handle_cast_ret_state(state()).
 handle_cast({'add_channel_primary_broker', Broker, Connection, Channel}, State) ->
-    _ = add_channel_primary_broker(Broker, Connection, Channel),
+    %% A channel that is gone by now, opened as its connection closed, is
+    %% given to nobody: a consumer that waits would be told of a dead one.
+    %% import_pending_channels/0 takes the same message, and checks too.
+    _ = is_process_alive(Channel)
+        andalso add_channel_primary_broker(Broker, Connection, Channel),
     {'noreply', State};
 handle_cast({'add_channel_alternate_broker', Broker, Connection, Channel}, State) ->
-    _ = add_channel_alternate_broker(Broker, Connection, Channel),
+    _ = is_process_alive(Channel)
+        andalso add_channel_alternate_broker(Broker, Connection, Channel),
     {'noreply', State};
 handle_cast({'release_assignments', Consumer}, State) ->
     Pattern = #kz_amqp_assignment{consumer=Consumer, _='_'},
@@ -265,7 +270,8 @@ import_pending_channels() ->
         %% channel requests they are imported first.  Helps assignment
         %% time when rapid requests are made (on the order of ms).
         {'$gen_cast', {'add_channel_primary_broker', Broker, Connection, Channel}} ->
-            'true' = add_channel_primary_broker(Broker, Connection, Channel),
+            _ = is_process_alive(Channel)
+                andalso add_channel_primary_broker(Broker, Connection, Channel),
             import_pending_channels()
     after
         0 -> 'ok'
@@ -812,20 +818,36 @@ handle_down_match({'channel', #kz_amqp_assignment{channel=Channel
 maybe_defer_reassign(#kz_amqp_assignment{consumer=Consumer}=Assignment
                     ,{'shutdown',{'server_initiated_close', 404, _Msg}}
                     ) ->
-    lager:debug("defer channel reassign to ~p for ~p ms", [Consumer, ?SERVER_RETRY_PERIOD]),
+    Period = retry_period(),
+    lager:debug("defer channel reassign to ~p for ~p ms", [Consumer, Period]),
     kz_process:spawn(
       fun() ->
-              timer:sleep(?SERVER_RETRY_PERIOD),
+              timer:sleep(Period),
               gen_server:cast(?SERVER, {'maybe_defer_reassign', Assignment})
       end);
-maybe_defer_reassign(#kz_amqp_assignment{consumer=Consumer}=Assignment
+maybe_defer_reassign(#kz_amqp_assignment{timestamp=Timestamp
+                                        ,consumer=Consumer
+                                        ,type=Type
+                                        }
                     ,{'shutdown',{'connection_closing', _}}
                     ) ->
-    lager:debug("defer channel reassign to ~p for ~p ms", [Consumer, ?SERVER_RETRY_PERIOD]),
+    %% The assignment is cleared now, so that the next connection's first
+    %% channel is given to it (add_channel_primary_broker/3). It kept the
+    %% dead channel for the whole period, and a connection that returned
+    %% sooner had its channels put in the pool. The pool is not looked at
+    %% until then, as before: the closing connection takes its channels
+    %% there too, and the later look is what moves the consumer to another
+    %% broker. It names the consumer, which keeps a channel it was given
+    %% in the meantime.
+    ets:update_element(?TAB, Timestamp, reassign_props(Type)),
+    Period = retry_period(),
+    lager:debug("consumer ~p waits for the next connection's channel, the pool is looked at in ~p ms"
+               ,[Consumer, Period]
+               ),
     kz_process:spawn(
       fun() ->
-              timer:sleep(?SERVER_RETRY_PERIOD),
-              gen_server:cast(?SERVER, {'maybe_defer_reassign', Assignment})
+              timer:sleep(Period),
+              gen_server:cast(?SERVER, {'maybe_reassign', Consumer})
       end);
 maybe_defer_reassign(#kz_amqp_assignment{timestamp=Timestamp
                                         ,consumer=Consumer
@@ -836,6 +858,15 @@ maybe_defer_reassign(#kz_amqp_assignment{timestamp=Timestamp
     Props = reassign_props(Type),
     ets:update_element(?TAB, Timestamp, Props),
     gen_server:cast(?SERVER, {'maybe_reassign', Consumer}).
+
+%% ?SERVER_RETRY_PERIOD, unless `assignment_retry_period_ms' of the
+%% application's environment is another number of milliseconds: a test's is.
+-spec retry_period() -> non_neg_integer().
+retry_period() ->
+    case application:get_env('kazoo_amqp', 'assignment_retry_period_ms') of
+        {'ok', Period} when is_integer(Period), Period >= 0 -> Period;
+        _NotSet -> ?SERVER_RETRY_PERIOD
+    end.
 
 -spec reassign_props(kz_amqp_type()) -> [{integer(), 'undefined' | 'true'}].
 reassign_props('float') ->
@@ -1058,6 +1089,21 @@ handle_info_down_channel_test() ->
     ?assertEqual([], ets:lookup(?TAB, Timestamp)),
 
     ets:delete(?TAB).
+
+%% a value that is not a number of milliseconds is not used
+retry_period_test_() ->
+    Set = fun(Value) ->
+                  application:set_env('kazoo_amqp', 'assignment_retry_period_ms', Value),
+                  Period = retry_period(),
+                  application:unset_env('kazoo_amqp', 'assignment_retry_period_ms'),
+                  Period
+          end,
+    [?_assertEqual(?SERVER_RETRY_PERIOD, retry_period())
+    ,?_assertEqual(500, Set(500))
+    ,?_assertEqual(?SERVER_RETRY_PERIOD, Set(-1))
+    ,?_assertEqual(?SERVER_RETRY_PERIOD, Set("30000"))
+    ,?_assertEqual(?SERVER_RETRY_PERIOD, Set('infinity'))
+    ].
 
 make_pid() ->
     spawn(fun() -> 'ok' end).
