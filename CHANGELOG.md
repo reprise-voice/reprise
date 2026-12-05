@@ -21,6 +21,36 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Fixed
 
+- After a broker restart a node consumes again as soon as its connection
+  is back, instead of 30 s after the broker went away. A broker that
+  shuts down closes each connection, and every channel on it ends with
+  `connection_closing`. `kz_amqp_assignments` then left the dead channel
+  on each consumer's assignment for a fixed 30 s before it looked for
+  another. An assignment that still names a channel is not waiting for
+  one, so the channels of a connection that returned sooner went to the
+  pool and no consumer was given any. On a load lab the broker was back
+  after 6 s and the nodes were connected after 11, but no queue was
+  declared for 30. The queues are not durable, so what the media servers
+  published in between was unroutable: at 2 calls a second, 41 recordings
+  were never stored and stayed in FreeSWITCH's `/tmp`, their CDRs were
+  never written, and calls were refused for want of a route. The
+  assignment is now cleared when the channel goes, and the first channels
+  of the next connection are given to the waiting consumers. The pool is
+  not looked at when the channel goes, because the closing connection
+  takes its unused channels too. It is still looked at 30 s later, which
+  is what moves a consumer to another broker of the zone when the first
+  does not return. Two things follow from a consumer waiting sooner. A
+  channel that is gone by the time it is added is given to nobody: one
+  opened as the connection closed was handed to a waiting consumer dead.
+  A process that publishes after it lost its channel waits for the next
+  one and publishes on it, from the moment the channel goes: for the
+  first 30 s the publish used to go to the dead channel and was lost.
+  The process answers nothing else while it waits, as it already did
+  after those 30 s. The wait before the pool is looked at again
+  can be set with `assignment_retry_period_ms` in the kazoo_amqp
+  application's environment, which is how the test runs it short. What
+  is published while the broker is down and the node is reconnecting is
+  still lost.
 - A node that restarts with no Ra data rejoins the cluster it left,
   instead of running a second one beside it. `kz_ra_formation`, which
   forms the cluster fax keeps its outbound jobs in, finds its peers in a
