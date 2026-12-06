@@ -1,7 +1,8 @@
 /*
  * The event publish path with a stream whose publisher thread never runs:
- * what publish_target queues, and the count it keeps of events whose
- * routing key lost a part (a key a binding on the full shape does not get).
+ * what publish_target queues, the count it keeps of events whose routing
+ * key lost a part (a key a binding on the full shape does not get), and
+ * what becomes of the queue when the stream is stopped for a restart.
  *
  * Copyright (C) 2026 Vonix LLC
  *
@@ -10,6 +11,19 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 #include <test/switch_test.h>
+#include "reprise.h"
+
+/* the stream's publisher: records the routing keys it is given, and takes
+ * only the first `fake_pub_accepts` of them */
+static char fake_pub_keys[8][128];
+static int fake_pub_calls, fake_pub_accepts;
+static switch_status_t fake_publish_body(reprise_publisher_t *pub, const char *exchange, const char *routing_key,
+										 const char *body, const char *header_name, const char *header_value)
+{
+	if (fake_pub_calls < 8) switch_copy_string(fake_pub_keys[fake_pub_calls], routing_key, sizeof(fake_pub_keys[0]));
+	return fake_pub_calls++ < fake_pub_accepts ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_GENERR;
+}
+#define reprise_publisher_publish_body fake_publish_body
 #include "../src/reprise_events.c"
 /* ci/sanitize.sh links every `make test` binary with --wrap=realloc */
 #include "reprise_test_alloc.h"
@@ -66,6 +80,11 @@ FST_SETUP_BEGIN()
 	memset(&target, 0, sizeof(target));
 	target.profile = config->event_profiles;
 	target.event = config->event_profiles->events;
+
+	fake_pub_calls = 0;
+	fake_pub_accepts = 8;
+	events.stopping = 0;
+	reprise_globals.running = 1;
 }
 FST_SETUP_END()
 
@@ -76,7 +95,9 @@ FST_TEARDOWN_BEGIN()
 	events.streams = NULL;
 	events.bindings = NULL;
 	events.started = 0;
+	events.stopping = 0;
 	events.mutex = NULL;
+	reprise_globals.running = 0;
 	reprise_globals.node_name = NULL;
 	reprise_config_destroy(&config);
 	switch_core_destroy_memory_pool(&pool);
@@ -154,6 +175,67 @@ FST_TEST_BEGIN(status_reports_key_missing)
 	fst_check(strstr((char *) out.data, " 2/2/0/1\n") != NULL);
 	switch_safe_free(out.data);
 	events.streams = &stream;
+}
+FST_TEST_END()
+
+/* A stream stopped for a restart publishes what it has queued, in order,
+ * before it goes: those events were taken and counted as published. */
+FST_TEST_BEGIN(restart_publishes_what_is_queued)
+{
+	fire("leg-1");
+	fire("leg-2");
+	fire("leg-3");
+	fst_check(binding.published == 3);
+	fst_check(stream.queued_bytes > 0);
+
+	events.stopping = 1;
+	stream_drain(&stream);
+	fst_check_int_equals(fake_pub_calls, 3);
+	fst_check_string_equals(fake_pub_keys[0], "call.CHANNEL_SYNC.leg-1");
+	fst_check_string_equals(fake_pub_keys[1], "call.CHANNEL_SYNC.leg-2");
+	fst_check_string_equals(fake_pub_keys[2], "call.CHANNEL_SYNC.leg-3");
+	fst_check(stream.published == 3);
+	fst_check(stream.failed == 0);
+	fst_check(stream.queued_bytes == 0);
+	fst_check(pop() == NULL);
+}
+FST_TEST_END()
+
+/* When the broker stops taking them, the rest are not each tried (every
+ * try would wait out a connect): they are counted as failed. The stop's
+ * own wake-up in the queue is no message. */
+FST_TEST_BEGIN(restart_counts_what_the_broker_did_not_take)
+{
+	fire("leg-1");
+	switch_queue_trypush(stream.queue, NULL);
+	fire("leg-2");
+	fire("leg-3");
+	fire("leg-4");
+
+	fake_pub_accepts = 1;
+	events.stopping = 1;
+	stream_drain(&stream);
+	fst_check_int_equals(fake_pub_calls, 2);
+	fst_check(stream.published == 1);
+	fst_check(stream.failed == 3);
+	fst_check(stream.queued_bytes == 0);
+	fst_check(pop() == NULL);
+}
+FST_TEST_END()
+
+/* At unload the publisher sends nothing more: the queue is emptied and
+ * counted, and nothing is tried. */
+FST_TEST_BEGIN(unload_drops_what_is_queued)
+{
+	fire("leg-1");
+	fire("leg-2");
+
+	reprise_globals.running = 0;
+	stream_drain(&stream);
+	fst_check_int_equals(fake_pub_calls, 0);
+	fst_check(stream.published == 0);
+	fst_check(stream.failed == 2);
+	fst_check(pop() == NULL);
 }
 FST_TEST_END()
 
