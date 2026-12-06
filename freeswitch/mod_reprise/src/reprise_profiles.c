@@ -275,18 +275,64 @@ static int part_index(uint32_t part)
 	return i;
 }
 
+static void part_append(reprise_config_t *config, uint32_t part, const char *text)
+{
+	int i = part_index(part);
+
+	if (i >= REPRISE_CONF_N_PARTS || zstr(text)) return;
+	config->parts[i] = config->parts[i]
+		? switch_core_sprintf(config->pool, "%s%s", config->parts[i], text)
+		: switch_core_strdup(config->pool, text);
+}
+
 /* the element as the parser read it, written back out: the same element
  * gives the same text whatever surrounds it in the document */
 static void part_add(reprise_config_t *config, uint32_t part, switch_xml_t node)
 {
-	int i = part_index(part);
 	char *xml;
 
-	if (!node || i >= REPRISE_CONF_N_PARTS || !(xml = switch_xml_toxml(node, SWITCH_FALSE))) return;
-	config->parts[i] = config->parts[i]
-		? switch_core_sprintf(config->pool, "%s%s", config->parts[i], xml)
-		: switch_core_strdup(config->pool, xml);
+	if (!node || !(xml = switch_xml_toxml(node, SWITCH_FALSE))) return;
+	part_append(config, part, xml);
 	free(xml);
+}
+
+static int part_text_cmp(const void *a, const void *b)
+{
+	return strcmp(*(char *const *) a, *(char *const *) b);
+}
+
+/* <connections> is compared as a set: its own attributes (local-zone),
+ * then each <connection> on its own, sorted. ecallmgr lists them in the
+ * order of an ets table keyed by the connection's pid
+ * (kz_amqp_connections:connections/0), which is another order on every
+ * node and after every restart of one. The order only ranks the fetched
+ * brokers among themselves for failover, behind the bootstrap ones and
+ * the local zone (reprise_brokers_snapshot), so a document that lists
+ * the same connections in another order is no change. */
+static void part_add_connections(reprise_config_t *config, switch_xml_t connections)
+{
+	switch_xml_t conn;
+	char **texts;
+	int n = 0, i;
+
+	for (i = 0; connections->attr && connections->attr[i]; i += 2) {
+		part_append(config, REPRISE_CONF_CONNECTIONS,
+					switch_core_sprintf(config->pool, "%s=\"%s\"\n", connections->attr[i], switch_str_nil(connections->attr[i + 1])));
+	}
+	part_append(config, REPRISE_CONF_CONNECTIONS, "\n"); /* a part even with no attribute and no connection */
+
+	for (conn = switch_xml_child(connections, "connection"); conn; conn = conn->next) n++;
+	if (!n || !(texts = calloc(n, sizeof(*texts)))) return;
+	for (i = 0, conn = switch_xml_child(connections, "connection"); conn; conn = conn->next) {
+		if ((texts[i] = switch_xml_toxml(conn, SWITCH_FALSE))) i++;
+	}
+	n = i;
+	qsort(texts, n, sizeof(*texts), part_text_cmp);
+	for (i = 0; i < n; i++) {
+		part_append(config, REPRISE_CONF_CONNECTIONS, texts[i]);
+		free(texts[i]);
+	}
+	free(texts);
 }
 
 uint32_t reprise_config_diff(reprise_config_t *a, reprise_config_t *b)
@@ -346,7 +392,7 @@ reprise_config_t *reprise_config_parse(const char *xml_str)
 	if ((node = switch_xml_child(configuration, "connections"))) {
 		config->local_zone = pdup(pool, switch_xml_attr_soft(node, "local-zone"));
 		config->brokers = parse_connections(pool, node, &config->n_brokers);
-		part_add(config, REPRISE_CONF_CONNECTIONS, node);
+		part_add_connections(config, node);
 	}
 	if ((node = switch_xml_child(configuration, "amqp-profiles"))) {
 		config->amqp_profiles = parse_amqp_profiles(pool, node, &config->n_amqp_profiles);

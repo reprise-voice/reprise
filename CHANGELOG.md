@@ -210,7 +210,8 @@ All notable changes to Reprise are recorded here. The format follows
   length. A 13-hour soak restarted the workers on three of four refetches
   on one media server and on all four on the other. The module now
   compares the parts it builds something from (connections, amqp profiles,
-  definitions, event and fetch profiles, variables) and restarts only what
+  definitions, event and fetch profiles, variables), the connections in
+  any order since each node lists them in its own, and restarts only what
   a changed part feeds: the workers, publisher and fetch binding for
   connections or amqp profiles, the event streams for connections,
   definitions or event profiles. Changed variables are applied and changed

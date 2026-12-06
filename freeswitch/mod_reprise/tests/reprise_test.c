@@ -974,6 +974,51 @@ FST_TEST_BEGIN(config_diff_by_part)
 }
 FST_TEST_END()
 
+/* <connections> is a set: ecallmgr lists the connections in the order of
+ * an ets table keyed by pid, so two nodes serve the same ones in another
+ * order. A connection that differs, one more or one less, or another
+ * local zone is a change. */
+#define CONN_DOC(zone, connections)                                                                    \
+	"<document type=\"freeswitch/xml\"><section name=\"configuration\"><configuration name=\"com.kazoo.conf\">" \
+	"<connections local-zone=\"" zone "\">" connections "</connections>"                                 \
+	"<variables><variable name=\"v\" value=\"true\"/></variables></configuration></section></document>"
+#define CONN(name, host, zone)                                                                              \
+	"<connection name=\"" name "\"><param name=\"hostname\" value=\"" host "\"/><param name=\"port\" value=\"5672\"/>" \
+	"<property name=\"zone\" value=\"" zone "\"/></connection>"
+
+FST_TEST_BEGIN(config_diff_connections_in_any_order)
+{
+	static const struct {
+		const char *doc;
+		uint32_t changed;
+	} cases[] = {
+		{CONN_DOC("east", CONN("a-east", "a", "east") CONN("b-west", "b", "west") CONN("c-west", "c", "west")), 0},
+		{CONN_DOC("east", CONN("c-west", "c", "west") CONN("a-east", "a", "east") CONN("b-west", "b", "west")), 0},
+		{CONN_DOC("east", CONN("b-west", "b", "west") CONN("c-west", "c", "west") CONN("a-east", "a", "east")), 0},
+		{CONN_DOC("east", CONN("a-east", "a", "east") CONN("b-west", "b2", "west") CONN("c-west", "c", "west")), REPRISE_CONF_CONNECTIONS},
+		{CONN_DOC("east", CONN("a-east", "a", "east") CONN("b-west", "b", "west")), REPRISE_CONF_CONNECTIONS},
+		{CONN_DOC("east", CONN("a-east", "a", "east") CONN("b-west", "b", "west") CONN("c-west", "c", "west") CONN("d-west", "d", "west")),
+		 REPRISE_CONF_CONNECTIONS},
+		{CONN_DOC("west", CONN("a-east", "a", "east") CONN("b-west", "b", "west") CONN("c-west", "c", "west")), REPRISE_CONF_CONNECTIONS},
+		{CONN_DOC("east", ""), REPRISE_CONF_CONNECTIONS},
+	};
+	reprise_config_t *base = reprise_config_parse(cases[0].doc);
+	size_t i;
+
+	fst_requires(base);
+	fst_check_int_equals(base->n_brokers, 3);
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		reprise_config_t *other = reprise_config_parse(cases[i].doc);
+
+		fst_requires(other);
+		fst_check_int_equals(reprise_config_diff(base, other), cases[i].changed);
+		fst_check_int_equals(reprise_config_diff(other, base), cases[i].changed);
+		reprise_config_destroy(&other);
+	}
+	reprise_config_destroy(&base);
+}
+FST_TEST_END()
+
 /* the served document of the test cluster: every profile, every
  * reference resolves, the counts the module logged at bring-up */
 FST_TEST_BEGIN(config_parse_served_document)
