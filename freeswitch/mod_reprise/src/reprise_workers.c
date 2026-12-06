@@ -499,10 +499,10 @@ void reprise_workers_stop(void)
 /* The event bindings and their streams, rebuilt from the current
  * document. The streams have their own publishers and need nothing from
  * the workers, so they come back at once: the switch's events go unseen
- * only between the unbind and the bind, and what was queued before it is
- * published first (reprise_events_stop). The config is pinned, not held
- * under the global mutex: binding waits for the switch's event threads,
- * and a handler of ours may be waiting for that mutex. */
+ * only between the unbind and the bind, and what was queued before it
+ * goes to the new streams (reprise_events_stop). The config is pinned,
+ * not held under the global mutex: binding waits for the switch's event
+ * threads, and a handler of ours may be waiting for that mutex. */
 static void events_restart(void)
 {
 	reprise_config_t *config;

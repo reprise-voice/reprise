@@ -39,14 +39,26 @@ typedef struct reprise_binding_s {
 	struct reprise_binding_s *next;
 } reprise_binding_t;
 
-typedef struct {
+typedef struct reprise_msg_s {
 	char *exchange;
 	char *routing_key;
 	char *body;
 	switch_size_t body_len;
 	char *header_name;
 	char *header_value;
+	struct reprise_msg_s *next; /* while carried over a restart */
 } reprise_msg_t;
+
+/* What the streams of a restart still had queued, by stream name, in
+ * order, until the streams that replace them take it. A message stands
+ * on its own (exchange, key, body, header), so it does not matter which
+ * document's stream publishes it. */
+typedef struct reprise_carry_s {
+	char *name;
+	reprise_msg_t *head, *tail;
+	uint64_t count;
+	struct reprise_carry_s *next;
+} reprise_carry_t;
 
 typedef struct reprise_stream_s {
 	char *name; /* amqp profile */
@@ -71,6 +83,7 @@ static struct {
 	reprise_stream_t *streams;
 	int started;
 	volatile int stopping; /* restart: stream threads leave their loop */
+	reprise_carry_t *carry; /* under the mutex: filled by a restart's stop, emptied by its start */
 } events;
 
 void reprise_events_init(switch_memory_pool_t *pool)
@@ -102,19 +115,34 @@ static void msg_free(reprise_msg_t *msg)
 	free(msg);
 }
 
-/* The stream is going away: what it still has queued was accepted and
- * counted as published to it, so on a restart it goes out on the
- * connection it was queued for before that is closed. Up to
- * REPRISE_STREAM_DRAIN_MS, and only while the broker takes them: after
- * one publish fails (it has reconnected and tried again by then) the
- * rest would each sit out a connect timeout. At unload the publisher
- * sends nothing more, and they are dropped. Whatever does not go out is
- * counted and logged: nothing else records it. */
-static void stream_drain(reprise_stream_t *stream)
+static reprise_carry_t *carry_for(const char *name)
 {
-	switch_time_t deadline = switch_micro_time_now() + (switch_time_t) REPRISE_STREAM_DRAIN_MS * 1000;
-	int publishing = reprise_globals.running && events.stopping;
-	uint64_t published = 0, lost = 0;
+	reprise_carry_t *carry;
+
+	for (carry = events.carry; carry; carry = carry->next) {
+		if (!strcmp(carry->name, name)) return carry;
+	}
+	if (!(carry = calloc(1, sizeof(*carry))) || !(carry->name = strdup(name))) {
+		free(carry);
+		return NULL;
+	}
+	carry->next = events.carry;
+	events.carry = carry;
+	return carry;
+}
+
+/* A stopped stream's queue, once its thread is gone (events.mutex held).
+ * Those events were taken from the switch and counted as published to
+ * the stream. On a restart they are kept for the stream that replaces
+ * this one, and nothing is sent from here: publishing them on the way
+ * out would hold the restart, with every binding already gone, for as
+ * long as this stream's broker took to answer or to time out, and a
+ * changed broker list is one reason to be restarting. At unload nothing
+ * replaces the stream, and they are dropped, counted and logged. */
+static void stream_carry_out(reprise_stream_t *stream)
+{
+	reprise_carry_t *carry = reprise_globals.running ? carry_for(stream->name) : NULL;
+	uint64_t dropped = 0;
 	void *pop;
 
 	while (switch_queue_trypop(stream->queue, &pop) == SWITCH_STATUS_SUCCESS) {
@@ -122,26 +150,76 @@ static void stream_drain(reprise_stream_t *stream)
 
 		if (!msg) continue; /* reprise_events_stop's wake-up */
 		stream_account(stream, msg->body_len, 0);
-		if (publishing && switch_micro_time_now() < deadline
-			&& reprise_publisher_publish_body(stream->pub, msg->exchange, msg->routing_key, msg->body,
-										   msg->header_name, msg->header_value) == SWITCH_STATUS_SUCCESS) {
-			published++;
+		if (carry) {
+			msg->next = NULL;
+			if (carry->tail) carry->tail->next = msg; else carry->head = msg;
+			carry->tail = msg;
+			carry->count++;
 		} else {
-			publishing = 0;
-			lost++;
+			msg_free(msg);
+			dropped++;
 		}
-		msg_free(msg);
 	}
-	stream->published += published;
-	stream->failed += lost;
-	if (lost) {
+	stream->failed += dropped;
+	if (dropped) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-						  "event stream %s stopped with %" SWITCH_UINT64_T_FMT " queued events not published (%" SWITCH_UINT64_T_FMT
-						  " published first)\n", stream->name, lost, published);
-	} else if (published) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
-						  "event stream %s published its %" SWITCH_UINT64_T_FMT " queued events before stopping\n",
-						  stream->name, published);
+						  "event stream %s stopped with %" SWITCH_UINT64_T_FMT " queued events not published\n",
+						  stream->name, dropped);
+	}
+}
+
+/* A new stream takes what the stream of its name had queued when the
+ * restart stopped it, ahead of anything its own bindings queue: it is
+ * called before the stream has a thread or a binding (events.mutex held). */
+static void stream_carry_in(reprise_stream_t *stream)
+{
+	reprise_carry_t **pp, *carry;
+	reprise_msg_t *msg, *next;
+	uint64_t taken = 0, dropped = 0;
+
+	for (pp = &events.carry; *pp && strcmp((*pp)->name, stream->name); pp = &(*pp)->next);
+	if (!(carry = *pp)) return;
+	*pp = carry->next;
+
+	for (msg = carry->head; msg; msg = next) {
+		next = msg->next;
+		msg->next = NULL;
+		if (switch_queue_trypush(stream->queue, msg) == SWITCH_STATUS_SUCCESS) {
+			stream_account(stream, msg->body_len, 1);
+			stream->queued++;
+			taken++;
+		} else {
+			msg_free(msg);
+			dropped++;
+		}
+	}
+	stream->dropped += dropped;
+	switch_log_printf(SWITCH_CHANNEL_LOG, dropped ? SWITCH_LOG_WARNING : SWITCH_LOG_INFO,
+					  "event stream %s took over %" SWITCH_UINT64_T_FMT " events queued before the restart"
+					  " (%" SWITCH_UINT64_T_FMT " did not fit)\n", stream->name, taken, dropped);
+	free(carry->name);
+	free(carry);
+}
+
+/* what no stream took: the new document has no stream of that name, or
+ * the module is unloading (events.mutex held) */
+static void carry_discard(void)
+{
+	reprise_carry_t *carry;
+
+	while ((carry = events.carry)) {
+		reprise_msg_t *msg;
+
+		events.carry = carry->next;
+		while ((msg = carry->head)) {
+			carry->head = msg->next;
+			msg_free(msg);
+		}
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "event stream %s is gone: %" SWITCH_UINT64_T_FMT " events queued before the restart not published\n",
+						  carry->name, carry->count);
+		free(carry->name);
+		free(carry);
 	}
 }
 
@@ -168,7 +246,7 @@ static void *SWITCH_THREAD_FUNC stream_thread(switch_thread_t *thread, void *dat
 			msg_free(msg);
 		}
 	}
-	stream_drain(stream);
+	/* what is left in the queue is reprise_events_stop's, once we are joined */
 	switch_atomic_dec(&reprise_globals.threads);
 	return NULL;
 }
@@ -191,6 +269,7 @@ static reprise_stream_t *stream_create(const char *name, reprise_config_t *confi
 	stream->name = switch_core_strdup(events.pool, name);
 	switch_queue_create(&stream->queue, REPRISE_STREAM_QUEUE_LEN, events.pool);
 	switch_mutex_init(&stream->mutex, SWITCH_MUTEX_NESTED, events.pool);
+	stream_carry_in(stream);
 	switch_core_new_memory_pool(&tmp);
 	stream->pub = reprise_publisher_create(reprise_brokers_snapshot(tmp, config));
 	switch_core_destroy_memory_pool(&tmp);
@@ -491,6 +570,7 @@ void reprise_events_start(reprise_config_t *config)
 		}
 		break;
 	}
+	carry_discard();
 	events.started = 1;
 	switch_mutex_unlock(events.mutex);
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "event streams: %d switch bindings, %d profile targets\n",
@@ -507,9 +587,9 @@ void reprise_events_start(reprise_config_t *config)
  *
  * In this order, so that every event a handler was given is published:
  * the handlers keep queueing until their binding is gone, and only then
- * are the stream threads told to stop, which publish what is queued
- * before they leave (stream_drain). Told before the unbinds, a stream
- * thread could finish while a handler was still queueing to it. */
+ * are the stream threads told to stop. What they leave queued goes to
+ * the streams the restart starts next (stream_carry_out); nothing here
+ * waits on a broker except closing each publisher's connection. */
 void reprise_events_stop(void)
 {
 	reprise_binding_t *b;
@@ -518,6 +598,7 @@ void reprise_events_stop(void)
 
 	switch_mutex_lock(events.mutex);
 	if (!events.started) {
+		if (!reprise_globals.running) carry_discard(); /* a restart that never started them again */
 		switch_mutex_unlock(events.mutex);
 		return;
 	}
@@ -535,6 +616,7 @@ void reprise_events_stop(void)
 			switch_status_t rv;
 			switch_thread_join(&rv, s->thread);
 		}
+		stream_carry_out(s);
 		reprise_publisher_destroy(&s->pub);
 	}
 	config = events.config;

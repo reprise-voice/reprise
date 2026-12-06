@@ -216,14 +216,15 @@ All notable changes to Reprise are recorded here. The format follows
   definitions or event profiles. Changed variables are applied and changed
   fetch profiles are read on the next fetch, with no restart. The log line
   for each fetch names the parts that changed.
-- A mod_reprise event stream that is restarted publishes the events it has
-  queued before it stops. It used to free them, and its handlers stopped
-  taking events before their bindings were removed, so a CDR or a
-  RECORD_STOP fired around a restart was lost with nothing counting it.
-  The handlers now queue until they are unbound, and the stream publishes
-  its queue for up to 3 s. What the broker does not take in that time is
-  counted as failed and logged. Events the switch fires between the unbind
-  and the new bind are still not seen.
+- A mod_reprise event stream that is restarted no longer loses the events
+  it has queued. It used to free them, and its handlers stopped taking
+  events before their bindings were removed, so a CDR or a RECORD_STOP
+  fired around a restart was lost with nothing counting it. The handlers
+  now queue until they are unbound, and the stream that replaces a stopped
+  one takes over its queue, in order, so the stop does not wait on the
+  broker. Events queued for a stream the new configuration does not have
+  are counted and logged. Events the switch fires between the unbind and
+  the new bind are still not seen.
 - Kamailio replaces an AMQP channel the broker closed. A publish to an
   exchange that does not exist closes its channel, and at start-up the
   exchanges Kamailio publishes to may not exist yet. The channel then lost

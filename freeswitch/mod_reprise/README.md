@@ -216,10 +216,10 @@ queue is administrative access.
   what a changed part feeds is restarted: connections or amqp profiles
   restart the workers, the publisher and the fetch binding (`worker
   restarts` in `reprise status`); connections, definitions or event
-  profiles restart the event streams (`event restarts`), which first
-  publish what they have queued; variables are applied; changed fetch
-  profiles are read on the next fetch. `changed` counts the refetches
-  that differed in any of these parts
+  profiles restart the event streams (`event restarts`), and the new
+  streams take over what the old ones had queued; variables are applied;
+  changed fetch profiles are read on the next fetch. `changed` counts the
+  refetches that differed in any of these parts
 - kz_nodes advertise `Expires` is milliseconds; the freeswitch kapp's
   `Startup` is unix seconds; `Modules.loaded` claims `mod_sofia` so the
   monitor skips its node-start batch
