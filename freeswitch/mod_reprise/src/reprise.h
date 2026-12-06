@@ -136,7 +136,7 @@ typedef struct {
 	switch_size_t kazoo_config_len;
 	reprise_config_t *config;   /* parsed form (own pool; swapped on refetch) */
 	uint32_t config_fetches;
-	uint32_t config_changes; /* refetches whose document differed */
+	uint32_t config_changes; /* refetches that differed in a part the module uses (reprise_config_diff) */
 	uint32_t config_unanswered; /* requests given up: no reply in time, or returned unroutable */
 	volatile int refetch_requested; /* `config` command / CLI: ask again */
 	uint32_t reconnects;
@@ -146,7 +146,8 @@ typedef struct {
 	/* per-profile workers (reprise_workers.c) */
 	struct reprise_worker_s *workers;
 	int workers_started;
-	uint32_t worker_restarts; /* kazoo.conf changed under running workers */
+	uint32_t worker_restarts; /* the connections or amqp profiles changed under running workers */
+	uint32_t event_restarts;  /* the event streams rebuilt from a changed kazoo.conf */
 
 	/* publish-only connection for the switch's own threads (reprise_publisher.c) */
 	struct reprise_publisher_s *publisher;
@@ -204,7 +205,8 @@ void reprise_transport_stop(void); /* joins the transport thread (reprise_global
  * the broker is unreachable or refuses us. `who` tags the log lines. */
 amqp_connection_state_t reprise_amqp_connect(reprise_broker_t *broker, int heartbeat, amqp_channel_t channel, const char *who);
 /* ask the transport thread to fetch kazoo.conf again (the `config` command
- * family, the CLI); a changed document restarts the workers */
+ * family, the CLI); what a changed part of the document feeds is restarted
+ * (reprise_workers_restart) */
 void reprise_config_refetch(void);
 /* the current parsed kazoo.conf, pinned: a refetch cannot free it until
  * every holder releases it */
@@ -224,9 +226,11 @@ switch_status_t reprise_amqp_publish_json(amqp_connection_state_t state, amqp_ch
 /* reprise_workers.c */
 void reprise_workers_start(void); /* idempotent; snapshots reprise_globals.config */
 void reprise_workers_stop(void);
-/* tear down workers, publisher, fetch binding and event streams and start
- * them again from the current reprise_globals.config (transport thread) */
-void reprise_workers_restart(void);
+/* rebuild, from the current reprise_globals.config, what the changed parts
+ * (REPRISE_CONF_*) feed: the event streams, and/or the workers with the
+ * publisher and the fetch binding. What no changed part feeds keeps
+ * running untouched (transport thread). */
+void reprise_workers_restart(uint32_t changed);
 /* copy the worker's queue name out under the global mutex (a restart
  * frees the worker's pool); SWITCH_FALSE when no such worker */
 switch_bool_t reprise_worker_queue_name(const char *profile_name, char *buf, switch_size_t buflen);
@@ -255,6 +259,9 @@ void reprise_publisher_service(reprise_publisher_t *pub); /* heartbeats; call ev
 /* reprise_fetch.c -- XML fetch requests served over AMQP */
 void reprise_fetch_start(reprise_config_t *config); /* binds the search function once */
 void reprise_fetch_stop(void);                    /* unbinds; waiters give up */
+/* changed fetch profiles: the handler reads the current document on every
+ * fetch, so this binds again only when the sections they cover changed */
+void reprise_fetch_rebind(reprise_config_t *config);
 int reprise_fetch_waiting(void);                  /* fetches still blocked in the handler */
 void reprise_fetch_dispatch(reprise_worker_t *worker, amqp_envelope_t *envelope); /* fetch worker deliveries */
 void reprise_fetch_status(switch_stream_handle_t *stream);

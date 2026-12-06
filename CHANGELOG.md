@@ -202,6 +202,20 @@ All notable changes to Reprise are recorded here. The format follows
   `reprise refetch` is not answered by a late reply to a request sent
   before it was asked for: it keeps its deadline, so if the broker drops
   it or returns it unroutable, it is asked again.
+- mod_reprise no longer restarts its workers when it fetches the same
+  kazoo.conf again. It compared the reply with the last one byte for byte.
+  Every ecallmgr node builds its own copy of the document at start and
+  stamps it with its node name and the time of the build, so with two
+  ecallmgr nodes the bytes depend on which one answers, at the same
+  length. A 13-hour soak restarted the workers on three of four refetches
+  on one media server and on all four on the other. The module now
+  compares the parts it builds something from (connections, amqp profiles,
+  definitions, event and fetch profiles, variables) and restarts only what
+  a changed part feeds: the workers, publisher and fetch binding for
+  connections or amqp profiles, the event streams for connections,
+  definitions or event profiles. Changed variables are applied and changed
+  fetch profiles are read on the next fetch, with no restart. The log line
+  for each fetch names the parts that changed.
 - A mod_reprise event stream that is restarted publishes the events it has
   queued before it stops. It used to free them, and its handlers stopped
   taking events before their bindings were removed, so a CDR or a

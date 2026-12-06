@@ -264,6 +264,56 @@ static reprise_fetch_profile_t *parse_fetch_profiles(switch_memory_pool_t *pool,
 	return head;
 }
 
+static const char *const part_names[REPRISE_CONF_N_PARTS] = {
+	"connections", "amqp-profiles", "definitions", "event-handlers", "fetch-handlers", "variables"
+};
+
+static int part_index(uint32_t part)
+{
+	int i;
+	for (i = 0; i < REPRISE_CONF_N_PARTS && !(part & (1u << i)); i++);
+	return i;
+}
+
+/* the element as the parser read it, written back out: the same element
+ * gives the same text whatever surrounds it in the document */
+static void part_add(reprise_config_t *config, uint32_t part, switch_xml_t node)
+{
+	int i = part_index(part);
+	char *xml;
+
+	if (!node || i >= REPRISE_CONF_N_PARTS || !(xml = switch_xml_toxml(node, SWITCH_FALSE))) return;
+	config->parts[i] = config->parts[i]
+		? switch_core_sprintf(config->pool, "%s%s", config->parts[i], xml)
+		: switch_core_strdup(config->pool, xml);
+	free(xml);
+}
+
+uint32_t reprise_config_diff(reprise_config_t *a, reprise_config_t *b)
+{
+	uint32_t changed = 0;
+	int i;
+
+	if (!a || !b) return REPRISE_CONF_ALL;
+	for (i = 0; i < REPRISE_CONF_N_PARTS; i++) {
+		if (strcmp(switch_str_nil(a->parts[i]), switch_str_nil(b->parts[i]))) changed |= 1u << i;
+	}
+	return changed;
+}
+
+char *reprise_config_parts_str(uint32_t parts, char *buf, switch_size_t buflen)
+{
+	int i;
+
+	if (!buflen) return buf;
+	buf[0] = '\0';
+	for (i = 0; i < REPRISE_CONF_N_PARTS; i++) {
+		if (!(parts & (1u << i))) continue;
+		switch_snprintf(buf + strlen(buf), buflen - strlen(buf), "%s%s", buf[0] ? ", " : "", part_names[i]);
+	}
+	return buf;
+}
+
 reprise_config_t *reprise_config_parse(const char *xml_str)
 {
 	switch_memory_pool_t *pool = NULL;
@@ -296,20 +346,25 @@ reprise_config_t *reprise_config_parse(const char *xml_str)
 	if ((node = switch_xml_child(configuration, "connections"))) {
 		config->local_zone = pdup(pool, switch_xml_attr_soft(node, "local-zone"));
 		config->brokers = parse_connections(pool, node, &config->n_brokers);
+		part_add(config, REPRISE_CONF_CONNECTIONS, node);
 	}
 	if ((node = switch_xml_child(configuration, "amqp-profiles"))) {
 		config->amqp_profiles = parse_amqp_profiles(pool, node, &config->n_amqp_profiles);
+		part_add(config, REPRISE_CONF_AMQP, node);
 	}
 	if ((node = switch_xml_child(configuration, "definitions"))) {
 		reprise_definition_t *d;
 		config->definitions = reprise_definitions_parse(pool, node);
 		for (d = config->definitions; d; d = d->next) config->n_definitions++;
+		part_add(config, REPRISE_CONF_DEFINITIONS, node);
 	}
 	if ((node = switch_xml_child(configuration, "event-handlers"))) {
 		config->event_profiles = parse_event_profiles(pool, node, config->definitions, &config->n_event_profiles);
+		part_add(config, REPRISE_CONF_EVENTS, node);
 	}
 	if ((node = switch_xml_child(configuration, "fetch-handlers"))) {
 		config->fetch_profiles = parse_fetch_profiles(pool, node, config->definitions, &config->n_fetch_profiles);
+		part_add(config, REPRISE_CONF_FETCH, node);
 	}
 	/* X-PRE-PROCESS elements (the community module's kz_xml_process:
 	 * set / exec-set / stun-set / env-set), kept in document order and
@@ -326,12 +381,14 @@ reprise_config_t *reprise_config_parse(const char *xml_str)
 			if (tail) tail->next = kv; else config->preprocess = kv;
 			tail = kv;
 			config->n_preprocess++;
+			part_add(config, REPRISE_CONF_VARIABLES, node);
 		}
 	}
 	if ((node = switch_xml_child(configuration, "variables"))) {
 		reprise_kv_t *kv;
 		config->variables = parse_params(pool, node, "variable");
 		for (kv = config->variables; kv; kv = kv->next) config->n_variables++;
+		part_add(config, REPRISE_CONF_VARIABLES, node);
 	}
 
 	switch_xml_free(doc);

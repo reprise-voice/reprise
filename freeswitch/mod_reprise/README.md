@@ -78,7 +78,8 @@ events are off by default (nothing in Kazoo reads them).
   libfreeswitch's minimal core with the in-tree test framework; the
   transport thread's kazoo.conf RPC against a scripted broker (a reply
   lost, late or rejected, a request returned unroutable, a return whose
-  content stalls)
+  content stalls, and a refetch answered with the same document, with
+  another node's copy of it, or with one part changed)
 - `ci/` — compile check + unit tests against FS 1.11.4 in the
   `reprise-freeswitch-dev` image (what CI runs); `ci/smoke/` the in-cluster
   smoke harness (image, sipp scenarios, load scripts, command escript)
@@ -205,6 +206,20 @@ queue is administrative access.
   to a request given up still counts, and so does the reply to a request
   sent after it; if that reply is rejected, it is asked again. A refetch
   is not answered by a late reply to a request sent before it
+- a refetched kazoo.conf is compared with the one in service part by
+  part, over the parts the module builds something from: `<connections>`,
+  `<amqp-profiles>`, `<definitions>`, `<event-handlers>`,
+  `<fetch-handlers>`, and the `<X-PRE-PROCESS>` elements with
+  `<variables>`. The `node` and `timestamp` attributes around them are
+  each ecallmgr node's own (its name, and the second it built its copy),
+  so the bytes differ by which node answered and are not compared. Only
+  what a changed part feeds is restarted: connections or amqp profiles
+  restart the workers, the publisher and the fetch binding (`worker
+  restarts` in `reprise status`); connections, definitions or event
+  profiles restart the event streams (`event restarts`), which first
+  publish what they have queued; variables are applied; changed fetch
+  profiles are read on the next fetch. `changed` counts the refetches
+  that differed in any of these parts
 - kz_nodes advertise `Expires` is milliseconds; the freeswitch kapp's
   `Startup` is unix seconds; `Modules.loaded` claims `mod_sofia` so the
   monitor skips its node-start batch

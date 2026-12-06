@@ -123,9 +123,34 @@ typedef struct reprise_fetch_profile_s {
 	struct reprise_fetch_profile_s *next;
 } reprise_fetch_profile_t;
 
+/* The parts of the document the module builds something from, one bit
+ * each. A refetched document is compared part by part
+ * (reprise_config_diff): what no part covers is not compared at all. That
+ * leaves out the <document node=".."> and <configuration timestamp="..">
+ * attributes, which every ecallmgr node stamps with its own name and the
+ * second it built its copy, so the same configuration served by another
+ * node, or by the same node after it restarted, is no change. */
+#define REPRISE_CONF_CONNECTIONS (1u << 0) /* <connections>: the brokers of every connection the module opens */
+#define REPRISE_CONF_AMQP        (1u << 1) /* <amqp-profiles>: the workers' exchanges, queues and bindings */
+#define REPRISE_CONF_DEFINITIONS (1u << 2) /* <definitions>: fields the event and fetch profiles refer to */
+#define REPRISE_CONF_EVENTS      (1u << 3) /* <event-handlers> */
+#define REPRISE_CONF_FETCH       (1u << 4) /* <fetch-handlers> */
+#define REPRISE_CONF_VARIABLES   (1u << 5) /* <X-PRE-PROCESS> and <variables> */
+#define REPRISE_CONF_N_PARTS 6
+#define REPRISE_CONF_ALL ((1u << REPRISE_CONF_N_PARTS) - 1)
+/* what is built from which parts. The workers, the shared publisher and
+ * the fetch reply queue come from the connections and the amqp profiles;
+ * the event bindings and their streams from the event profiles, the
+ * definitions those refer to, and the connections (each stream has its
+ * own). The fetch handler reads the current document on every fetch, and
+ * the variables are applied, not built from. */
+#define REPRISE_CONF_FOR_WORKERS (REPRISE_CONF_CONNECTIONS | REPRISE_CONF_AMQP)
+#define REPRISE_CONF_FOR_EVENTS (REPRISE_CONF_CONNECTIONS | REPRISE_CONF_DEFINITIONS | REPRISE_CONF_EVENTS)
+
 typedef struct {
 	switch_memory_pool_t *pool; /* owns every string in this struct */
 	char *version;
+	char *parts[REPRISE_CONF_N_PARTS]; /* each part as the parser read it, for reprise_config_diff */
 	char *local_zone;
 	reprise_conf_broker_t *brokers;
 	reprise_amqp_profile_t *amqp_profiles;
@@ -146,6 +171,11 @@ typedef struct {
  * and logs on structural failure. The result owns a dedicated pool. */
 reprise_config_t *reprise_config_parse(const char *xml_str);
 void reprise_config_destroy(reprise_config_t **config);
+/* the REPRISE_CONF_* parts in which two parsed documents differ; all of them
+ * when either is missing */
+uint32_t reprise_config_diff(reprise_config_t *a, reprise_config_t *b);
+/* "connections, variables" for the log; returns buf */
+char *reprise_config_parts_str(uint32_t parts, char *buf, switch_size_t buflen);
 
 /* expand ${Core-UUID} / ${AMQP-Profile-Name} in a template into buf.
  * ${AMQP-Worker-PID} / ${AMQP-Channel-ID} need worker context and are
