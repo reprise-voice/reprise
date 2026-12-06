@@ -130,7 +130,7 @@ typedef struct reprise_fetch_profile_s {
  * attributes, which every ecallmgr node stamps with its own name and the
  * second it built its copy, so the same configuration served by another
  * node, or by the same node after it restarted, is no change. */
-#define REPRISE_CONF_CONNECTIONS (1u << 0) /* <connections>: the brokers of every connection the module opens */
+#define REPRISE_CONF_CONNECTIONS (1u << 0) /* <connections>: the brokers of every connection the module opens; in any order */
 #define REPRISE_CONF_AMQP        (1u << 1) /* <amqp-profiles>: the workers' exchanges, queues and bindings */
 #define REPRISE_CONF_DEFINITIONS (1u << 2) /* <definitions>: fields the event and fetch profiles refer to */
 #define REPRISE_CONF_EVENTS      (1u << 3) /* <event-handlers> */

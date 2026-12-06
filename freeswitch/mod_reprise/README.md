@@ -212,14 +212,15 @@ queue is administrative access.
   `<fetch-handlers>`, and the `<X-PRE-PROCESS>` elements with
   `<variables>`. The `node` and `timestamp` attributes around them are
   each ecallmgr node's own (its name, and the second it built its copy),
-  so the bytes differ by which node answered and are not compared. Only
-  what a changed part feeds is restarted: connections or amqp profiles
-  restart the workers, the publisher and the fetch binding (`worker
-  restarts` in `reprise status`); connections, definitions or event
-  profiles restart the event streams (`event restarts`), and the new
-  streams take over what the old ones had queued; variables are applied;
-  changed fetch profiles are read on the next fetch. `changed` counts the
-  refetches that differed in any of these parts
+  so the bytes differ by which node answered and are not compared. The
+  connections are compared as a set, since each node lists them in its
+  own order. Only what a changed part feeds is restarted: connections or
+  amqp profiles restart the workers, the publisher and the fetch binding
+  (`worker restarts` in `reprise status`); connections, definitions or
+  event profiles restart the event streams (`event restarts`), and the
+  new streams take over what the old ones had queued; variables are
+  applied; changed fetch profiles are read on the next fetch. `changed`
+  counts the refetches that differed in any of these parts
 - kz_nodes advertise `Expires` is milliseconds; the freeswitch kapp's
   `Startup` is unix seconds; `Modules.loaded` claims `mod_sofia` so the
   monitor skips its node-start batch
