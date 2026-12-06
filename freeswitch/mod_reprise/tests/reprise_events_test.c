@@ -11,19 +11,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 #include <test/switch_test.h>
-#include "reprise.h"
-
-/* the stream's publisher: records the routing keys it is given, and takes
- * only the first `fake_pub_accepts` of them */
-static char fake_pub_keys[8][128];
-static int fake_pub_calls, fake_pub_accepts;
-static switch_status_t fake_publish_body(reprise_publisher_t *pub, const char *exchange, const char *routing_key,
-										 const char *body, const char *header_name, const char *header_value)
-{
-	if (fake_pub_calls < 8) switch_copy_string(fake_pub_keys[fake_pub_calls], routing_key, sizeof(fake_pub_keys[0]));
-	return fake_pub_calls++ < fake_pub_accepts ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_GENERR;
-}
-#define reprise_publisher_publish_body fake_publish_body
 #include "../src/reprise_events.c"
 /* ci/sanitize.sh links every `make test` binary with --wrap=realloc */
 #include "reprise_test_alloc.h"
@@ -81,9 +68,7 @@ FST_SETUP_BEGIN()
 	target.profile = config->event_profiles;
 	target.event = config->event_profiles->events;
 
-	fake_pub_calls = 0;
-	fake_pub_accepts = 8;
-	events.stopping = 0;
+	events.carry = NULL;
 	reprise_globals.running = 1;
 }
 FST_SETUP_END()
@@ -94,8 +79,8 @@ FST_TEARDOWN_BEGIN()
 	while ((msg = pop())) msg_free(msg);
 	events.streams = NULL;
 	events.bindings = NULL;
+	carry_discard();
 	events.started = 0;
-	events.stopping = 0;
 	events.mutex = NULL;
 	reprise_globals.running = 0;
 	reprise_globals.node_name = NULL;
@@ -178,63 +163,87 @@ FST_TEST_BEGIN(status_reports_key_missing)
 }
 FST_TEST_END()
 
-/* A stream stopped for a restart publishes what it has queued, in order,
- * before it goes: those events were taken and counted as published. */
-FST_TEST_BEGIN(restart_publishes_what_is_queued)
+/* A stream stopped for a restart keeps what it has queued for the stream
+ * that replaces it: those events were taken and counted as published.
+ * The new stream gets them in order, ahead of anything it queues itself,
+ * and nothing is sent while the old one stops. */
+FST_TEST_BEGIN(restart_hands_the_queue_to_the_next_stream)
 {
+	reprise_stream_t next = {0};
+	reprise_msg_t *msg;
+	void *popped = NULL;
+	int i;
+
 	fire("leg-1");
+	switch_queue_trypush(stream.queue, NULL); /* the stop's wake-up is no message */
 	fire("leg-2");
 	fire("leg-3");
 	fst_check(binding.published == 3);
-	fst_check(stream.queued_bytes > 0);
 
-	events.stopping = 1;
-	stream_drain(&stream);
-	fst_check_int_equals(fake_pub_calls, 3);
-	fst_check_string_equals(fake_pub_keys[0], "call.CHANNEL_SYNC.leg-1");
-	fst_check_string_equals(fake_pub_keys[1], "call.CHANNEL_SYNC.leg-2");
-	fst_check_string_equals(fake_pub_keys[2], "call.CHANNEL_SYNC.leg-3");
-	fst_check(stream.published == 3);
+	stream_carry_out(&stream);
+	fst_check(pop() == NULL);
+	fst_check(stream.queued_bytes == 0);
 	fst_check(stream.failed == 0);
-	fst_check(stream.queued_bytes == 0);
-	fst_check(pop() == NULL);
+	fst_requires(events.carry);
+	fst_check(events.carry->count == 3);
+
+	next.name = "push-event";
+	switch_queue_create(&next.queue, 16, pool);
+	switch_mutex_init(&next.mutex, SWITCH_MUTEX_NESTED, pool);
+	stream_carry_in(&next);
+	fst_check(events.carry == NULL);
+	fst_check(next.queued == 3);
+	fst_check(next.queued_bytes > 0);
+	for (i = 1; i <= 3; i++) {
+		char key[64];
+
+		switch_snprintf(key, sizeof(key), "call.CHANNEL_SYNC.leg-%d", i);
+		fst_requires(switch_queue_trypop(next.queue, &popped) == SWITCH_STATUS_SUCCESS);
+		msg = (reprise_msg_t *) popped;
+		fst_check_string_equals(msg->routing_key, key);
+		msg_free(msg);
+	}
+	fst_check(switch_queue_trypop(next.queue, &popped) != SWITCH_STATUS_SUCCESS);
 }
 FST_TEST_END()
 
-/* When the broker stops taking them, the rest are not each tried (every
- * try would wait out a connect): they are counted as failed. The stop's
- * own wake-up in the queue is no message. */
-FST_TEST_BEGIN(restart_counts_what_the_broker_did_not_take)
+/* A stream of another name takes nothing, and what no stream of the new
+ * document took is dropped when the start is done. */
+FST_TEST_BEGIN(restart_drops_what_no_stream_takes)
 {
-	fire("leg-1");
-	switch_queue_trypush(stream.queue, NULL);
-	fire("leg-2");
-	fire("leg-3");
-	fire("leg-4");
+	reprise_stream_t other = {0};
+	void *popped = NULL;
 
-	fake_pub_accepts = 1;
-	events.stopping = 1;
-	stream_drain(&stream);
-	fst_check_int_equals(fake_pub_calls, 2);
-	fst_check(stream.published == 1);
-	fst_check(stream.failed == 3);
-	fst_check(stream.queued_bytes == 0);
-	fst_check(pop() == NULL);
+	fire("leg-1");
+	fire("leg-2");
+	stream_carry_out(&stream);
+	fst_requires(events.carry);
+
+	other.name = "priority";
+	switch_queue_create(&other.queue, 16, pool);
+	switch_mutex_init(&other.mutex, SWITCH_MUTEX_NESTED, pool);
+	stream_carry_in(&other);
+	fst_check(other.queued == 0);
+	fst_check(switch_queue_trypop(other.queue, &popped) != SWITCH_STATUS_SUCCESS);
+	fst_check(events.carry != NULL);
+
+	carry_discard();
+	fst_check(events.carry == NULL);
 }
 FST_TEST_END()
 
-/* At unload the publisher sends nothing more: the queue is emptied and
- * counted, and nothing is tried. */
+/* At unload nothing replaces the stream: the queue is emptied and
+ * counted, and nothing is kept. */
 FST_TEST_BEGIN(unload_drops_what_is_queued)
 {
 	fire("leg-1");
 	fire("leg-2");
 
 	reprise_globals.running = 0;
-	stream_drain(&stream);
-	fst_check_int_equals(fake_pub_calls, 0);
-	fst_check(stream.published == 0);
+	stream_carry_out(&stream);
+	fst_check(events.carry == NULL);
 	fst_check(stream.failed == 2);
+	fst_check(stream.queued_bytes == 0);
 	fst_check(pop() == NULL);
 }
 FST_TEST_END()
