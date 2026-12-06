@@ -81,6 +81,9 @@
 #define REPRISE_BG_JOBS_MAX 256
 #define REPRISE_STREAM_QUEUE_LEN 20000                 /* event messages queued per stream */
 #define REPRISE_STREAM_QUEUE_BYTES (64 * 1024 * 1024)  /* ... and their total body bytes */
+/* a stream that is restarted publishes what it still has queued first,
+ * for at most this long */
+#define REPRISE_STREAM_DRAIN_MS 3000
 #define REPRISE_PROMPT_CACHE_MAX 4096                  /* resolved prompt paths kept */
 
 #define REPRISE_EVENT_PRESENCE_DIALOG "KZ_PRESENCE_DIALOG"

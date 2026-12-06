@@ -102,6 +102,49 @@ static void msg_free(reprise_msg_t *msg)
 	free(msg);
 }
 
+/* The stream is going away: what it still has queued was accepted and
+ * counted as published to it, so on a restart it goes out on the
+ * connection it was queued for before that is closed. Up to
+ * REPRISE_STREAM_DRAIN_MS, and only while the broker takes them: after
+ * one publish fails (it has reconnected and tried again by then) the
+ * rest would each sit out a connect timeout. At unload the publisher
+ * sends nothing more, and they are dropped. Whatever does not go out is
+ * counted and logged: nothing else records it. */
+static void stream_drain(reprise_stream_t *stream)
+{
+	switch_time_t deadline = switch_micro_time_now() + (switch_time_t) REPRISE_STREAM_DRAIN_MS * 1000;
+	int publishing = reprise_globals.running && events.stopping;
+	uint64_t published = 0, lost = 0;
+	void *pop;
+
+	while (switch_queue_trypop(stream->queue, &pop) == SWITCH_STATUS_SUCCESS) {
+		reprise_msg_t *msg = (reprise_msg_t *) pop;
+
+		if (!msg) continue; /* reprise_events_stop's wake-up */
+		stream_account(stream, msg->body_len, 0);
+		if (publishing && switch_micro_time_now() < deadline
+			&& reprise_publisher_publish_body(stream->pub, msg->exchange, msg->routing_key, msg->body,
+										   msg->header_name, msg->header_value) == SWITCH_STATUS_SUCCESS) {
+			published++;
+		} else {
+			publishing = 0;
+			lost++;
+		}
+		msg_free(msg);
+	}
+	stream->published += published;
+	stream->failed += lost;
+	if (lost) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "event stream %s stopped with %" SWITCH_UINT64_T_FMT " queued events not published (%" SWITCH_UINT64_T_FMT
+						  " published first)\n", stream->name, lost, published);
+	} else if (published) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+						  "event stream %s published its %" SWITCH_UINT64_T_FMT " queued events before stopping\n",
+						  stream->name, published);
+	}
+}
+
 static void *SWITCH_THREAD_FUNC stream_thread(switch_thread_t *thread, void *data)
 {
 	reprise_stream_t *stream = (reprise_stream_t *) data;
@@ -125,10 +168,7 @@ static void *SWITCH_THREAD_FUNC stream_thread(switch_thread_t *thread, void *dat
 			msg_free(msg);
 		}
 	}
-	/* drain what is left */
-	while (switch_queue_trypop(stream->queue, &pop) == SWITCH_STATUS_SUCCESS) {
-		msg_free((reprise_msg_t *) pop);
-	}
+	stream_drain(stream);
 	switch_atomic_dec(&reprise_globals.threads);
 	return NULL;
 }
@@ -463,7 +503,13 @@ void reprise_events_start(reprise_config_t *config)
 
 /* under events.mutex for its whole duration: a status walk cannot
  * overlap the destruction (the stream threads are joined here, and the
- * core's unbind returns only once no event handler is inside) */
+ * core's unbind returns only once no event handler is inside).
+ *
+ * In this order, so that every event a handler was given is published:
+ * the handlers keep queueing until their binding is gone, and only then
+ * are the stream threads told to stop, which publish what is queued
+ * before they leave (stream_drain). Told before the unbinds, a stream
+ * thread could finish while a handler was still queueing to it. */
 void reprise_events_stop(void)
 {
 	reprise_binding_t *b;
@@ -475,10 +521,14 @@ void reprise_events_stop(void)
 		switch_mutex_unlock(events.mutex);
 		return;
 	}
-	events.started = 0;
-	events.stopping = 1;
 	for (b = events.bindings; b; b = b->next) {
 		if (b->node) switch_event_unbind(&b->node);
+	}
+	events.started = 0;
+	events.stopping = 1;
+	for (s = events.streams; s; s = s->next) {
+		/* out of its wait for the next message now, not up to 500 ms on */
+		switch_queue_trypush(s->queue, NULL);
 	}
 	for (s = events.streams; s; s = s->next) {
 		if (s->thread) {
