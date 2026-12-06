@@ -910,6 +910,70 @@ FST_TEST_BEGIN(config_parse)
 }
 FST_TEST_END()
 
+/* reprise_config_diff: two documents differ in the parts the module builds
+ * something from, each compared alone. The wrapper's node and timestamp
+ * (every ecallmgr node's own) and the sections nothing is built from are
+ * no part of it; a change to one part does not show in its neighbours. */
+#define DIFF_DOC(node, stamp, pre, defs, events, fetch, command, amqp, host, var, caches)                              \
+	"<document type=\"freeswitch/xml\" node=\"" node "\"><section name=\"configuration\">"                           \
+	"<configuration name=\"com.kazoo.conf\" description=\"Built by Kazoo\" version=\"5.4.0\" timestamp=\"" stamp "\">" \
+	"<X-PRE-PROCESS cmd=\"set\" data=\"a=1\"/><X-PRE-PROCESS cmd=\"set\" data=\"b=" pre "\"/>"                       \
+	"<definitions><definition name=\"d\"><field name=\"" defs "\"/></definition></definitions>"                       \
+	"<event-handlers><profile name=\"e\"><params><param name=\"amqp-exchange\" value=\"" events "\"/></params>"       \
+	"<events><event name=\"CHANNEL_CREATE\"><fields><field name=\"Unique-ID\"/></fields></event></events></profile>" \
+	"</event-handlers>"                                                                                              \
+	"<fetch-handlers><profile name=\"f\"><params><param name=\"fetch-section\" value=\"" fetch "\"/></params></profile>" \
+	"</fetch-handlers>"                                                                                              \
+	"<command-handlers><profile name=\"" command "\"/></command-handlers>"                                            \
+	"<amqp-profiles><profile name=\"nodes\"><queue><param name=\"name\" value=\"" amqp "\"/></queue></profile></amqp-profiles>" \
+	"<connections local-zone=\"local\"><connection name=\"c\"><param name=\"hostname\" value=\"" host "\"/></connection>" \
+	"</connections>"                                                                                                 \
+	"<variables><variable name=\"v\" value=\"" var "\"/></variables><caches>" caches "</caches>"                       \
+	"</configuration></section></document>"
+
+FST_TEST_BEGIN(config_diff_by_part)
+{
+	static const struct {
+		const char *doc;
+		uint32_t changed;
+	} cases[] = {
+		{DIFF_DOC("ecallmgr@a", "1788295114", "2", "F", "callevt", "dialplan", "api", "q", "broker-1", "true", ""), 0},
+		/* another node's copy of it, and one built later */
+		{DIFF_DOC("ecallmgr@b", "1788301977", "2", "F", "callevt", "dialplan", "api", "q", "broker-1", "true", ""), 0},
+		/* sections nothing is built from */
+		{DIFF_DOC("ecallmgr@a", "1788295114", "2", "F", "callevt", "dialplan", "api2", "q", "broker-1", "true", "<cache name=\"c\"/>"), 0},
+		{DIFF_DOC("ecallmgr@a", "1788295114", "3", "F", "callevt", "dialplan", "api", "q", "broker-1", "true", ""), REPRISE_CONF_VARIABLES},
+		{DIFF_DOC("ecallmgr@a", "1788295114", "2", "G", "callevt", "dialplan", "api", "q", "broker-1", "true", ""), REPRISE_CONF_DEFINITIONS},
+		{DIFF_DOC("ecallmgr@a", "1788295114", "2", "F", "cdr", "dialplan", "api", "q", "broker-1", "true", ""), REPRISE_CONF_EVENTS},
+		{DIFF_DOC("ecallmgr@a", "1788295114", "2", "F", "callevt", "directory", "api", "q", "broker-1", "true", ""), REPRISE_CONF_FETCH},
+		{DIFF_DOC("ecallmgr@a", "1788295114", "2", "F", "callevt", "dialplan", "api", "q2", "broker-1", "true", ""), REPRISE_CONF_AMQP},
+		{DIFF_DOC("ecallmgr@a", "1788295114", "2", "F", "callevt", "dialplan", "api", "q", "broker-2", "true", ""), REPRISE_CONF_CONNECTIONS},
+		{DIFF_DOC("ecallmgr@a", "1788295114", "2", "F", "callevt", "dialplan", "api", "q", "broker-1", "false", ""), REPRISE_CONF_VARIABLES},
+		{DIFF_DOC("ecallmgr@b", "1788301977", "2", "F", "cdr", "dialplan", "api", "q", "broker-2", "true", ""),
+		 REPRISE_CONF_EVENTS | REPRISE_CONF_CONNECTIONS},
+	};
+	reprise_config_t *base = reprise_config_parse(cases[0].doc);
+	char parts[128];
+	size_t i;
+
+	fst_requires(base);
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		reprise_config_t *other = reprise_config_parse(cases[i].doc);
+
+		fst_requires(other);
+		fst_check_int_equals(reprise_config_diff(base, other), cases[i].changed);
+		fst_check_int_equals(reprise_config_diff(other, base), cases[i].changed);
+		reprise_config_destroy(&other);
+	}
+	/* nothing to compare with: everything is new */
+	fst_check_int_equals(reprise_config_diff(NULL, base), REPRISE_CONF_ALL);
+	fst_check_string_equals(reprise_config_parts_str(REPRISE_CONF_EVENTS | REPRISE_CONF_CONNECTIONS, parts, sizeof(parts)),
+							"connections, event-handlers");
+	fst_check_string_equals(reprise_config_parts_str(0, parts, sizeof(parts)), "");
+	reprise_config_destroy(&base);
+}
+FST_TEST_END()
+
 /* the served document of the test cluster: every profile, every
  * reference resolves, the counts the module logged at bring-up */
 FST_TEST_BEGIN(config_parse_served_document)

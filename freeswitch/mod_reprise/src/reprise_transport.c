@@ -393,7 +393,9 @@ static int reprise_config_fetch_reply(reprise_conn_t *conn, amqp_envelope_t *env
 {
 	char *body;
 	reprise_config_t *config, *old_config;
-	int changed, first;
+	uint32_t changed;
+	int first, same_bytes;
+	char parts[128];
 
 	if (envelope->message.body.len > REPRISE_MAX_CONFIG_BYTES) {
 		switch_snprintf(why, why_len, "was answered with %" SWITCH_SIZE_T_FMT " bytes, over the %d byte cap",
@@ -415,14 +417,18 @@ static int reprise_config_fetch_reply(reprise_conn_t *conn, amqp_envelope_t *env
 	}
 
 	switch_mutex_lock(reprise_globals.mutex);
-	changed = !reprise_globals.kazoo_config
-		|| reprise_globals.kazoo_config_len != envelope->message.body.len
-		|| memcmp(reprise_globals.kazoo_config, body, envelope->message.body.len);
+	same_bytes = reprise_globals.kazoo_config
+		&& reprise_globals.kazoo_config_len == envelope->message.body.len
+		&& !memcmp(reprise_globals.kazoo_config, body, envelope->message.body.len);
 	switch_safe_free(reprise_globals.kazoo_config);
 	reprise_globals.kazoo_config = body; /* ownership moves to globals */
 	reprise_globals.kazoo_config_len = envelope->message.body.len;
 	old_config = reprise_globals.config;
 	first = !old_config;
+	/* by the parts the module builds something from, never by the bytes:
+	 * each ecallmgr node serves its own copy, stamped with its node name
+	 * and build time, and any of them may answer */
+	changed = reprise_config_diff(old_config, config);
 	reprise_globals.config = config;
 	reprise_globals.config_fetches++;
 	if (changed && old_config) reprise_globals.config_changes++;
@@ -442,24 +448,26 @@ static int reprise_config_fetch_reply(reprise_conn_t *conn, amqp_envelope_t *env
 	}
 
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
-					  "kazoo.conf fetched over AMQP (%" SWITCH_SIZE_T_FMT " bytes%s)\n",
+					  "kazoo.conf fetched over AMQP (%" SWITCH_SIZE_T_FMT " bytes%s%s)\n",
 					  reprise_globals.kazoo_config_len,
-					  first ? "" : changed ? ", changed" : ", unchanged");
+					  first ? "" : changed ? ", changed: " : same_bytes ? ", unchanged" : ", unchanged in every part the module uses",
+					  !first && changed ? reprise_config_parts_str(changed, parts, sizeof(parts)) : "");
 
 	/* first document: bring everything up. A later one (the `config`
-	 * command, a transport reconnect) only matters when it differs: the
-	 * workers, publisher, fetch binding and event streams all hold
-	 * snapshots of the document they started from. Only this thread
-	 * starts or restarts them; unload joins this thread before it tears
-	 * anything down, so the check below is the whole admission control. */
+	 * command, a transport reconnect) only matters where it differs: the
+	 * workers, publisher and event streams hold snapshots of the parts
+	 * they were built from, and only what a changed part feeds is
+	 * restarted. Only this thread starts or restarts them; unload joins
+	 * this thread before it tears anything down, so the check below is
+	 * the whole admission control. */
 	if (!reprise_globals.running) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "kazoo.conf fetched during unload; not applied\n");
 	} else if (!reprise_globals.workers_started) {
 		reprise_config_apply_variables(config);
 		reprise_workers_start();
 	} else if (changed) {
-		reprise_config_apply_variables(config);
-		reprise_workers_restart();
+		if (changed & REPRISE_CONF_VARIABLES) reprise_config_apply_variables(config);
+		if (changed & ~REPRISE_CONF_VARIABLES) reprise_workers_restart(changed);
 	}
 	return 1;
 }

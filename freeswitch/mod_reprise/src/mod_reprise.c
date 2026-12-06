@@ -282,6 +282,9 @@ SWITCH_STANDARD_API(reprise_api)
 		stream->write_function(stream, "kazoo.conf: %" SWITCH_SIZE_T_FMT " bytes (%u fetches, %u changed, %u worker restarts",
 							   reprise_globals.kazoo_config_len, reprise_globals.config_fetches, reprise_globals.config_changes,
 							   reprise_globals.worker_restarts);
+		if (reprise_globals.event_restarts) {
+			stream->write_function(stream, ", %u event restarts", reprise_globals.event_restarts);
+		}
 		if (reprise_globals.config_unanswered) {
 			stream->write_function(stream, ", %u unanswered", reprise_globals.config_unanswered);
 		}

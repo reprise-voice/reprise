@@ -1,7 +1,8 @@
 /* The transport thread's kazoo.conf RPC against a scripted broker: a
  * request whose reply never comes, comes late, is rejected, or that the
  * broker returns unroutable is asked again, and the module reaches
- * `configured` on the connection it has. The rabbitmq-c calls in reprise_transport.c are the
+ * `configured` on the connection it has; a refetched document restarts
+ * only what a changed part of it feeds. The rabbitmq-c calls in reprise_transport.c are the
  * only edges replaced; the thread, its consume loop and the kazoo.conf
  * parser are the module's own.
  *
@@ -26,13 +27,18 @@
  * FAKE_RETURN_STALL returns the request but never sends the returned
  * message's content. */
 typedef enum { FAKE_ANSWER = 0, FAKE_DROP, FAKE_RETURN, FAKE_RETURN_STALL, FAKE_REJECT, FAKE_OVERSIZE } fake_action_t;
+/* which document a FAKE_ANSWER carries: the fixture, or the fixture as
+ * another ecallmgr node serves it, or with one part of it changed */
+typedef enum { DOC_FIXTURE = 0, DOC_OTHER_NODE, DOC_VARIABLE, DOC_EVENT, DOC_FETCH, DOC_CONNECTION, DOC_UNUSED, DOC_MAX } fake_doc_t;
 typedef struct {
 	fake_action_t action;
 	int delay_ms; /* FAKE_ANSWER, FAKE_REJECT, FAKE_OVERSIZE: the reply arrives this much later */
+	fake_doc_t doc;
 } fake_step_t;
 
 typedef struct {
 	fake_action_t action;
+	fake_doc_t doc;
 	switch_time_t due;
 	char uuid[SWITCH_UUID_FORMATTED_LENGTH + 1];
 	char routing_key[512];
@@ -46,7 +52,7 @@ static struct {
 	int queued;
 	fake_delivery_t returning; /* a basic.return put back for the frame read */
 	int returning_frames;      /* its frames still to read: method, header, body */
-	char *document;
+	char *documents[DOC_MAX];
 	int warnings; /* WARNING lines about the kazoo.conf fetch */
 	int late_returns; /* INFO lines: a request a late reply left waiting came back unroutable */
 } fake;
@@ -128,12 +134,13 @@ static int fake_basic_publish(amqp_connection_state_t state, amqp_channel_t chan
 	switch_assert(uuid);
 
 	switch_mutex_lock(fake.mutex);
-	step = fake.requests < FAKE_MAX ? fake.script[fake.requests] : (fake_step_t) {FAKE_ANSWER, 0};
+	step = fake.requests < FAKE_MAX ? fake.script[fake.requests] : (fake_step_t) {FAKE_ANSWER, 0, DOC_FIXTURE};
 	fake.requests++;
 	if (mandatory) fake.mandatory++;
 	if (step.action != FAKE_DROP && fake.queued < FAKE_MAX) {
 		fake_delivery_t *delivery = &fake.queue[fake.queued++];
 		delivery->action = step.action;
+		delivery->doc = step.doc;
 		delivery->due = switch_micro_time_now() + (switch_time_t) step.delay_ms * 1000;
 		switch_copy_string(delivery->uuid, uuid, sizeof(delivery->uuid));
 		switch_snprintf(delivery->routing_key, sizeof(delivery->routing_key), "%.*s", (int) routing_key.len, (char *) routing_key.bytes);
@@ -180,7 +187,7 @@ static amqp_rpc_reply_t fake_consume_message(amqp_connection_state_t state, amqp
 		envelope->message.body = amqp_bytes_malloc(REPRISE_MAX_CONFIG_BYTES + 1);
 		memset(envelope->message.body.bytes, ' ', envelope->message.body.len);
 	} else {
-		envelope->message.body = amqp_bytes_malloc_dup(amqp_cstring_bytes(delivery.action == FAKE_REJECT ? "this is not a kazoo.conf" : fake.document));
+		envelope->message.body = amqp_bytes_malloc_dup(amqp_cstring_bytes(delivery.action == FAKE_REJECT ? "this is not a kazoo.conf" : fake.documents[delivery.doc]));
 	}
 	return fake_normal();
 }
@@ -232,10 +239,11 @@ static int fake_simple_wait_frame_noblock(amqp_connection_state_t state, amqp_fr
 }
 
 /* what the first document starts: not under test here */
-static int workers_starts, workers_restarts;
+static int workers_starts, workers_restarts, variables_applied;
+static uint32_t restart_changed; /* the parts the last restart was asked for */
 static void fake_workers_start(void) { workers_starts++; reprise_globals.workers_started = 1; }
-static void fake_workers_restart(void) { workers_restarts++; }
-static void fake_apply_variables(reprise_config_t *config) {}
+static void fake_workers_restart(uint32_t changed) { workers_restarts++; restart_changed = changed; }
+static void fake_apply_variables(reprise_config_t *config) { variables_applied++; }
 
 #define amqp_new_connection fake_new_connection
 #define amqp_tcp_socket_new fake_tcp_socket_new
@@ -315,11 +323,12 @@ static int late_returned(void) { return fake_count(&fake.late_returns) >= 1; }
 static void transport_run(const fake_step_t *script, int steps, uint32_t fetch_timeout_ms, uint32_t retry_ms)
 {
 	switch_mutex_t *mutex = fake.mutex;
-	char *document = fake.document;
+	char *documents[DOC_MAX];
 
+	memcpy(documents, fake.documents, sizeof(documents));
 	memset(&fake, 0, sizeof(fake));
 	fake.mutex = mutex;
-	fake.document = document;
+	memcpy(fake.documents, documents, sizeof(documents));
 	memcpy(fake.script, script, steps * sizeof(*script));
 
 	reprise_globals.fetch_timeout_ms = fetch_timeout_ms;
@@ -329,7 +338,8 @@ static void transport_run(const fake_step_t *script, int steps, uint32_t fetch_t
 	reprise_globals.reconnects = 0;
 	reprise_globals.refetch_requested = 0;
 	reprise_globals.workers_started = 0;
-	workers_starts = workers_restarts = 0;
+	workers_starts = workers_restarts = variables_applied = 0;
+	restart_changed = 0;
 	reprise_globals.running = 1;
 	switch_assert(reprise_transport_start() == SWITCH_STATUS_SUCCESS);
 }
@@ -342,6 +352,31 @@ static void transport_stop(void)
 	reprise_config_destroy(&reprise_globals.config);
 	switch_safe_free(reprise_globals.kazoo_config);
 	reprise_globals.kazoo_config_len = 0;
+}
+
+/* a copy of the document with the one place `from` stands in it reading `to` */
+static char *document_with(const char *document, const char *from, const char *to)
+{
+	const char *at = strstr(document, from);
+	char *copy;
+
+	switch_assert(at && !strstr(at + 1, from));
+	copy = switch_mprintf("%.*s%s%s", (int) (at - document), document, to, at + strlen(from));
+	switch_assert(copy);
+	return copy;
+}
+
+/* the first document is in service; ask for kazoo.conf again and wait for
+ * the reply to have been taken */
+static int refetched(void)
+{
+	uint32_t before = reprise_globals.config_fetches;
+	switch_time_t end = switch_micro_time_now() + 3000000;
+
+	reprise_config_refetch();
+	while (reprise_globals.config_fetches == before && switch_micro_time_now() < end) switch_yield(10000);
+	switch_yield(100000); /* what the reply starts runs after the count */
+	return reprise_globals.config_fetches == before + 1;
 }
 
 FST_MINCORE_BEGIN("../conf")
@@ -357,8 +392,22 @@ FST_SETUP_BEGIN()
 		reprise_globals.brokers = &broker;
 		reprise_globals.node_name = "freeswitch@transport-test.invalid";
 		switch_copy_string(reprise_globals.core_uuid, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", sizeof(reprise_globals.core_uuid));
-		fake.document = reprise_test_read_file("../fixtures/kazoo.conf.xml");
-		switch_assert(fake.document);
+		fake.documents[DOC_FIXTURE] = reprise_test_read_file("../fixtures/kazoo.conf.xml");
+		switch_assert(fake.documents[DOC_FIXTURE]);
+		/* what the two ecallmgr nodes of the soak served: each its own node
+		 * name and build time, in a document of the same length */
+		fake.documents[DOC_OTHER_NODE] = document_with(fake.documents[DOC_FIXTURE], "node=\"ecallmgr@ecallmgr.example.com\"",
+													   "node=\"ecallmgr@ecallmg2.example.com\"");
+		fake.documents[DOC_OTHER_NODE] = document_with(fake.documents[DOC_OTHER_NODE], "timestamp=\"1788295114\"", "timestamp=\"1788301977\"");
+		fake.documents[DOC_VARIABLE] = document_with(fake.documents[DOC_OTHER_NODE], "<variable name=\"origination_nested_vars\" value=\"true\"/>",
+													 "<variable name=\"origination_nested_vars\" value=\"false\"/>");
+		fake.documents[DOC_EVENT] = document_with(fake.documents[DOC_OTHER_NODE], "<param name=\"amqp-exchange\" value=\"cdr\"/>",
+												  "<param name=\"amqp-exchange\" value=\"cdr2\"/>");
+		fake.documents[DOC_FETCH] = document_with(fake.documents[DOC_OTHER_NODE], "<fetch-handlers><profile ", "<fetch-handlers><profile note=\"x\" ");
+		fake.documents[DOC_CONNECTION] = document_with(fake.documents[DOC_OTHER_NODE], "<param name=\"hostname\" value=\"rabbitmq.example.com\"/>",
+													   "<param name=\"hostname\" value=\"rabbitmq2.example.com\"/>");
+		fake.documents[DOC_UNUSED] = document_with(fake.documents[DOC_OTHER_NODE], "<caches/>",
+												   "<caches><cache name=\"new\"><entry key=\"k\" type=\"string\" value=\"v\"/></cache></caches>");
 		switch_log_bind_logger(transport_log, SWITCH_LOG_DEBUG, SWITCH_FALSE);
 	}
 }
@@ -582,6 +631,106 @@ FST_TEST_BEGIN(returned_after_a_late_reply_is_not_waited_on)
 	fst_check_int_equals(reprise_globals.config_unanswered, 1);
 	fst_check_int_equals(reprise_globals.reconnects, 0);
 	fst_check_int_equals(fake.late_returns, 1);
+}
+FST_TEST_END()
+
+/* The same document fetched twice restarts nothing and counts as no
+ * change. */
+FST_TEST_BEGIN(same_document_twice_restarts_nothing)
+{
+	const fake_step_t script[] = {{FAKE_ANSWER, 0, DOC_FIXTURE}, {FAKE_ANSWER, 0, DOC_FIXTURE}, {FAKE_ANSWER, 0, DOC_FIXTURE}};
+
+	transport_run(script, 3, 1000, 50);
+	fst_check(wait_until(configured, 3000));
+	fst_check(refetched());
+	fst_check(refetched());
+	transport_stop();
+	fst_check_int_equals(fake.requests, 3);
+	fst_check_int_equals(reprise_globals.config_fetches, 3);
+	fst_check_int_equals(reprise_globals.config_changes, 0);
+	fst_check_int_equals(workers_starts, 1);
+	fst_check_int_equals(workers_restarts, 0);
+	fst_check_int_equals(variables_applied, 1);
+}
+FST_TEST_END()
+
+/* The soak's case: two ecallmgr nodes, each serving the same configuration
+ * under its own node name and build time, so the bytes differ at the same
+ * length and whichever node answers a refetch decides them. Neither
+ * attribute is anything the module uses: no change, no restart, however
+ * the answers alternate. */
+FST_TEST_BEGIN(another_nodes_copy_restarts_nothing)
+{
+	const fake_step_t script[] = {{FAKE_ANSWER, 0, DOC_FIXTURE}, {FAKE_ANSWER, 0, DOC_OTHER_NODE},
+								  {FAKE_ANSWER, 0, DOC_FIXTURE}, {FAKE_ANSWER, 0, DOC_OTHER_NODE}};
+
+	fst_requires(strlen(fake.documents[DOC_FIXTURE]) == strlen(fake.documents[DOC_OTHER_NODE]));
+	fst_requires(strcmp(fake.documents[DOC_FIXTURE], fake.documents[DOC_OTHER_NODE]) != 0);
+
+	transport_run(script, 4, 1000, 50);
+	fst_check(wait_until(configured, 3000));
+	fst_check(refetched());
+	fst_check(refetched());
+	fst_check(refetched());
+	transport_stop();
+	fst_check_int_equals(reprise_globals.config_fetches, 4);
+	fst_check_int_equals(reprise_globals.config_changes, 0);
+	fst_check_int_equals(workers_starts, 1);
+	fst_check_int_equals(workers_restarts, 0);
+	fst_check_int_equals(variables_applied, 1);
+}
+FST_TEST_END()
+
+/* A part of the document nothing is built from (here <caches>) restarts
+ * nothing either; a changed variable is applied, with no restart. */
+FST_TEST_BEGIN(unused_part_and_variables_restart_nothing)
+{
+	const fake_step_t script[] = {{FAKE_ANSWER, 0, DOC_FIXTURE}, {FAKE_ANSWER, 0, DOC_UNUSED}, {FAKE_ANSWER, 0, DOC_VARIABLE}};
+
+	transport_run(script, 3, 1000, 50);
+	fst_check(wait_until(configured, 3000));
+	fst_check(refetched());
+	fst_check_int_equals(reprise_globals.config_changes, 0);
+	fst_check_int_equals(variables_applied, 1);
+	fst_check(refetched());
+	transport_stop();
+	fst_check_int_equals(reprise_globals.config_changes, 1);
+	fst_check_int_equals(variables_applied, 2);
+	fst_check_int_equals(workers_restarts, 0);
+}
+FST_TEST_END()
+
+/* A real change restarts what the changed part feeds, and is told which
+ * part that was: an event profile is no business of the workers', a
+ * connection is everyone's. Each document here also carries the other
+ * node's name and build time, which add nothing to the parts. */
+FST_TEST_BEGIN(changed_part_restarts_what_it_feeds)
+{
+	const struct {
+		fake_doc_t doc;
+		uint32_t changed;
+	} cases[] = {{DOC_EVENT, REPRISE_CONF_EVENTS}, {DOC_FETCH, REPRISE_CONF_FETCH}, {DOC_CONNECTION, REPRISE_CONF_CONNECTIONS}};
+	size_t i;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		const fake_step_t script[] = {{FAKE_ANSWER, 0, DOC_FIXTURE}, {FAKE_ANSWER, 0, cases[i].doc}, {FAKE_ANSWER, 0, cases[i].doc}};
+
+		transport_run(script, 3, 1000, 50);
+		fst_check(wait_until(configured, 3000));
+		fst_check(refetched());
+		fst_check_int_equals(reprise_globals.config_changes, 1);
+		fst_check_int_equals(workers_restarts, 1);
+		fst_check_int_equals(restart_changed, cases[i].changed);
+		/* and the changed document, once in service, is the one compared with */
+		fst_check(refetched());
+		transport_stop();
+		fst_check_int_equals(reprise_globals.config_changes, 1);
+		fst_check_int_equals(workers_restarts, 1);
+		fst_check_int_equals(variables_applied, 1);
+	}
+	fst_check(!(REPRISE_CONF_EVENTS & REPRISE_CONF_FOR_WORKERS));
+	fst_check(!(REPRISE_CONF_FETCH & (REPRISE_CONF_FOR_WORKERS | REPRISE_CONF_FOR_EVENTS)));
+	fst_check(REPRISE_CONF_CONNECTIONS & REPRISE_CONF_FOR_WORKERS & REPRISE_CONF_FOR_EVENTS);
 }
 FST_TEST_END()
 

@@ -496,25 +496,62 @@ void reprise_workers_stop(void)
 	}
 }
 
-/* a changed kazoo.conf: everything built from the old snapshot goes and
- * comes back from the new one. Fetches in flight give up (their reply
- * queue is about to vanish anyway), events fired during the switch-over
- * are not published, the advertise pauses well inside kz_nodes' expiry,
- * and commands ecallmgr publishes while the commands queue is being
- * re-declared are unroutable (it retries on timeout). The only other
- * user of the publisher is the fetch handler, and reprise_fetch_stop's
- * unbind returns only once every handler in flight has left (the core
- * holds its binding rwlock across the search function), so the
- * publisher can go once that returns; the swap is under the mutex for
- * the CLI's sake. */
-void reprise_workers_restart(void)
+/* The event bindings and their streams, rebuilt from the current
+ * document. The streams have their own publishers and need nothing from
+ * the workers, so they come back at once: the switch's events go unseen
+ * only between the unbind and the bind, and what was queued before it is
+ * published first (reprise_events_stop). The config is pinned, not held
+ * under the global mutex: binding waits for the switch's event threads,
+ * and a handler of ours may be waiting for that mutex. */
+static void events_restart(void)
+{
+	reprise_config_t *config;
+
+	reprise_events_stop();
+	if ((config = reprise_config_hold())) {
+		reprise_events_start(config);
+		reprise_config_release(config);
+	}
+	reprise_globals.event_restarts++;
+}
+
+/* A changed kazoo.conf: what was built from a changed part goes and comes
+ * back from the new document; the rest keeps running. Changed
+ * connections or amqp profiles restart the workers, and with them the
+ * publisher and the fetch binding: fetches in flight give up (their
+ * reply queue is about to vanish anyway), the advertise pauses well
+ * inside kz_nodes' expiry, and commands ecallmgr publishes while the
+ * commands queue is being re-declared are unroutable (it retries on
+ * timeout). The only other user of the publisher is the fetch handler,
+ * and reprise_fetch_stop's unbind returns only once every handler in
+ * flight has left (the core holds its binding rwlock across the search
+ * function), so the publisher can go once that returns; the swap is
+ * under the mutex for the CLI's sake. */
+void reprise_workers_restart(uint32_t changed)
 {
 	reprise_publisher_t *pub;
+	char parts[128];
+
+	reprise_config_parts_str(changed, parts, sizeof(parts));
+	if (changed & REPRISE_CONF_FOR_EVENTS) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "kazoo.conf changed (%s): restarting the event streams\n", parts);
+		events_restart();
+	}
+	if (!(changed & REPRISE_CONF_FOR_WORKERS)) {
+		if (changed & REPRISE_CONF_FETCH) {
+			reprise_config_t *config = reprise_config_hold();
+
+			if (config) {
+				reprise_fetch_rebind(config);
+				reprise_config_release(config);
+			}
+		}
+		return;
+	}
 
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
-					  "kazoo.conf changed: restarting workers, publisher, fetch and event streams\n");
+					  "kazoo.conf changed (%s): restarting workers, publisher and fetch\n", parts);
 	reprise_fetch_stop();
-	reprise_events_stop();
 	reprise_workers_stop();
 	switch_mutex_lock(reprise_globals.mutex);
 	pub = reprise_globals.publisher;
@@ -522,7 +559,7 @@ void reprise_workers_restart(void)
 	switch_mutex_unlock(reprise_globals.mutex);
 	reprise_publisher_destroy(&pub);
 	reprise_globals.worker_restarts++;
-	reprise_workers_start();
+	reprise_workers_start(); /* the event streams are running: its start of them does nothing */
 }
 
 /* For Emacs:

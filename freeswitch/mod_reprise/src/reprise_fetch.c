@@ -34,6 +34,7 @@ static struct {
 	reprise_pending_t *pending;
 	switch_xml_binding_t *binding;
 	uint32_t generation; /* bumped by reprise_fetch_stop: waiters of an older one give up */
+	uint32_t sections;   /* what the binding covers */
 	uint64_t requests, replies, timeouts, unmatched, failures, republished;
 } fetch;
 
@@ -395,10 +396,29 @@ void reprise_fetch_dispatch(reprise_worker_t *worker, amqp_envelope_t *envelope)
 	}
 }
 
-void reprise_fetch_start(reprise_config_t *config)
+/* the switch sections the fetch profiles cover */
+static uint32_t fetch_sections(reprise_config_t *config, int warn)
 {
 	reprise_fetch_profile_t *p;
 	uint32_t sections = 0;
+
+	for (p = config->fetch_profiles; p; p = p->next) {
+		switch_xml_section_t s = switch_xml_parse_section_string(p->fetch_section);
+		if (!s) {
+			if (warn) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "fetch profile %s: unknown section %s\n",
+								  p->name, p->fetch_section);
+			}
+			continue;
+		}
+		sections |= (uint32_t) s;
+	}
+	return sections;
+}
+
+void reprise_fetch_start(reprise_config_t *config)
+{
+	uint32_t sections;
 
 	if (!fetch.mutex) {
 		switch_mutex_init(&fetch.mutex, SWITCH_MUTEX_NESTED, reprise_globals.pool);
@@ -406,16 +426,8 @@ void reprise_fetch_start(reprise_config_t *config)
 	}
 	if (fetch.binding) return; /* bound once; the handler reads the live config */
 
-	for (p = config->fetch_profiles; p; p = p->next) {
-		switch_xml_section_t s = switch_xml_parse_section_string(p->fetch_section);
-		if (!s) {
-			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "fetch profile %s: unknown section %s\n",
-							  p->name, p->fetch_section);
-			continue;
-		}
-		sections |= (uint32_t) s;
-	}
-	if (!sections) return;
+	if (!(sections = fetch_sections(config, 1))) return;
+	fetch.sections = sections;
 
 	if (switch_xml_bind_search_function_ret(fetch_handler, (switch_xml_section_t) sections, NULL, &fetch.binding) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "failed to bind the XML fetch handler\n");
@@ -441,6 +453,22 @@ void reprise_fetch_stop(void)
 		switch_xml_unbind_search_function(&fetch.binding);
 		fetch.binding = NULL;
 	}
+}
+
+/* The handler takes the current document on every fetch, so changed fetch
+ * profiles are in use from the next one. Only the binding is fixed: it
+ * names the sections, and is made again when they changed. Fetches
+ * waiting on the old binding give up, as on any reprise_fetch_stop. */
+void reprise_fetch_rebind(reprise_config_t *config)
+{
+	uint32_t sections = fetch_sections(config, 0);
+
+	if (fetch.binding ? sections == fetch.sections : !sections) return;
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+					  "kazoo.conf changed the fetch sections (0x%x -> 0x%x): binding the XML fetch handler again\n",
+					  fetch.binding ? (unsigned) fetch.sections : 0, (unsigned) sections);
+	reprise_fetch_stop();
+	reprise_fetch_start(config);
 }
 
 int reprise_fetch_waiting(void)
