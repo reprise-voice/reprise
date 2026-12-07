@@ -15,11 +15,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # The reprise-voice fork of Kamailio; REPRISE_GIT_BASE
 # points it at a mirror (see make/repos.mk). KAMAILIO_REF: the tip of the
-# reprise/6.1.6 branch as of 2026-12-03 (a commit, a tag or a branch all work:
+# reprise/6.1.6 branch as of 2026-12-07 (a commit, a tag or a branch all work:
 # it is fetched by name).
 ARG REPRISE_GIT_BASE=https://github.com/reprise-voice
 ARG KAMAILIO_REPO=${REPRISE_GIT_BASE}/kamailio
-ARG KAMAILIO_REF=1012a1cff6dca42df912ca49500f11b204b98db2
+ARG KAMAILIO_REF=67e78f03d2c8654244ec21b2d9d9a2044c89b05e
 RUN git init -q /src \
     && git -C /src fetch -q --depth 1 ${KAMAILIO_REPO} ${KAMAILIO_REF} \
     && git -C /src checkout -q FETCH_HEAD \
