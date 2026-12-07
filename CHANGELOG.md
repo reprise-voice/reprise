@@ -21,6 +21,20 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Fixed
 
+- Kamailio's memory no longer grows with every presence NOTIFY. db_kazoo,
+  the SQLite driver for Kamailio's local database, left each query's
+  statement on the connection until its result was freed, and the presence
+  notifier makes its next database call before freeing its results, so the
+  statement was never finalized. Every NOTIFY left one behind, about 12 kB
+  that only a restart freed and that no Kamailio memory statistic showed.
+  At 10 NOTIFYs a second, an office full of BLF keys, that is about 430 MB
+  an hour, which would use up the load lab SBC's 6.6 GB in about 15 hours;
+  the kernel then kills the notifier, and Kamailio stops and drops every
+  call through it. `db_kazoo:cmd` counts the open statements and now reads 0
+  between operations. A query after a failed one on the same connection no
+  longer fails either: the failed statement's parameters were left counted
+  and bound into the next one. The image pins the fork commit that has the
+  fixes (reprise-voice/kamailio#7).
 - After a broker restart a node consumes again as soon as its connection
   is back, instead of 30 s after the broker went away. A broker that
   shuts down closes each connection, and every channel on it ends with
