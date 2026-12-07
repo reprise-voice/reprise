@@ -124,6 +124,7 @@
 -include("listener_types.hrl").
 
 -define(SERVER_RETRY_PERIOD, 30 * ?MILLISECONDS_IN_SECOND).
+-define(RETRY, {?MODULE, 'retry'}).
 -define(TIMEOUT_RETRY_CONN, 5 * ?MILLISECONDS_IN_SECOND).
 %% gen_server:call/2's own default, written out
 -define(CALL_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
@@ -158,6 +159,7 @@
                ,self = self() :: pid()
                ,consumer_key = kz_amqp_channel:consumer_pid()
                ,consumer_tags = [] :: kz_term:binaries()
+               ,retry_ref :: kz_term:api_reference() % the timer of the next attempt on the channel held now
                ,handle_event_mfa = 'undefined' :: mfa() | 'undefined'
                ,auto_ack = 'false' :: boolean()
                }).
@@ -766,31 +768,36 @@ maybe_remove_binding(_BP, _B, _P, _Q) -> 'true'.
 %% @end
 %%------------------------------------------------------------------------------
 -spec handle_info(any(), state()) -> kz_types:handle_info_ret().
-handle_info('retry', State) ->
-    {'noreply', handle_amqp_channel_available(State, 'true')};
+handle_info({'timeout', Ref, ?RETRY}, #state{retry_ref=Ref}=State) ->
+    %% The channel is the one the last attempt was made on, and what the
+    %% listener got as far as consuming on it is consumed still. A consumer
+    %% under a tag the listener named (`consumer_tag' in its consume
+    %% options) is let go of first: the tag is good for one consumer on a
+    %% channel, and a broker may close more than the channel over a second.
+    %% The others are left alone. Cancelling the last consumer of a queue
+    %% deletes one that is auto-delete, as queues are unless they say
+    %% otherwise, and its bindings with it.
+    State1 = release_named_consumers(State#state{retry_ref='undefined'}),
+    {'noreply', handle_amqp_channel_available(State1, 'true')};
+handle_info({'timeout', _Ref, ?RETRY}, State) ->
+    %% For an attempt on a channel that was lost or replaced since: the
+    %% listener was set up again from there, or will be.
+    lager:debug("ignoring a retry for a channel that is not the one held now"),
+    {'noreply', State};
 handle_info({'kz_amqp_assignment', {'new_channel', Reconnected, Channel}}, State) ->
     lager:debug("acquired channel"),
     _ = kz_amqp_channel:consumer_channel(Channel),
-    {'noreply', handle_amqp_channel_available(State#state{live_queues=[]}, Reconnected)};
-handle_info({'kz_amqp_assignment', 'lost_channel'}
-           ,#state{bindings=ExistingBindings
-                  ,params=Params
-                  }=State
-           ) ->
+    State1 = forget_retry(State),
+    {'noreply', handle_amqp_channel_available(State1#state{live_queues=[]}, Reconnected)};
+handle_info({'kz_amqp_assignment', 'lost_channel'}, State) ->
     lager:debug("lost channel assignment"),
     kz_amqp_channel:remove_consumer_channel(),
     gen_server:cast(self(), {?MODULE, {'is_consuming', 'false'}}),
-    %% if there's an error before the start consume
-    %% we can potentially have initial Params
-    %% set to empty array and therefore loose the bindings
-    ParamBindings = props:get_value('bindings', Params, []),
-    NewParams = lists:usort(ParamBindings ++ ExistingBindings),
-    {'noreply', State#state{is_consuming='false'
-                           ,consumer_tags=[]
-                           ,bindings=[]
-                           ,live_queues=[]
-                           ,params=props:set_value('bindings', NewParams, Params)
-                           }};
+    State1 = bind_again_on_start(forget_retry(State)),
+    {'noreply', State1#state{is_consuming='false'
+                            ,consumer_tags=[]
+                            ,live_queues=[]
+                            }};
 handle_info({#'basic.deliver'{}=BD
             ,#amqp_msg{props=#'P_basic'{content_type=CT
                                        ,content_encoding=CE
@@ -847,10 +854,17 @@ handle_info(#'basic.consume_ok'{consumer_tag=CTag}
                            }};
 handle_info(#'basic.cancel_ok'{consumer_tag=CTag}, #state{consumer_tags=CTags}=State) ->
     lager:debug("recv a basic.cancel_ok for tag ~s", [CTag]),
-    gen_server:cast(self(), {?MODULE, {'is_consuming', 'false'}}),
-    {'noreply', State#state{is_consuming='false'
-                           ,consumer_tags=lists:delete(CTag, CTags)
-                           }};
+    %% A listener with several queues that stops consuming one of them is
+    %% still consuming: it is not until the last consumer has gone.
+    case lists:delete(CTag, CTags) of
+        [] ->
+            gen_server:cast(self(), {?MODULE, {'is_consuming', 'false'}}),
+            {'noreply', State#state{is_consuming='false'
+                                   ,consumer_tags=[]
+                                   }};
+        Consuming ->
+            {'noreply', State#state{consumer_tags=Consuming}}
+    end;
 handle_info(#'basic.ack'{}=Ack, #state{}=State) ->
     lager:debug("recv a basic.ack ~p", [Ack]),
     handle_confirm(Ack, State);
@@ -1095,7 +1109,7 @@ distribute_event(JObj, {_ , #'P_basic'{headers='undefined'}}=BasicDeliver, State
         CallbackData -> distribute_event(CallbackData, JObj, BasicDeliver, State)
     end;
 distribute_event(JObj, {Deliver,Basic}=BasicDeliver, State) ->
-    case kz_amqp_basic:header_value(Basic, ?KEY_DELIVER_TO_PID) of
+    case deliver_to_pid(Basic, State) of
         'undefined' ->
             case callback_handle_event(JObj, BasicDeliver, State) of
                 'ignore' -> {'noreply', State};
@@ -1114,6 +1128,18 @@ distribute_event(JObj, {Deliver,Basic}=BasicDeliver, State) ->
             lager:debug("delivering ~s/~s ~s/~s to pid ~s", [Exchange, RK, Category, Event, Pid]),
             kz_term:to_pid(Pid) ! {'kapi', Msg},
             {'noreply', State}
+    end.
+
+%% The process a message names as its recipient, which is a process of
+%% the node whose queue the message was sent to. A listener that takes
+%% messages sent to another node's queue is started with `deliver_to_pid'
+%% false and finds the recipient itself, in its `handle_event': the process
+%% of that number on this node is some other process.
+-spec deliver_to_pid(amqp_basic(), state()) -> kz_term:api_ne_binary().
+deliver_to_pid(Basic, #state{params=Params}) ->
+    case props:get_value('deliver_to_pid', Params, 'true') of
+        'false' -> 'undefined';
+        _True -> kz_amqp_basic:header_value(Basic, ?KEY_DELIVER_TO_PID)
     end.
 
 -spec distribute_event(callback_data(), kz_json:object(), deliver(), state()) -> {'noreply', state()}.
@@ -1796,11 +1822,81 @@ handle_amqp_channel_available(#state{params=Params}=State, Reconnected) ->
             handle_amqp_errored(State)
     end.
 
--spec maybe_retry(boolean()) -> reference() | 'ok'.
+%% Cancels a consumer, and takes the broker's answer out of the mailbox:
+%% read after the queue had been consumed again, it would be taken for the
+%% end of the new consumer where that has the same tag.
+-spec cancel_consumer(binary()) -> 'ok'.
+cancel_consumer(CTag) ->
+    _ = (catch kz_amqp_util:basic_cancel(CTag)),
+    receive
+        #'basic.cancel_ok'{consumer_tag=CTag} -> 'ok'
+    after ?MILLISECONDS_IN_SECOND ->
+            lager:debug("no basic.cancel_ok for tag ~s", [CTag])
+    end.
+
+%% The listener's queue is to be made again, so the bindings it had go
+%% back to the ones it starts with: kept as existing, they would be passed
+%% over on a queue that has none of them.
+%%
+%% if there's an error before the start consume
+%% we can potentially have initial Params
+%% set to empty array and therefore loose the bindings
+-spec bind_again_on_start(state()) -> state().
+bind_again_on_start(#state{bindings=ExistingBindings, params=Params}=State) ->
+    ParamBindings = props:get_value('bindings', Params, []),
+    NewParams = lists:usort(ParamBindings ++ ExistingBindings),
+    State#state{bindings=[]
+               ,params=props:set_value('bindings', NewParams, Params)
+               }.
+
+%% Before another attempt on the channel held now: the consumers under a
+%% tag the listener named are cancelled, its own queue's and each other
+%% queue's, so that the attempt can consume those queues under the same
+%% tags. An other queue let go of is no longer live, and is set up again.
+-spec release_named_consumers(state()) -> state().
+release_named_consumers(#state{params=Params, other_queues=OtherQueues}=State) ->
+    State1 = case release_named_consumer(Params, State) of
+                 {'true', Released} -> bind_again_on_start(Released);
+                 {'false', Kept} -> Kept
+             end,
+    lists:foldl(fun release_other_queue/2, State1, OtherQueues).
+
+-spec release_other_queue(other_queue(), state()) -> state().
+release_other_queue({Queue, {_Bindings, QueueProps}}, State) ->
+    case release_named_consumer(QueueProps, State) of
+        {'true', #state{live_queues=LiveQueues}=Released} ->
+            Released#state{live_queues=lists:delete(Queue, LiveQueues)};
+        {'false', Kept} -> Kept
+    end.
+
+-spec release_named_consumer(kz_term:proplist(), state()) -> {boolean(), state()}.
+release_named_consumer(Props, #state{consumer_tags=CTags}=State) ->
+    CTag = props:get_value('consumer_tag', props:get_value('consume_options', Props, [])),
+    case is_binary(CTag)
+        andalso lists:member(CTag, CTags)
+    of
+        'true' ->
+            lager:debug("cancelling consumer ~s to consume under that tag again", [CTag]),
+            cancel_consumer(CTag),
+            {'true', State#state{consumer_tags=lists:delete(CTag, CTags)}};
+        'false' ->
+            {'false', State}
+    end.
+
+%% The timer's reference comes back in the message, so a retry is known
+%% for the one that was asked for last: a timer that fired before it could
+%% be cancelled leaves a message that is not.
+-spec maybe_retry(boolean()) -> kz_term:api_reference().
 maybe_retry('true') ->
-    erlang:send_after(?SERVER_RETRY_PERIOD, self(), 'retry');
+    erlang:start_timer(?SERVER_RETRY_PERIOD, self(), ?RETRY);
 maybe_retry('false') ->
-    'ok'.
+    'undefined'.
+
+-spec forget_retry(state()) -> state().
+forget_retry(#state{retry_ref='undefined'}=State) -> State;
+forget_retry(#state{retry_ref=Ref}=State) ->
+    _ = erlang:cancel_timer(Ref),
+    State#state{retry_ref='undefined'}.
 
 log_channel_status('true') ->
     lager:debug("channel restarted, let's re-connect");
@@ -1900,8 +1996,10 @@ handle_amqp_started(#state{params=Params
 
 -spec handle_amqp_errored(state()) -> state().
 handle_amqp_errored(State) ->
-    _ = maybe_retry(kz_amqp_channel:is_consumer_channel_valid()),
-    State#state{is_consuming='false'}.
+    State1 = forget_retry(State),
+    State1#state{is_consuming='false'
+                ,retry_ref=maybe_retry(kz_amqp_channel:is_consumer_channel_valid())
+                }.
 
 -spec maybe_server_confirms(boolean()) -> 'ok'.
 maybe_server_confirms('true') ->

@@ -23,6 +23,9 @@
 -define(CHILDREN, [?SUPER('ecallmgr_call_control_sup')
                   ,?SUPER('ecallmgr_call_control_listener_sup')
                   ,?WORKER('ecallmgr_call_control_manager')
+                   %% not started again if it gives up, so that a handover
+                   %% listener that cannot run costs the node's calls nothing
+                  ,?SUPER_TYPE('ecallmgr_handover_sup', 'transient')
                   ]).
 
 %%==============================================================================

@@ -58,6 +58,9 @@
 -export([other_legs/1
         ,update_node/2
         ,control_procs/1
+        ,drain_info/1
+        ,drain_infos/1
+        ,handover/1
         ]).
 -export([fs_nodeup/2]).
 -export([fs_nodedown/2]).
@@ -88,6 +91,28 @@
 -define(KEEP_ALIVE, 2 * ?MILLISECONDS_IN_SECOND).
 %% gen_server:call/2's own default, written out
 -define(CALL_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
+%% How long a call that is being handed to another node waits for one to
+%% take it, and how long the process started there waits to be given it.
+-define(HANDOVER_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
+%% How long the process that gave a call to another waits to hear that it
+%% was taken, reading nothing else, before it keeps the call. An answer
+%% takes as long as two messages through the broker.
+-define(HANDOVER_TAKEN_TIMEOUT, 3 * ?MILLISECONDS_IN_SECOND).
+%% How long after it took a call a process asks the media server whether
+%% the one it took it from kept it: once that one has given up waiting and
+%% has had time to write that on the channel.
+-define(HANDOVER_KEPT_AFTER, ?HANDOVER_TAKEN_TIMEOUT + 2 * ?MILLISECONDS_IN_SECOND).
+%% How long after it kept a call a process names itself on the call's
+%% channel a second time. A process that was given the call under an offer
+%% since given up on may have had it late, and named itself after this one
+%% did: it can do that for as long as it waits for the call
+%% (?HANDOVER_TIMEOUT), which began before the process that offered it
+%% waited to hear of it (?HANDOVER_TAKEN_TIMEOUT), so no later than the
+%% difference of the two after that offer was given up. A process that has
+%% the call got it after that, and this is longer. A process that took a
+%% call names itself again when it has asked whether the call was kept,
+%% ?HANDOVER_KEPT_AFTER after it took it, which is as long.
+-define(HANDOVER_NAME_AGAIN, ?HANDOVER_TIMEOUT).
 
 -type insert_at_options() :: 'now' | 'head' | 'tail' | 'flush' | 'interrupt'.
 
@@ -110,10 +135,41 @@
                ,node_down_tref :: kz_term:api_reference()
                ,current_cmd_uuid :: kz_term:api_binary()
                ,event_uuids = [] :: kz_term:ne_binaries()
+               ,handover :: handover()
+               ,aliases = [] :: ecallmgr_handover:aliases()
+               ,ran = #{} :: ecallmgr_handover:remembered()
+               ,took :: kz_term:api_ne_binary()
+               ,kept = [] :: kz_term:ne_binaries()
                }).
 -type state() :: #state{}.
 
+%% Where the call is in being handed to another node (`ecallmgr_handover'):
+%% not at all, offered and waiting for a node to take it, or moved to the
+%% process at this address, which this one now only forwards to.
+%%
+%% `aliases' are the addresses the call was controlled at before this
+%% process took it, on the nodes that handed it over, `ran' the commands
+%% run since there was another process that could be sent them too, and
+%% `took' the offer this process took the call under, and `kept' the last
+%% offers it gave the call away under and kept it from, the latest first.
+-type handover() :: 'undefined' |
+                    {'offered', kz_term:ne_binary(), reference()} |
+                    {'moved', kz_term:ne_binary()}.
+
 -type error() :: map().
+
+%% What a node that is draining its calls reports about one still in its
+%% control: the application the media server is running for it, if any, and
+%% how many commands wait behind that.
+-type drain_info() :: #{call_id := kz_term:api_ne_binary()
+                       ,node := atom()
+                       ,current_app := kz_term:api_ne_binary()
+                       ,queued := non_neg_integer()
+                       ,is_call_up := boolean()
+                       ,elapsed_s := non_neg_integer()
+                       ,handover := 'undefined' | 'offered' | 'moved'
+                       }.
+-export_type([drain_info/0]).
 
 
 %%%=============================================================================
@@ -135,6 +191,35 @@ stop(Srv) ->
 -spec callid(pid()) -> kz_term:ne_binary().
 callid(Srv) ->
     gen_server:call(Srv, 'callid', ?MILLISECONDS_IN_SECOND).
+
+-spec drain_info(pid()) -> drain_info().
+drain_info(Srv) ->
+    gen_server:call(Srv, 'drain_info', ?MILLISECONDS_IN_SECOND).
+
+%% The same of many processes at once, in the order given, and `unknown' for
+%% each that did not say within the second they all have: asked one after
+%% the other, a hundred processes that are busy would take a hundred
+%% seconds to not answer.
+-spec drain_infos(kz_term:pids()) -> [drain_info() | 'unknown'].
+drain_infos(Pids) ->
+    Deadline = erlang:monotonic_time('millisecond') + ?MILLISECONDS_IN_SECOND,
+    Requests = [gen_server:send_request(Pid, 'drain_info') || Pid <- Pids],
+    [drain_info_response(Request, Deadline) || Request <- Requests].
+
+-spec drain_info_response(gen_server:request_id(), integer()) -> drain_info() | 'unknown'.
+drain_info_response(Request, Deadline) ->
+    try gen_server:receive_response(Request, {'abs', Deadline}) of
+        {'reply', #{}=Info} -> Info;
+        _Other -> 'unknown'
+    catch
+        _E:_R -> 'unknown'
+    end.
+
+%% Asks the process to offer its call to another node. It says nothing
+%% back: `drain_info/1' tells how far the call has got.
+-spec handover(pid()) -> 'ok'.
+handover(Srv) ->
+    gen_server:cast(Srv, 'handover').
 
 -spec node(pid()) -> kz_term:ne_binary().
 node(Srv) ->
@@ -188,6 +273,25 @@ fs_nodedown(Srv, Node) ->
 init(_) -> {'ok', #state{}}.
 
 -spec init_control(pid() , map()) -> 'ok'.
+init_control(Pid, #{handover := Offer
+                   ,node := Node
+                   ,call_id := CallId
+                   ,control_q := ControlQ
+                   ,channel := Channel
+                   }) ->
+    proc_lib:init_ack(Pid, {'ok', self()}),
+    kz_amqp_channel:consumer_channel(Channel),
+    bind(Node, CallId),
+    %% From here the call's events and the commands sent to where it has
+    %% been controlled collect in this process's mailbox, and are handled
+    %% once the call is its own.
+    case ecallmgr_handover_listener:answer_for(ecallmgr_handover:aliases(Offer)) of
+        'ok' ->
+            ecallmgr_handover:publish_ready(Offer, kapi:encode_pid(ControlQ)),
+            await_commit(Offer, Node, ControlQ);
+        {'error', _Reason} ->
+            lager:info("not taking the call, its commands cannot be had here: ~p", [_Reason])
+    end;
 init_control(Pid, #{node := Node
                    ,call_id := CallId
                    ,callback := Fun
@@ -251,6 +355,172 @@ init_control(Pid, #{node := Node
     call_control_ready(State),
     gen_server:enter_loop(?MODULE, [], State).
 
+%% The process that controls the call goes on controlling it until it says
+%% otherwise, so nothing is run here before it has.
+-spec await_commit(kz_json:object(), atom(), kz_term:ne_binary()) -> 'ok'.
+await_commit(Offer, Node, ControlQ) ->
+    OfferId = ecallmgr_handover:offer_id(Offer),
+    receive
+        {'kapi', {{<<"callctl">>, _, _}, {'call_control', 'handover_commit'}, Commit}} ->
+            case ecallmgr_handover:offer_id(Commit) of
+                OfferId -> committed(Offer, Commit, Node, ControlQ);
+                _Other -> await_commit(Offer, Node, ControlQ)
+            end;
+        {'kapi', {{<<"callctl">>, _, _}, {'call_control', 'handover_abort'}, _Abort}} ->
+            lager:info("the call was not handed over after all")
+    after ?HANDOVER_TIMEOUT ->
+            lager:info("the call was not handed over in time")
+    end.
+
+-spec committed(kz_json:object(), kz_json:object(), atom(), kz_term:ne_binary()) -> 'ok'.
+committed(Offer, Commit, Node, ControlQ) ->
+    #{call_id := CommittedCallId
+     ,fetch_id := CommittedFetchId
+     ,command_q := Commands
+     ,current_app := CurrentApp
+     ,current_cmd := CurrentCmd
+     ,current_cmd_uuid := CurrentCmdUUID
+     ,event_uuids := EventUUIDs
+     ,msg_id := MsgId
+     ,other_legs := OtherLegs
+     ,controller_q := ControllerQ
+     ,initial_ccvs := CCVs
+     ,ran := Ran
+     } = ecallmgr_handover:snapshot(Commit),
+    CallId = committed_call_id(Node, ecallmgr_handover:call_id(Offer), CommittedCallId),
+    %% What the old process had when it let go: a call that is routed again
+    %% while it is on offer has another by then.
+    FetchId = case CommittedFetchId of
+                  'undefined' -> ecallmgr_handover:fetch_id(Offer);
+                  _ -> CommittedFetchId
+              end,
+    TRef = erlang:send_after(?SANITY_CHECK_PERIOD, self(), 'sanity_check'),
+    State = #state{node=Node
+                  ,call_id=CallId
+                  ,command_q=queue:from_list(Commands)
+                  ,current_app=CurrentApp
+                  ,current_cmd=CurrentCmd
+                  ,current_cmd_uuid=CurrentCmdUUID
+                  ,event_uuids=EventUUIDs
+                  ,msg_id=MsgId
+                  ,other_legs=OtherLegs
+                  ,start_time=kz_time:start_time()
+                  ,sanity_check_tref=TRef
+                  ,fetch_id=FetchId
+                  ,controller_q=ControllerQ
+                  ,control_q=ControlQ
+                  ,initial_ccvs=CCVs
+                  ,is_node_up='true'
+                  ,is_call_up='true'
+                  ,aliases=ecallmgr_handover:aliases(Offer)
+                  ,ran=ecallmgr_handover:remember(Ran, #{})
+                  ,took=ecallmgr_handover:offer_id(Offer)
+                  },
+    lager:info("took control of the call from ~s: ~s running, ~b command(s) waiting"
+              ,[kz_json:get_value(<<"Node">>, Commit), CurrentApp, length(Commands)]
+              ),
+    %% The applications commanding the call hold the same fetch id, so they
+    %% are not usurped, and are not told: the address they have still works.
+    _ = is_binary(FetchId)
+        andalso ecallmgr_usurp_monitor:register('usurp_control', CallId, FetchId),
+    %% The process the call came from runs nothing until it hears this, and
+    %% keeps the call if it does not.
+    ecallmgr_handover:publish_taken(Offer),
+    take_channels(State),
+    ask_whether_kept(State),
+    %% Nothing is running on the media server, so nothing will say when to
+    %% run what is waiting.
+    _ = CurrentCmdUUID =:= 'undefined'
+        andalso (self() ! {'forward_queue', CallId}),
+    gen_server:enter_loop(?MODULE, [], State).
+
+%% The call the old process had when it let go, which is not the one it
+%% offered if the channel was replaced meanwhile.
+-spec committed_call_id(atom(), kz_term:ne_binary(), kz_term:api_ne_binary()) -> kz_term:ne_binary().
+committed_call_id(_Node, CallId, 'undefined') -> CallId;
+committed_call_id(_Node, CallId, CallId) -> CallId;
+committed_call_id(Node, OfferedCallId, CallId) ->
+    unbind(Node, OfferedCallId),
+    bind(Node, CallId),
+    CallId.
+
+%% Has the media server name this node, and this process, on the call's
+%% channel, and this node on the channels it is bridged to: the media server
+%% copies these from one leg to the other at the next bridge. For the
+%% process that takes a call, and for one that keeps a call it had given
+%% away, which the process it gave it to may have named itself on.
+-spec take_channels(state()) -> 'ok'.
+take_channels(State) ->
+    take_channels(State, 'undefined').
+
+%% `Kept' are the offers a process that keeps its call gave it away under,
+%% which it leaves on the channel for the processes that took the call.
+-spec take_channels(state(), kz_term:ne_binaries() | 'undefined') -> 'ok'.
+take_channels(#state{node=Node
+                    ,call_id=CallId
+                    ,control_q=ControlQ
+                    ,other_legs=OtherLegs
+                    }
+             ,Kept
+             ) ->
+    Self = self(),
+    Address = kapi:encode_pid(ControlQ),
+    _ = kz_process:spawn(fun() ->
+                                 _ = case Kept of
+                                         [_|_] -> ecallmgr_handover:keep_control(Node, CallId, Address, Self, Kept);
+                                         _None -> ecallmgr_handover:take_control(Node, CallId, Address, Self)
+                                     end,
+                                 lists:foreach(fun(Leg) -> ecallmgr_handover:take_events(Node, Leg) end
+                                              ,ecallmgr_handover:legs(CallId, OtherLegs)
+                                              )
+                         end),
+    'ok'.
+
+%% A process that is given a call under an offer since given up on names
+%% itself on the call's channel as soon as it has the call, then reads that
+%% it is to let go, and leaves its name there. That can be after the
+%% process that kept the call named itself, and after the process that took
+%% the call when it was offered again did. By now it has happened if it was
+%% going to, so the process that has the call names itself once more, with
+%% the offers it kept the call from if it kept it. Not while the call
+%% is on offer, when the process that takes it may be naming itself: an
+%% offer is over in ?HANDOVER_TIMEOUT, one way or the other. And not once
+%% the call has moved.
+-spec name_again(state()) -> state().
+name_again(#state{handover='undefined', kept=Kept}=State) ->
+    lager:debug("naming this process on the call's channel again"),
+    take_channels(State, Kept),
+    State;
+name_again(#state{handover={'offered', _OfferId, _TRef}}=State) ->
+    _ = erlang:send_after(?MILLISECONDS_IN_SECOND, self(), 'handover_name_again'),
+    State;
+name_again(#state{handover={'moved', _To}}=State) ->
+    State.
+
+%% The process this call was taken from keeps it if it does not hear that
+%% it was taken, and says so in a message that can be lost as well. It
+%% also writes the offer on the call's channel, so the media server is
+%% asked, once, after the old process has had time to give up.
+%%
+%% A call that was not kept is this process's, which names itself on the
+%% channel a second time (`name_again/1'). Only then: a process that is to
+%% let go of its call and named itself first would leave its name there,
+%% after the process that has the call had named itself for the last time.
+-spec ask_whether_kept(state()) -> 'ok'.
+ask_whether_kept(#state{node=Node
+                       ,call_id=CallId
+                       ,took=OfferId
+                       }) ->
+    Self = self(),
+    _ = kz_process:spawn(fun() ->
+                                 timer:sleep(?HANDOVER_KEPT_AFTER),
+                                 Self ! case ecallmgr_handover:was_kept(Node, CallId, OfferId) of
+                                            'true' -> {'handover_kept', OfferId};
+                                            'false' -> 'handover_name_again'
+                                        end
+                         end),
+    'ok'.
+
 %%------------------------------------------------------------------------------
 %% @doc Handling call messages.
 %% @end
@@ -264,6 +534,23 @@ handle_call('callid', _From, #state{call_id=CallId}=State) ->
     {'reply', CallId, State};
 handle_call('other_legs', _From, #state{other_legs=Legs}=State) ->
     {'reply', Legs, State};
+handle_call('drain_info', _From, #state{node=Node
+                                       ,call_id=CallId
+                                       ,command_q=CommandQ
+                                       ,current_app=CurrentApp
+                                       ,start_time=StartTime
+                                       ,is_call_up=IsCallUp
+                                       ,handover=Handover
+                                       }=State) ->
+    Info = #{call_id => CallId
+            ,node => Node
+            ,current_app => CurrentApp
+            ,queued => queue:len(CommandQ)
+            ,is_call_up => IsCallUp
+            ,elapsed_s => kz_time:elapsed_s(StartTime)
+            ,handover => handover_state(Handover)
+            },
+    {'reply', Info, State};
 handle_call(_Request, _From, State) ->
     {'reply', {'error', 'not_implemented'}, State}.
 
@@ -281,7 +568,30 @@ handle_cast({'update_node', Node}, #state{node=OldNode}=State) ->
     lager:debug("channel has moved from ~s to ~s", [OldNode, Node]),
     {'noreply', State#state{node=Node}};
 handle_cast({'dialplan', JObj}, State) ->
+    handle_cast({'dialplan', JObj, 'undefined'}, State);
+handle_cast({'dialplan', JObj, Key}, #state{handover={'moved', To}}=State) ->
+    ecallmgr_handover:publish_command(To, forwarded_key(Key, JObj), JObj),
+    {'noreply', State};
+handle_cast({'dialplan', JObj, 'undefined'}, State) ->
     {'noreply', handle_dialplan(JObj, State)};
+handle_cast({'dialplan', JObj, Key}, #state{ran=Ran}=State) ->
+    case ecallmgr_handover:is_remembered(Key, Ran) of
+        'true' ->
+            lager:debug("command ~s was already run", [kz_api:msg_id(JObj)]),
+            {'noreply', State};
+        'false' ->
+            {'noreply', handle_dialplan(JObj, State#state{ran=ecallmgr_handover:remember(Key, Ran)})}
+    end;
+handle_cast('handover', #state{handover='undefined'
+                              ,is_call_up='true'
+                              ,is_node_up='true'
+                              ,control_q=ControlQ
+                              }=State) when is_binary(ControlQ) ->
+    {'noreply', offer(State)};
+handle_cast('handover', State) ->
+    {'noreply', State};
+handle_cast(_Msg, #state{handover={'moved', _To}}=State) ->
+    {'noreply', State};
 handle_cast({'fs_nodedown', Node}, #state{node=Node
                                          ,is_node_up='true'
                                          }=State) ->
@@ -312,18 +622,62 @@ handle_cast(_, State) ->
 %% @end
 %%------------------------------------------------------------------------------
 -spec handle_info(any(), state()) -> kz_types:handle_info_ret_state(state()).
+handle_info({'call_control', JObj}, State) ->
+    {'noreply', handle_call_control('undefined', JObj, State)};
+handle_info({'kapi', {{<<"callctl">>, _, _}, {'call_control', 'handover_abort'}, Abort}}
+           ,#state{took=OfferId}=State
+           ) when is_binary(OfferId) ->
+    %% The process this call was taken from did not hear that it was, and
+    %% has kept it: it runs the call's commands, so this one must not.
+    case ecallmgr_handover:offer_id(Abort) of
+        OfferId ->
+            lager:warning("the call was kept by ~s, which did not hear it was taken: letting go of it"
+                         ,[kz_json:get_value(<<"Node">>, Abort)]
+                         ),
+            {'stop', 'normal', State};
+        _Other ->
+            {'noreply', State}
+    end;
+handle_info({'handover_kept', OfferId}, #state{took=OfferId}=State) ->
+    %% The same, read from the call's channel: the message that said so
+    %% did not arrive.
+    lager:warning("the call was kept by the process it was taken from, says its channel: letting go of it"),
+    {'stop', 'normal', State};
+handle_info({'handover_kept', _OfferId}, State) ->
+    {'noreply', State};
+handle_info('handover_name_again', State) ->
+    {'noreply', name_again(State)};
+handle_info({'kapi', {{<<"callctl">>, _, _}, {'call_control', 'handover_event'}, JObj}}, State) ->
+    %% One the process this call was taken from heard after it let go. If
+    %% this process heard it as well, or the call has moved on from here,
+    %% it is handled as any of the call's events is.
+    case ecallmgr_handover:forwarded_event(JObj) of
+        'undefined' -> {'noreply', State};
+        Event -> handle_info({'event', kz_call_event:call_id(Event), Event}, State)
+    end;
+handle_info({'kapi', {{<<"callctl">>, _, {Basic, _Deliver}}, _, JObj}}, State) ->
+    {'noreply', handle_call_control(Basic, JObj, State)};
+handle_info({'kapi', _}, State) ->
+    {'noreply', State};
+handle_info({'handover_alias', Basic, JObj}, State) ->
+    %% Sent to an address the call was controlled at, on a node that handed
+    %% it over. What the nodes said to each other there was for the process
+    %% that had the address.
+    case ecallmgr_handover:type(JObj) of
+        'undefined' -> {'noreply', handle_call_control(Basic, JObj, State)};
+        _Type -> {'noreply', State}
+    end;
+handle_info({'handover_timeout', OfferId}, #state{handover={'offered', OfferId, _TRef}}=State) ->
+    lager:info("no node took the call"),
+    {'noreply', State#state{handover='undefined'}};
+handle_info({'handover_timeout', _OfferId}, State) ->
+    {'noreply', State};
+handle_info(Info, #state{handover={'moved', _To}}=State) ->
+    handle_info_moved(Info, State);
 handle_info({'event', CallId, JObj}, #state{call_id=CallId}=State) ->
     handle_event_info(CallId, JObj, State);
 handle_info({'event', _CallId, _JObj}, State) ->
     lager:debug("not handling ~s : ~s", [_CallId, kz_api:event_name(_JObj)]),
-    {'noreply', State};
-handle_info({'call_control', JObj}, State) ->
-    handle_call_control(JObj),
-    {'noreply', State};
-handle_info({'kapi', {{<<"callctl">>, _, _}, _, JObj}}, State) ->
-    handle_call_control(JObj),
-    {'noreply', State};
-handle_info({'kapi', _}, State) ->
     {'noreply', State};
 handle_info({'usurp_control', CallId, FetchId, _JObj}, #state{call_id = CallId
                                                              ,fetch_id = FetchId
@@ -334,22 +688,12 @@ handle_info({'usurp_control', CallId, _FetchId, _JObj}, #state{call_id = CallId}
     {'stop', 'normal', State};
 handle_info({'usurp_control', _CallId, _FetchId, _JObj}, State) ->
     {'noreply', State};
-handle_info({'force_queue_advance', CallId}, #state{call_id=CallId, current_cmd_uuid='undefined'}=State) ->
-    {'noreply', force_queue_advance(State)};
-handle_info({'force_queue_advance', CallId}, #state{call_id=CallId
-                                                   ,current_cmd_uuid=EventUUID
-                                                   ,event_uuids=EventUUIDs
-                                                   }=State) ->
-    {'noreply', force_queue_advance(State#state{event_uuids=[EventUUID | EventUUIDs]})};
+handle_info({'force_queue_advance', CallId}, #state{call_id=CallId}=State) ->
+    {'noreply', advance_queue('force_queue_advance', State)};
 handle_info({'force_queue_advance', _}, State) ->
     {'noreply', State};
-handle_info({'forward_queue', CallId}, #state{call_id=CallId, current_cmd_uuid='undefined'}=State) ->
-    {'noreply', forward_queue(State)};
-handle_info({'forward_queue', CallId}, #state{call_id=CallId
-                                             ,current_cmd_uuid=EventUUID
-                                             ,event_uuids=EventUUIDs
-                                             }=State) ->
-    {'noreply', forward_queue(State#state{event_uuids=[EventUUID | EventUUIDs]})};
+handle_info({'forward_queue', CallId}, #state{call_id=CallId}=State) ->
+    {'noreply', advance_queue('forward_queue', State)};
 handle_info('keep_alive_expired', State) ->
     lager:debug("no new commands received after channel destruction, our job here is done"),
     {'stop', 'normal', State};
@@ -376,28 +720,250 @@ handle_info(_Msg, State) ->
     lager:debug("unhandled message: ~p", [_Msg]),
     {'noreply', State}.
 
+%% What this process sends itself to run the next command: the one running
+%% has finished, or is to be left to finish on its own. Its completion, if
+%% it has one, is not waited for then.
+-spec advance_queue('force_queue_advance' | 'forward_queue', state()) -> state().
+advance_queue(How, #state{current_cmd_uuid='undefined'}=State) ->
+    advance(How, State);
+advance_queue(How, #state{current_cmd_uuid=EventUUID
+                         ,event_uuids=EventUUIDs
+                         }=State) ->
+    advance(How, State#state{event_uuids=[EventUUID | EventUUIDs]}).
+
+-spec advance('force_queue_advance' | 'forward_queue', state()) -> state().
+advance('force_queue_advance', State) -> force_queue_advance(State);
+advance('forward_queue', State) -> forward_queue(State).
+
+%% What this process has sent itself and not yet read when the call is
+%% given away: the advances above, and the commands it was sent, which it
+%% passes to itself as casts (`handle_command/2'). Those are behind the
+%% node's answer in the mailbox, though they reached this process before it.
+%%
+%% The snapshot would leave them out. After the call has moved this process
+%% reads an advance to no effect, and forwards a command behind the ones the
+%% new process has had direct since it answered for this process's address:
+%% a flush sent before a connect would break into the connect. So they are
+%% acted on first, in the order they were sent, and the snapshot has what
+%% they did. One sent while they are, such as the advance a command that
+%% finishes as soon as it runs sends, is read here too.
+-spec catch_up(state()) -> state().
+catch_up(#state{call_id=CallId}=State) ->
+    receive
+        {'force_queue_advance', CallId} -> catch_up(advance_queue('force_queue_advance', State));
+        {'forward_queue', CallId} -> catch_up(advance_queue('forward_queue', State));
+        {'$gen_cast', {'dialplan', _JObj}=Dialplan} -> catch_up(cast_now(Dialplan, State));
+        {'$gen_cast', {'dialplan', _JObj, _Key}=Dialplan} -> catch_up(cast_now(Dialplan, State))
+    after 0 -> State
+    end.
+
+-spec cast_now(tuple(), state()) -> state().
+cast_now(Dialplan, State) ->
+    {'noreply', State1} = handle_cast(Dialplan, State),
+    State1.
+
 %%------------------------------------------------------------------------------
 %% @doc Allows listener to pass options to handlers.
 %% @end
 %%------------------------------------------------------------------------------
--spec handle_call_control(kz_json:object()) -> 'ok'.
-handle_call_control(JObj) ->
+-spec handle_call_control(any(), kz_json:object(), state()) -> state().
+handle_call_control(Basic, JObj, State) ->
+    case ecallmgr_handover:type(JObj) of
+        'undefined' ->
+            handle_command(command_key(Basic, JObj, State), JObj),
+            State;
+        'command' ->
+            %% One the process this call was taken from was sent.
+            _ = case ecallmgr_handover:forwarded(JObj) of
+                    'undefined' -> 'ok';
+                    Command -> handle_command(ecallmgr_handover:forwarded_key(JObj), Command)
+                end,
+            State;
+        'ready' ->
+            handle_handover_ready(JObj, State);
+        _Type ->
+            State
+    end.
+
+-spec handle_command(ecallmgr_handover:key() | 'undefined', kz_json:object()) -> 'ok'.
+handle_command(Key, JObj) ->
     case kz_api:event_type(JObj) of
-        {<<"call">>, <<"command">>} -> handle_call_command(JObj);
-        {<<"conference">>, <<"command">>} -> handle_conference_command(JObj);
+        {<<"call">>, <<"command">>} ->
+            gen_server:cast(self(), {'dialplan', JObj, Key});
+        {<<"conference">>, <<"command">>} ->
+            gen_server:cast(self(), {'dialplan', JObj, Key});
         {_Category, _Event} ->
             lager:debug_unsafe("event ~s : ~s not handled : ~s"
                               ,[_Category, _Event, kz_json:encode(JObj)]
                               )
     end.
 
--spec handle_call_command(kz_json:object()) -> 'ok'.
-handle_call_command(JObj) ->
-    gen_server:cast(self(), {'dialplan', JObj}).
+%% What a command is known by, for a call that another process is, was or
+%% may be sent the same commands for. A call that was never handed over, or
+%% offered, has no such process, and its commands need no telling apart.
+-spec command_key(any(), kz_json:object(), state()) -> ecallmgr_handover:key() | 'undefined'.
+command_key(_Basic, _JObj, #state{handover='undefined', aliases=[]}) -> 'undefined';
+command_key(Basic, JObj, _State) -> ecallmgr_handover:key(Basic, JObj).
 
--spec handle_conference_command(kz_json:object()) -> 'ok'.
-handle_conference_command(JObj) ->
-    gen_server:cast(self(), {'dialplan', JObj}).
+-spec forwarded_key(ecallmgr_handover:key() | 'undefined', kz_json:object()) -> ecallmgr_handover:key().
+forwarded_key('undefined', JObj) -> ecallmgr_handover:key('undefined', JObj);
+forwarded_key(Key, _JObj) -> Key.
+
+%%------------------------------------------------------------------------------
+%% @doc Offers the call to the nodes that are in service. The call goes on
+%% being controlled here until one says it is ready for it.
+%% @end
+%%------------------------------------------------------------------------------
+-spec offer(state()) -> state().
+offer(#state{node=Node
+            ,call_id=CallId
+            ,fetch_id=FetchId
+            ,control_q=ControlQ
+            ,aliases=Aliases
+            }=State) ->
+    OfferId = kz_binary:rand_hex(8),
+    lager:info("offering the call to another node (~s)", [OfferId]),
+    ecallmgr_handover:publish_offer([{'offer_id', OfferId}
+                                    ,{'call_id', CallId}
+                                    ,{'node', Node}
+                                    ,{'fetch_id', FetchId}
+                                    ,{'reply_to', kapi:encode_pid(ControlQ)}
+                                    ,{'aliases', [ecallmgr_handover:alias(ControlQ, self()) | Aliases]}
+                                    ]),
+    TRef = erlang:send_after(?HANDOVER_TIMEOUT, self(), {'handover_timeout', OfferId}),
+    State#state{handover={'offered', OfferId, TRef}}.
+
+%% A node has a process waiting for the call. If the call is still on offer
+%% it is given everything, and once that process says it has the call this
+%% one runs nothing more. If it does not say, the call stays here.
+-spec handle_handover_ready(kz_json:object(), state()) -> state().
+handle_handover_ready(Ready, #state{handover={'offered', OfferId, TRef}
+                                   ,is_call_up='true'
+                                   }=State0) ->
+    case {ecallmgr_handover:offer_id(Ready), ecallmgr_handover:control_queue(Ready)} of
+        {OfferId, <<To/binary>>} ->
+            _ = erlang:cancel_timer(TRef),
+            State = catch_up(State0),
+            ecallmgr_handover:publish_commit(To, OfferId, snapshot(State)),
+            Deadline = erlang:monotonic_time('millisecond') + ?HANDOVER_TAKEN_TIMEOUT,
+            case await_taken(OfferId, Deadline) of
+                'true' ->
+                    cancel_timers(State),
+                    lager:info("control of the call has moved to ~s on ~s", [To, kz_json:get_value(<<"Node">>, Ready)]),
+                    State#state{handover={'moved', To}};
+                'false' ->
+                    lager:warning("~s on ~s did not say it has the call: keeping it"
+                                 ,[To, kz_json:get_value(<<"Node">>, Ready)]
+                                 ),
+                    ecallmgr_handover:publish_abort(To, OfferId),
+                    Kept = ecallmgr_handover:kept(OfferId, State#state.kept),
+                    take_channels(State, Kept),
+                    _ = erlang:send_after(?HANDOVER_NAME_AGAIN, self(), 'handover_name_again'),
+                    State#state{handover='undefined', kept=Kept}
+            end;
+        _Else ->
+            refuse_handover(Ready),
+            State0
+    end;
+handle_handover_ready(Ready, State) ->
+    refuse_handover(Ready),
+    State.
+
+%% Whether the process the call was given to says it has it, in time. What
+%% else arrives meanwhile stays in the mailbox, in the order it came: this
+%% process forwards it if the call has moved, and acts on it if not.
+-spec await_taken(kz_term:ne_binary(), integer()) -> boolean().
+await_taken(OfferId, Deadline) ->
+    Wait = max(0, Deadline - erlang:monotonic_time('millisecond')),
+    receive
+        {'kapi', {{<<"callctl">>, _, _}, {'call_control', 'handover_taken'}, Taken}} ->
+            case ecallmgr_handover:offer_id(Taken) of
+                OfferId -> 'true';
+                _Other -> await_taken(OfferId, Deadline)
+            end
+    after Wait -> 'false'
+    end.
+
+-spec refuse_handover(kz_json:object()) -> 'ok'.
+refuse_handover(Ready) ->
+    case ecallmgr_handover:control_queue(Ready) of
+        'undefined' -> 'ok';
+        To ->
+            lager:debug("the call is not on offer, refusing ~s", [To]),
+            ecallmgr_handover:publish_abort(To, ecallmgr_handover:offer_id(Ready))
+    end.
+
+-spec snapshot(state()) -> ecallmgr_handover:snapshot().
+snapshot(#state{call_id=CallId
+               ,fetch_id=FetchId
+               ,command_q=CommandQ
+               ,current_app=CurrentApp
+               ,current_cmd=CurrentCmd
+               ,current_cmd_uuid=CurrentCmdUUID
+               ,event_uuids=EventUUIDs
+               ,msg_id=MsgId
+               ,other_legs=OtherLegs
+               ,controller_q=ControllerQ
+               ,initial_ccvs=CCVs
+               ,ran=Ran
+               }) ->
+    #{call_id => CallId
+     ,fetch_id => FetchId
+     ,command_q => queue:to_list(CommandQ)
+     ,current_app => CurrentApp
+     ,current_cmd => CurrentCmd
+     ,current_cmd_uuid => CurrentCmdUUID
+     ,event_uuids => EventUUIDs
+     ,msg_id => MsgId
+     ,other_legs => OtherLegs
+     ,controller_q => ControllerQ
+     ,initial_ccvs => CCVs
+     ,ran => maps:keys(Ran)
+     }.
+
+-spec handover_state(handover()) -> 'undefined' | 'offered' | 'moved'.
+handover_state('undefined') -> 'undefined';
+handover_state({'offered', _OfferId, _TRef}) -> 'offered';
+handover_state({'moved', _To}) -> 'moved'.
+
+%% The call is controlled on another node. Commands sent here are forwarded
+%% as they arrive (`handle_cast'), and nothing else that happens to the call
+%% is this process's to act on: it stays to forward, and goes with the call.
+%%
+%% Each node hears of the call's events on its own, and the node that took
+%% the call may have heard an event before the new process listened for it,
+%% while this node had not yet when this process let go. Then only this
+%% process hears it. Two such events matter, and are forwarded too: a
+%% command finishing, which the new process would otherwise wait for as long
+%% as the call lasts, and the call's channel being replaced, without which
+%% the new process would go on controlling a channel that has gone. A copy
+%% the new process heard as well changes nothing: the completion is of a
+%% command it no longer waits on, and the replacement is of a channel it
+%% no longer controls.
+-spec handle_info_moved(any(), state()) -> kz_types:handle_info_ret_state(state()).
+handle_info_moved({'event', CallId, JObj}, #state{call_id=CallId
+                                                 ,handover={'moved', To}
+                                                 }=State) ->
+    case kz_call_event:event_name(JObj) of
+        <<"CHANNEL_DESTROY">> ->
+            lager:debug("the call has ended, nothing more to forward"),
+            {'stop', 'normal', State};
+        Forwarded when Forwarded =:= <<"CHANNEL_EXECUTE_COMPLETE">>;
+                       Forwarded =:= <<"CHANNEL_REPLACED">> ->
+            ecallmgr_handover:publish_event(To, JObj),
+            {'noreply', State};
+        _Else ->
+            {'noreply', State}
+    end;
+handle_info_moved({'usurp_control', CallId, FetchId, _JObj}, #state{call_id=CallId
+                                                                   ,fetch_id=FetchId
+                                                                   }=State) ->
+    {'noreply', State};
+handle_info_moved({'usurp_control', CallId, _FetchId, _JObj}, #state{call_id=CallId}=State) ->
+    lager:debug("the call has been usurped by an external process"),
+    {'stop', 'normal', State};
+handle_info_moved(_Info, State) ->
+    {'noreply', State}.
 
 %%------------------------------------------------------------------------------
 %% @doc This function is called by a `gen_listener' when it is about to

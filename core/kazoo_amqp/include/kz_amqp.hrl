@@ -265,7 +265,8 @@
                         {'return_field', 'queue' | 'message_count' | 'consumer_count', 'all'}.
 -type queue_options() :: [queue_option()].
 
--type consume_option() :: {'exclusive', boolean()} |
+-type consume_option() :: {'consumer_tag', binary()} | % named by the consumer, to cancel that queue alone
+                          {'exclusive', boolean()} |
                           {'no_ack', boolean()} |
                           {'no_local', boolean()} |
                           {'nowait', boolean()}.

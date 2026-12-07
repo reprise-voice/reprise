@@ -103,6 +103,11 @@
         ,disable_authz/0, disable_local_resource_authz/0
         ]).
 
+-export([drain/0, drain/1
+        ,drain_status/0
+        ,restart_handover_listener/0
+        ]).
+
 -export([show_channels/0]).
 -export([show_calls/0]).
 -export([check_sync/2]).
@@ -392,6 +397,91 @@ acl_action(Bool) ->
 -spec flush_acls() -> 'ok'.
 flush_acls() ->
     kapps_config:flush(?APP_NAME, <<"acls">>).
+
+%% How long a drain waits for the node's calls to end when it is not told.
+-define(DRAIN_TIMEOUT_S, 15 * ?SECONDS_IN_MINUTE).
+
+%%------------------------------------------------------------------------------
+%% @doc Stops this node taking new calls and waits for the calls it controls
+%% to end, for fifteen minutes or the seconds given. Returns when none is
+%% left, or at the deadline, saying what the calls still in control were
+%% doing. The node stays out of service until it is restarted.
+%% @end
+%%------------------------------------------------------------------------------
+-spec drain() -> 'ok'.
+drain() ->
+    drain(?DRAIN_TIMEOUT_S).
+
+-spec drain(kz_term:text() | non_neg_integer()) -> 'ok'.
+drain(TimeoutS) when is_integer(TimeoutS), TimeoutS >= 0 ->
+    io:format("draining: ~b call(s) in control, ~b originate(s) in progress, waiting up to ~bs~n"
+             ,[ecallmgr_drain:in_control(), ecallmgr_drain:originating(), TimeoutS]
+             ),
+    print_drain_result(ecallmgr_drain:drain(TimeoutS));
+drain(TimeoutS) ->
+    try kz_term:to_integer(TimeoutS) of
+        Seconds when Seconds >= 0 -> drain(Seconds);
+        _Negative -> not_a_drain_timeout(TimeoutS)
+    catch
+        'error':'badarg' -> not_a_drain_timeout(TimeoutS)
+    end.
+
+-spec not_a_drain_timeout(any()) -> 'ok'.
+not_a_drain_timeout(TimeoutS) ->
+    io:format("the drain's timeout is a number of seconds, not ~s~n", [kz_term:to_binary(TimeoutS)]).
+
+-spec print_drain_result(ecallmgr_drain:result()) -> 'ok'.
+print_drain_result({'drained', #{seconds := Seconds, channels := Channels}}) ->
+    io:format("drained: no call in control after ~bs~n", [Seconds]),
+    io:format("offered ~b channel(s) for another node to publish the events of~n", [Channels]);
+print_drain_result({'timeout', #{calls := Calls
+                                ,originates := Originates
+                                ,moved := Moved
+                                ,left := Left
+                                ,channels := Channels
+                                }}) ->
+    io:format("timed out: ~b call(s) still in control, ~b originate(s) in progress~n"
+             ,[length(Calls), Originates]
+             ),
+    print_drain_summary(Calls),
+    io:format("handed over: ~b call(s) taken by other nodes, ~b not taken~n", [Moved, length(Left)]),
+    print_drain_summary(Left),
+    io:format("offered ~b channel(s) for another node to publish the events of~n", [Channels]).
+
+-spec drain_status() -> 'ok'.
+drain_status() ->
+    Calls = ecallmgr_drain:remaining(),
+    io:format("draining: ~s~n", [ecallmgr_drain:is_draining()]),
+    io:format("calls in control: ~b~n", [length(Calls)]),
+    io:format("originates in progress: ~b~n", [ecallmgr_drain:originating()]),
+    print_drain_summary(Calls),
+    case ecallmgr_handover_listener:is_running() of
+        'true' -> io:format("handover listener: running~n");
+        'false' ->
+            io:format("handover listener: not running, so this node takes no call another hands over"
+                      " and offers no channel when it drains"
+                      " (sup ecallmgr_maintenance restart_handover_listener)~n"
+                     )
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Starts the node's handover listener again, after it failed too often
+%% to be kept running. `drain_status' says whether it is running.
+%% @end
+%%------------------------------------------------------------------------------
+-spec restart_handover_listener() -> 'ok'.
+restart_handover_listener() ->
+    case ecallmgr_handover_sup:restart() of
+        'ok' -> io:format("handover listener started~n");
+        {'error', 'running'} -> io:format("the handover listener is running~n");
+        {'error', Reason} -> io:format("the handover listener was not started: ~p~n", [Reason])
+    end.
+
+-spec print_drain_summary([ecallmgr_call_control:drain_info() | 'unknown']) -> 'ok'.
+print_drain_summary(Calls) ->
+    lists:foreach(fun({State, Count}) -> io:format("  ~-24s ~b~n", [State, Count]) end
+                 ,ecallmgr_drain:summarize(Calls)
+                 ).
 
 -spec node_summary() -> 'no_return'.
 node_summary() ->

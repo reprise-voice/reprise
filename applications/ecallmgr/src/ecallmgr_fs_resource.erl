@@ -29,6 +29,7 @@
                ,self :: kz_term:api_ne_binary()
                ,node_queue :: kz_term:ne_binary()
                ,shared_queue :: kz_term:ne_binary()
+               ,consuming = [] :: kz_term:ne_binaries()
                }).
 -type state() :: #state{}.
 
@@ -39,16 +40,29 @@
 -define(RESPONDERS, [{{?MODULE, 'handle_originate_req'}, [{<<"resource">>, <<"originate_req">>}]}]).
 
 
+%% The two queues shared with the other nodes are consumed under tags named
+%% here, so that a node that is draining its calls can stop consuming those
+%% two and keep its own queue, which the originates it has started are sent
+%% their next step on. `consuming' holds the tags of the queues consumed on
+%% the channel held now: a cancel for a tag the channel does not have closes
+%% it.
+-define(SHARED_QUEUE_TAG, <<"ecallmgr_fs_resource.shared">>).
+-define(NODE_QUEUE_TAG, <<"ecallmgr_fs_resource.node">>).
+
 -define(SHARED_QUEUE_NAME, <<"ecallmgr_fs_resource">>).
 -define(SHARED_QUEUE_OPTIONS, [{'exclusive', 'false'}]).
--define(SHARED_QUEUE_CONSUME_OPTIONS, [{'exclusive', 'false'}]).
+-define(SHARED_QUEUE_CONSUME_OPTIONS, [{'exclusive', 'false'}
+                                      ,{'consumer_tag', ?SHARED_QUEUE_TAG}
+                                      ]).
 -define(SHARED_QUEUE_PARAMS, [{'queue_options', ?SHARED_QUEUE_OPTIONS}
                              ,{'consume_options', ?SHARED_QUEUE_CONSUME_OPTIONS}
                              ]).
 
 -define(NODE_QUEUE_NAME(N), <<"ecallmgr_fs_resource_", (kz_term:to_binary(N))/binary>>).
 -define(NODE_QUEUE_OPTIONS, [{'exclusive', 'false'}]).
--define(NODE_QUEUE_CONSUME_OPTIONS, [{'exclusive', 'false'}]).
+-define(NODE_QUEUE_CONSUME_OPTIONS, [{'exclusive', 'false'}
+                                    ,{'consumer_tag', ?NODE_QUEUE_TAG}
+                                    ]).
 -define(NODE_QUEUE_PARAMS, [{'queue_options', ?NODE_QUEUE_OPTIONS}
                            ,{'consume_options', ?NODE_QUEUE_CONSUME_OPTIONS}
                            ]).
@@ -104,6 +118,7 @@ init([Node, Options]) ->
     process_flag('trap_exit', 'true'),
     kz_log:put_callid(Node),
     lager:info("starting new fs resource listener for ~s", [Node]),
+    _ = ecallmgr_drain:subscribe(),
     {'ok', #state{node = Node
                  ,options = Options
                  ,node_queue = ?NODE_QUEUE_NAME(Node)
@@ -126,15 +141,18 @@ handle_call(_Request, _From, State) ->
 -spec handle_cast(any(), state()) -> kz_types:handle_cast_ret_state(state()).
 handle_cast({'gen_listener', {'created_queue', Q}}, #state{shared_queue=Q} = State) ->
     lager:debug("started shared queue ~s", [Q]),
-    {'noreply', State};
+    {'noreply', maybe_withdraw(consuming(?SHARED_QUEUE_TAG, State))};
 handle_cast({'gen_listener', {'created_queue', Q}}, #state{node_queue=Q} = State) ->
     lager:debug("started node shared queue ~s", [Q]),
     gen_server:cast(self(), {'add_queue', ?SHARED_QUEUE_NAME, ?SHARED_QUEUE_PARAMS, ?SHARED_BINDINGS}),
-    {'noreply', State};
+    {'noreply', maybe_withdraw(consuming(?NODE_QUEUE_TAG, State))};
 handle_cast({'gen_listener', {'created_queue', Q}}, #state{node=Node} = State) ->
     lager:debug("started self queue ~s", [Q]),
     gen_server:cast(self(), {'add_queue', ?NODE_QUEUE_NAME(Node), ?NODE_QUEUE_PARAMS, ?NODE_BINDINGS(Node)}),
     {'noreply', State#state{self = Q}};
+handle_cast({'gen_listener', {'is_consuming', 'false'}}, State) ->
+    %% The channel was lost, and its consumers with it.
+    {'noreply', State#state{consuming = []}};
 handle_cast(_Msg, State) ->
     {'noreply', State}.
 
@@ -146,6 +164,8 @@ handle_cast(_Msg, State) ->
 -spec handle_info(any(), state()) -> kz_types:handle_info_ret_state(state()).
 handle_info({'update_options', NewOptions}, State) ->
     {'noreply', State#state{options=NewOptions}, 'hibernate'};
+handle_info({'ecallmgr_drain', 'draining'}, State) ->
+    {'noreply', maybe_withdraw(State)};
 handle_info({'EXIT', _, 'noconnection'}, State) ->
     {'stop', {'shutdown', 'noconnection'}, State};
 handle_info({'EXIT', _, Reason}, State) ->
@@ -187,3 +207,21 @@ code_change(_OldVsn, State, _Extra) ->
 %%%=============================================================================
 %%% Internal functions
 %%%=============================================================================
+
+-spec consuming(kz_term:ne_binary(), state()) -> state().
+consuming(Tag, #state{consuming=Tags}=State) ->
+    State#state{consuming=[Tag | lists:delete(Tag, Tags)]}.
+
+%% A node that is draining its calls takes no more originate requests from
+%% the queues it shares. The requests already taken go on, and so does the
+%% listener's own queue.
+-spec maybe_withdraw(state()) -> state().
+maybe_withdraw(#state{consuming=[]}=State) -> State;
+maybe_withdraw(#state{node=Node, consuming=Tags}=State) ->
+    case ecallmgr_drain:is_draining() of
+        'false' -> State;
+        'true' ->
+            lager:info("draining: no longer taking originate requests for ~s", [Node]),
+            lists:foreach(fun kz_amqp_util:basic_cancel/1, Tags),
+            State#state{consuming=[]}
+    end.

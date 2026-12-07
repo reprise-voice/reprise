@@ -440,10 +440,12 @@ exec_command(#kz_amqp_assignment{consumer=Consumer
                                 ,channel=Channel
                                 ,reconnect='true'
                                 }
-            ,#'basic.consume'{consumer_tag=_OldTag}=Command
+            ,#'basic.consume'{}=Command
             ) ->
-    C = Command#'basic.consume'{consumer_tag = <<>>},
-    case amqp_channel_subscribe(Channel, C, Consumer) of
+    %% The tag is the one the consumer asked for: the broker's choice unless
+    %% the consumer named its own, to cancel that queue alone later, and a
+    %% name it gave has to be the tag on this channel too.
+    case amqp_channel_subscribe(Channel, Command, Consumer) of
         #'basic.consume_ok'{consumer_tag=_NewTag} ->
             lager:debug("consumer ~p consuming on tag ~p", [Consumer, _NewTag]);
         _Else ->
