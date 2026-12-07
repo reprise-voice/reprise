@@ -647,6 +647,14 @@ handle_info({'handover_kept', _OfferId}, State) ->
     {'noreply', State};
 handle_info('handover_name_again', State) ->
     {'noreply', name_again(State)};
+handle_info({'kapi', {{<<"callctl">>, _, _}, {'call_control', 'handover_event'}, JObj}}, State) ->
+    %% One the process this call was taken from heard after it let go. If
+    %% this process heard it as well, or the call has moved on from here,
+    %% it is handled as any of the call's events is.
+    case ecallmgr_handover:forwarded_event(JObj) of
+        'undefined' -> {'noreply', State};
+        Event -> handle_info({'event', kz_call_event:call_id(Event), Event}, State)
+    end;
 handle_info({'kapi', {{<<"callctl">>, _, {Basic, _Deliver}}, _, JObj}}, State) ->
     {'noreply', handle_call_control(Basic, JObj, State)};
 handle_info({'kapi', _}, State) ->
@@ -887,12 +895,24 @@ handover_state({'moved', _To}) -> 'moved'.
 %% The call is controlled on another node. Commands sent here are forwarded
 %% as they arrive (`handle_cast'), and nothing else that happens to the call
 %% is this process's to act on: it stays to forward, and goes with the call.
+%%
+%% Each node hears of the call's events on its own, and the node that took
+%% the call may have heard that a command finished before the new process
+%% listened for it, while this node had not yet when this process let go.
+%% Then only this process hears it, and the new one would wait for it for
+%% as long as the call lasts. So it is forwarded too. One the new process
+%% heard as well is for a command it no longer waits on, and changes nothing.
 -spec handle_info_moved(any(), state()) -> kz_types:handle_info_ret_state(state()).
-handle_info_moved({'event', CallId, JObj}, #state{call_id=CallId}=State) ->
+handle_info_moved({'event', CallId, JObj}, #state{call_id=CallId
+                                                 ,handover={'moved', To}
+                                                 }=State) ->
     case kz_call_event:event_name(JObj) of
         <<"CHANNEL_DESTROY">> ->
             lager:debug("the call has ended, nothing more to forward"),
             {'stop', 'normal', State};
+        <<"CHANNEL_EXECUTE_COMPLETE">> ->
+            ecallmgr_handover:publish_event(To, JObj),
+            {'noreply', State};
         _Else ->
             {'noreply', State}
     end;

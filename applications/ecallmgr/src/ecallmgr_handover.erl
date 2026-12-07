@@ -24,6 +24,8 @@
 %%%   has waited long enough for it.</li>
 %%%   <li>`command', old to new, for as long as the old node lives: the
 %%%   commands that still reach the old process.</li>
+%%%   <li>`event', old to new, as long: each of the call's commands that the
+%%%   old node hears finish.</li>
 %%% </ol>
 %%%
 %%% Only one of the two runs commands: the old one until it sends `commit',
@@ -58,10 +60,16 @@
 %%% the new process runs each of the others the first time it sees it,
 %%% whether the old process forwarded it or it came direct.
 %%%
-%%% The call's events need no such care. Every node hears every event of
-%%% every media server it is connected to, so the new process hears the
-%%% call's from the moment it starts, and an event that both processes heard
-%%% changes nothing the second time.
+%%% The call's events need less care. Every node hears every event of every
+%%% media server it is connected to, but each hears them on its own, and not
+%%% in step with the other. The new process hears the call's events from the
+%%% moment it starts, and its node may have heard one a moment before that
+%%% the old node had not yet heard when the old process let go. Of those,
+%%% the one that matters is a command finishing: the new process would wait
+%%% for it for as long as the call lasts, running nothing more. So the old
+%%% process forwards the finishing of each command it hears after it let go
+%%% (`event'). One that both processes heard, or heard twice, is for a
+%%% command the new process no longer waits on, and changes nothing.
 %%%
 %%% Which node publishes a channel's events to the applications is a variable
 %%% of the channel, and the media server copies it from one leg of a call to
@@ -94,6 +102,7 @@
         ,publish_abort/2
         ,publish_taken/1
         ,publish_command/3
+        ,publish_event/2
         ]).
 -export([offer/1
         ,ready/2
@@ -101,6 +110,7 @@
         ,abort/1
         ,taken/1
         ,command/2
+        ,event/1
         ,adopt/2
         ]).
 -export([type/1
@@ -114,6 +124,7 @@
         ,snapshot/1
         ,forwarded/1
         ,forwarded_key/1
+        ,forwarded_event/1
         ]).
 -export([alias/1, alias/2
         ,key/2
@@ -161,7 +172,8 @@
 %% The commands a process has run, and when it ran each.
 -type remembered() :: #{key() => integer()}.
 
--type type() :: 'offer' | 'adopt' | 'ready' | 'commit' | 'abort' | 'taken' | 'command' | 'undefined'.
+-type type() :: 'offer' | 'adopt' | 'ready' | 'commit' | 'abort' | 'taken'
+              | 'command' | 'event' | 'undefined'.
 
 %% The commands of a call: the one the media server is running, if any, and
 %% the ones waiting behind it. And what the applications commanding it hold
@@ -229,6 +241,12 @@ publish_taken(Offer) -> publish(reply_to(Offer), taken(Offer)).
 
 -spec publish_command(kz_term:ne_binary(), key(), kz_json:object()) -> 'ok'.
 publish_command(To, Key, Command) -> publish(To, command(Key, Command)).
+
+%% From the process a call was taken from, an event of the call's that its
+%% node had not yet told it of when it let go. The node that took the call
+%% may have told the new process before that process listened for it.
+-spec publish_event(kz_term:ne_binary(), kz_json:object()) -> 'ok'.
+publish_event(To, Event) -> publish(To, event(Event)).
 
 -spec publish(kz_term:ne_binary(), kz_json:object()) -> 'ok'.
 publish(To, JObj) ->
@@ -311,6 +329,10 @@ command({Published, Hash}, Command) ->
             ,{<<"Hash">>, Hash}
             ]).
 
+-spec event(kz_json:object()) -> kz_json:object().
+event(Event) ->
+    message(<<"handover_event">>, [{<<"Event">>, Event}]).
+
 -spec message(kz_term:ne_binary(), kz_term:proplist()) -> kz_json:object().
 message(Name, Props) ->
     kz_json:from_list([{<<"Event-Category">>, ?CATEGORY}
@@ -333,6 +355,7 @@ type(JObj) ->
         {?CATEGORY, <<"handover_abort">>} -> 'abort';
         {?CATEGORY, <<"handover_taken">>} -> 'taken';
         {?CATEGORY, <<"handover_command">>} -> 'command';
+        {?CATEGORY, <<"handover_event">>} -> 'event';
         _ -> 'undefined'
     end.
 
@@ -377,6 +400,10 @@ snapshot(Commit) ->
 %% The command a `command' message forwards.
 -spec forwarded(kz_json:object()) -> kz_term:api_object().
 forwarded(JObj) -> kz_json:get_json_value(<<"Command">>, JObj).
+
+%% The call's event an `event' message forwards.
+-spec forwarded_event(kz_json:object()) -> kz_term:api_object().
+forwarded_event(JObj) -> kz_json:get_json_value(<<"Event">>, JObj).
 
 %% What the old process knew that command by.
 -spec forwarded_key(kz_json:object()) -> key().

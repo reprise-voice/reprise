@@ -72,6 +72,13 @@ the media server is running and the ones waiting, and the new process says
 it has them. From then on the old process runs nothing more. Until a node is
 ready for the call, it is controlled where it was.
 
+Each node hears the media server's events on its own, and two nodes can hear
+the same event a moment apart. The node that took a call may have heard the
+running command finish just before its new process listened for it, while
+the old node had not yet heard it when the old process let go. So the old
+process forwards each command finishing that it hears from then on, and the
+new process acts on whichever copy reaches it first.
+
 The old process reads nothing else while it waits to hear that the call was
 taken, for three seconds at most. If it does not hear, because the node that
 answered went away or the broker lost what the two said, it keeps the call:

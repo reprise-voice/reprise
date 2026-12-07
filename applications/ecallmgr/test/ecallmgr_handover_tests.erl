@@ -174,6 +174,9 @@ handover_test_() ->
     ,[{"a call moves with what it is running and what is waiting", fun a_call_moves_with_its_commands/0}
      ,{"a command sent to the old address is run once, on the new node", fun a_command_sent_to_the_old_address_is_run_once/0}
      ,{"a command the old process had not got to is not lost", fun a_command_the_old_process_had_not_got_to_is_not_lost/0}
+     ,{"a command that finished as the call moved is not waited on"
+      ,fun a_command_that_finished_as_the_call_moved_is_not_waited_on/0
+      }
      ,{"the new node names itself on the call's channel", fun the_new_node_names_itself_on_the_channel/0}
      ,{"a call that moved once can move again, and every old address still works", fun a_call_can_move_again/0}
      ,{"an offer no node takes leaves the call where it is", fun an_offer_no_node_takes_leaves_the_call/0}
@@ -285,6 +288,29 @@ a_command_the_old_process_had_not_got_to_is_not_lost() ->
     'ok' = sys:resume(Old),
     ?assertEqual({New, <<"cmd-1">>}, ran()),
     ?assertEqual('nothing', ran(100)),
+    stop([Old, New]).
+
+%% The new node heard the running command finish before the new process
+%% listened for it, and the old node heard it after the old process let go.
+a_command_that_finished_as_the_call_moved_is_not_waited_on() ->
+    CallId = <<"call-straddled">>,
+    Old = old_process(CallId),
+    send(Old, ?OLD_QUEUE, command(CallId, <<"cmd-1">>)),
+    send(Old, ?OLD_QUEUE, command(CallId, <<"cmd-2">>)),
+    ?assertEqual({Old, <<"cmd-1">>}, ran()),
+    _ = eventually(Old, fun(#{queued := Queued}) -> Queued =:= 1 end),
+    New = hand_over(Old),
+    Old ! execute_complete(CallId, <<"cmd-1">>),
+    ?assertEqual({New, <<"cmd-2">>}, ran()),
+    %% The new node's word of it, late, and the old node's again, change
+    %% nothing.
+    New ! execute_complete(CallId, <<"cmd-1">>),
+    Old ! execute_complete(CallId, <<"cmd-1">>),
+    ?assertEqual('nothing', ran(200)),
+    ?assertMatch(#{current_app := <<"noop">>, queued := 0}, ecallmgr_call_control:drain_info(New)),
+    %% And what the new process runs next finishes as any command does.
+    New ! execute_complete(CallId, <<"cmd-2">>),
+    _ = eventually(New, fun(#{current_app := App}) -> App =:= 'undefined' end),
     stop([Old, New]).
 
 the_new_node_names_itself_on_the_channel() ->
