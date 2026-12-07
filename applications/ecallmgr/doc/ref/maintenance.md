@@ -31,6 +31,9 @@
 | `deny_sbc/3` | `(Name,IP,false) | (Name,IP,true) | (Name,IP,AsDefault)` | |
 | `disable_authz/0` |  | |
 | `disable_local_resource_authz/0` |  | |
+| `drain/0` |  | |
+| `drain/1` | `(TimeoutS)` | |
+| `drain_status/0` |  | |
 | `enable_authz/0` |  | |
 | `enable_local_resource_authz/0` |  | |
 | `flush_acls/0` |  | |
@@ -65,6 +68,7 @@
 | `remove_acl/2` | `(Name,false) | (Name,true) | (Name,AsDefault)` | |
 | `remove_fs_node/1` | `(FSNode)` | |
 | `remove_fs_node/2` | `(FSNode,false) | (FSNode,true) | (FSNode,AsDefault)` | |
+| `restart_handover_listener/0` |  | |
 | `sbc_acls/0` |  | |
 | `sbc_acls/1` | `(false) | (true) | (AsDefault)` | |
 | `show_calls/0` |  | |
