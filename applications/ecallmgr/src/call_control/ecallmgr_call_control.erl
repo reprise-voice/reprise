@@ -688,22 +688,12 @@ handle_info({'usurp_control', CallId, _FetchId, _JObj}, #state{call_id = CallId}
     {'stop', 'normal', State};
 handle_info({'usurp_control', _CallId, _FetchId, _JObj}, State) ->
     {'noreply', State};
-handle_info({'force_queue_advance', CallId}, #state{call_id=CallId, current_cmd_uuid='undefined'}=State) ->
-    {'noreply', force_queue_advance(State)};
-handle_info({'force_queue_advance', CallId}, #state{call_id=CallId
-                                                   ,current_cmd_uuid=EventUUID
-                                                   ,event_uuids=EventUUIDs
-                                                   }=State) ->
-    {'noreply', force_queue_advance(State#state{event_uuids=[EventUUID | EventUUIDs]})};
+handle_info({'force_queue_advance', CallId}, #state{call_id=CallId}=State) ->
+    {'noreply', advance_queue('force_queue_advance', State)};
 handle_info({'force_queue_advance', _}, State) ->
     {'noreply', State};
-handle_info({'forward_queue', CallId}, #state{call_id=CallId, current_cmd_uuid='undefined'}=State) ->
-    {'noreply', forward_queue(State)};
-handle_info({'forward_queue', CallId}, #state{call_id=CallId
-                                             ,current_cmd_uuid=EventUUID
-                                             ,event_uuids=EventUUIDs
-                                             }=State) ->
-    {'noreply', forward_queue(State#state{event_uuids=[EventUUID | EventUUIDs]})};
+handle_info({'forward_queue', CallId}, #state{call_id=CallId}=State) ->
+    {'noreply', advance_queue('forward_queue', State)};
 handle_info('keep_alive_expired', State) ->
     lager:debug("no new commands received after channel destruction, our job here is done"),
     {'stop', 'normal', State};
@@ -729,6 +719,35 @@ handle_info({'route_resp', _, _}, State) ->
 handle_info(_Msg, State) ->
     lager:debug("unhandled message: ~p", [_Msg]),
     {'noreply', State}.
+
+%% What this process sends itself to run the next command: the one running
+%% has finished, or is to be left to finish on its own. Its completion, if
+%% it has one, is not waited for then.
+-spec advance_queue('force_queue_advance' | 'forward_queue', state()) -> state().
+advance_queue(How, #state{current_cmd_uuid='undefined'}=State) ->
+    advance(How, State);
+advance_queue(How, #state{current_cmd_uuid=EventUUID
+                         ,event_uuids=EventUUIDs
+                         }=State) ->
+    advance(How, State#state{event_uuids=[EventUUID | EventUUIDs]}).
+
+-spec advance('force_queue_advance' | 'forward_queue', state()) -> state().
+advance('force_queue_advance', State) -> force_queue_advance(State);
+advance('forward_queue', State) -> forward_queue(State).
+
+%% The same, sent before the call is given away and not yet read. The
+%% snapshot would say the call waits on the command these tell this process
+%% to move on from, and after the call has moved this process reads them to
+%% no effect. So they are acted on first, and the snapshot has what follows.
+%% A command that finishes as soon as it runs sends another, which is read
+%% here too.
+-spec advance_pending(state()) -> state().
+advance_pending(#state{call_id=CallId}=State) ->
+    receive
+        {'force_queue_advance', CallId} -> advance_pending(advance_queue('force_queue_advance', State));
+        {'forward_queue', CallId} -> advance_pending(advance_queue('forward_queue', State))
+    after 0 -> State
+    end.
 
 %%------------------------------------------------------------------------------
 %% @doc Allows listener to pass options to handlers.
@@ -807,10 +826,11 @@ offer(#state{node=Node
 -spec handle_handover_ready(kz_json:object(), state()) -> state().
 handle_handover_ready(Ready, #state{handover={'offered', OfferId, TRef}
                                    ,is_call_up='true'
-                                   }=State) ->
+                                   }=State0) ->
     case {ecallmgr_handover:offer_id(Ready), ecallmgr_handover:control_queue(Ready)} of
         {OfferId, <<To/binary>>} ->
             _ = erlang:cancel_timer(TRef),
+            State = advance_pending(State0),
             ecallmgr_handover:publish_commit(To, OfferId, snapshot(State)),
             Deadline = erlang:monotonic_time('millisecond') + ?HANDOVER_TAKEN_TIMEOUT,
             case await_taken(OfferId, Deadline) of
@@ -830,7 +850,7 @@ handle_handover_ready(Ready, #state{handover={'offered', OfferId, TRef}
             end;
         _Else ->
             refuse_handover(Ready),
-            State
+            State0
     end;
 handle_handover_ready(Ready, State) ->
     refuse_handover(Ready),

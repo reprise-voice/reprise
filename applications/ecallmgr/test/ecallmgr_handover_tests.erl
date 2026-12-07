@@ -174,6 +174,9 @@ handover_test_() ->
     ,[{"a call moves with what it is running and what is waiting", fun a_call_moves_with_its_commands/0}
      ,{"a command sent to the old address is run once, on the new node", fun a_command_sent_to_the_old_address_is_run_once/0}
      ,{"a command the old process had not got to is not lost", fun a_command_the_old_process_had_not_got_to_is_not_lost/0}
+     ,{"a flush handled just before the call moves is not left half done"
+      ,fun a_flush_just_before_the_move_is_not_left_half_done/0
+      }
      ,{"a command that finished as the call moved is not waited on"
       ,fun a_command_that_finished_as_the_call_moved_is_not_waited_on/0
       }
@@ -292,6 +295,35 @@ a_command_the_old_process_had_not_got_to_is_not_lost() ->
     'ok' = sys:resume(Old),
     ?assertEqual({New, <<"cmd-1">>}, ran()),
     ?assertEqual('nothing', ran(100)),
+    stop([Old, New]).
+
+%% The flush breaks into what is running and sends the process an advance,
+%% which is behind the node's answer in its mailbox. The call is given away
+%% with the flush's command running, not waiting on what it broke into.
+a_flush_just_before_the_move_is_not_left_half_done() ->
+    CallId = <<"call-flushed">>,
+    Old = old_process(CallId),
+    send(Old, ?OLD_QUEUE, command(CallId, <<"cmd-1">>)),
+    ?assertEqual({Old, <<"cmd-1">>}, ran()),
+    'ok' = ecallmgr_call_control:handover(Old),
+    Offer = offered(),
+    'ok' = sys:suspend(Old),
+    gen_server:cast(Old, {'dialplan', command(CallId, <<"cmd-2">>, <<"flush">>)}),
+    New = new_process(Offer, ?NEW_QUEUE),
+    'ok' = mailbox_holds(Old, 2, 200),
+    'ok' = sys:resume(Old),
+    ?assertEqual({Old, <<"cmd-2">>}, ran()),
+    _ = eventually(Old, fun(#{handover := Handover}) -> Handover =:= 'moved' end),
+    ?assertMatch(#{current_app := <<"noop">>, queued := 0}
+                ,eventually(New, fun(#{handover := Handover}) -> Handover =:= 'undefined' end)
+                ),
+    %% What the flush broke into says it finished, late, and changes nothing.
+    New ! execute_complete(CallId, <<"cmd-1">>),
+    send(New, ?NEW_QUEUE, command(CallId, <<"cmd-3">>)),
+    ?assertEqual('nothing', ran(200)),
+    %% The flush's command finishing does.
+    New ! execute_complete(CallId, <<"cmd-2">>),
+    ?assertEqual({New, <<"cmd-3">>}, ran()),
     stop([Old, New]).
 
 %% The new node heard the running command finish before the new process
@@ -802,6 +834,17 @@ answered(Pid, Tries) ->
         {'message_queue_len', _} -> 'ok'
     end.
 
+%% Waits for `Count' messages to be in the mailbox of a process that is not
+%% reading it.
+mailbox_holds(_Pid, _Count, 0) -> 'never';
+mailbox_holds(Pid, Count, Tries) ->
+    case process_info(Pid, 'message_queue_len') of
+        {'message_queue_len', Len} when Len >= Count -> 'ok';
+        _Fewer ->
+            timer:sleep(10),
+            mailbox_holds(Pid, Count, Tries - 1)
+    end.
+
 offered() ->
     case offered(2000) of
         'nothing' -> error('no_offer');
@@ -838,10 +881,13 @@ eventually(Pid, Fun, Tries) ->
     end.
 
 command(CallId, MsgId) ->
+    command(CallId, MsgId, <<"tail">>).
+
+command(CallId, MsgId, InsertAt) ->
     kz_json:from_list([{<<"Application-Name">>, <<"noop">>}
                       ,{<<"Call-ID">>, CallId}
                       ,{<<"Msg-ID">>, MsgId}
-                      ,{<<"Insert-At">>, <<"tail">>}
+                      ,{<<"Insert-At">>, InsertAt}
                        | kz_api:default_headers(<<"call">>, <<"command">>, <<"handover_tests">>, <<"1.0">>)
                       ]).
 
