@@ -69,6 +69,7 @@ FST_SETUP_BEGIN()
 	target.event = config->event_profiles->events;
 
 	events.carry = NULL;
+	events.discarded = 0;
 	reprise_globals.running = 1;
 }
 FST_SETUP_END()
@@ -158,6 +159,7 @@ FST_TEST_BEGIN(status_reports_key_missing)
 	reprise_events_status(&out);
 	fst_check(strstr((char *) out.data, "event bindings (seen/published/filtered/key-missing):") != NULL);
 	fst_check(strstr((char *) out.data, " 2/2/0/1\n") != NULL);
+	fst_check(strstr((char *) out.data, "had no stream to take them") == NULL);
 	switch_safe_free(out.data);
 	events.streams = &stream;
 }
@@ -204,14 +206,42 @@ FST_TEST_BEGIN(restart_hands_the_queue_to_the_next_stream)
 		msg_free(msg);
 	}
 	fst_check(switch_queue_trypop(next.queue, &popped) != SWITCH_STATUS_SUCCESS);
+	fst_check(events.discarded == 0);
+}
+FST_TEST_END()
+
+/* A stream stopped with nothing queued leaves nothing for the next one,
+ * so neither the stream that replaces it nor the end of the start has
+ * anything to log or count. */
+FST_TEST_BEGIN(restart_with_an_empty_queue_keeps_nothing)
+{
+	reprise_stream_t next = {0};
+
+	switch_queue_trypush(stream.queue, NULL); /* the stop's wake-up is no message */
+	stream_carry_out(&stream);
+	fst_check(pop() == NULL);
+	fst_check(events.carry == NULL);
+	fst_check(stream.failed == 0);
+
+	next.name = "push-event";
+	switch_queue_create(&next.queue, 16, pool);
+	switch_mutex_init(&next.mutex, SWITCH_MUTEX_NESTED, pool);
+	stream_carry_in(&next);
+	fst_check(next.queued == 0);
+	fst_check(next.dropped == 0);
+
+	carry_discard();
+	fst_check(events.discarded == 0);
 }
 FST_TEST_END()
 
 /* A stream of another name takes nothing, and what no stream of the new
- * document took is dropped when the start is done. */
+ * document took is dropped when the start is done. No stream is left to
+ * show those events, so reprise status counts them on a line of its own. */
 FST_TEST_BEGIN(restart_drops_what_no_stream_takes)
 {
 	reprise_stream_t other = {0};
+	switch_stream_handle_t out = {0};
 	void *popped = NULL;
 
 	fire("leg-1");
@@ -229,6 +259,16 @@ FST_TEST_BEGIN(restart_drops_what_no_stream_takes)
 
 	carry_discard();
 	fst_check(events.carry == NULL);
+	fst_check(events.discarded == 2);
+
+	switch_mutex_init(&events.mutex, SWITCH_MUTEX_NESTED, pool);
+	events.started = 1;
+	events.streams = NULL; /* its line needs a publisher this stream does not have */
+	SWITCH_STANDARD_STREAM(out);
+	reprise_events_status(&out);
+	fst_check(strstr((char *) out.data, "  2 events queued before a restart had no stream to take them\n") != NULL);
+	switch_safe_free(out.data);
+	events.streams = &stream;
 }
 FST_TEST_END()
 

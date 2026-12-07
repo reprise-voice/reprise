@@ -218,7 +218,9 @@ queue is administrative access.
   amqp profiles restart the workers, the publisher and the fetch binding
   (`worker restarts` in `reprise status`); connections, definitions or
   event profiles restart the event streams (`event restarts`), and the
-  new streams take over what the old ones had queued; variables are
+  new streams take over what the old ones had queued (events queued for
+  a stream the new document does not have are dropped, and `reprise
+  status` counts them under the event streams); variables are
   applied; changed fetch profiles are read on the next fetch. `changed`
   counts the refetches that differed in any of these parts
 - kz_nodes advertise `Expires` is milliseconds; the freeswitch kapp's
