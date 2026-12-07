@@ -31,6 +31,9 @@
 | `deny_sbc/3` | `(Name,IP,false) | (Name,IP,true) | (Name,IP,AsDefault)` | |
 | `disable_authz/0` |  | |
 | `disable_local_resource_authz/0` |  | |
+| `drain/0` |  | Stop taking new calls, wait up to fifteen minutes for the calls in control to end, and hand the ones left to the other nodes ([draining](draining.md)) |
+| `drain/1` | `(TimeoutS)` | The same, waiting the seconds given |
+| `drain_status/0` |  | Whether the node is draining, what the calls it controls are doing, and whether its handover listener is running |
 | `enable_authz/0` |  | |
 | `enable_local_resource_authz/0` |  | |
 | `flush_acls/0` |  | |
@@ -64,6 +67,7 @@
 | `remove_acl/2` | `(Name,false) | (Name,true) | (Name,AsDefault)` | |
 | `remove_fs_node/1` | `(FSNode)` | |
 | `remove_fs_node/2` | `(FSNode,false) | (FSNode,true) | (FSNode,AsDefault)` | |
+| `restart_handover_listener/0` |  | Start the node's handover listener again after it failed too often to be kept running ([draining](draining.md)) |
 | `sbc_acls/0` |  | |
 | `sbc_acls/1` | `(false) | (true) | (AsDefault)` | |
 | `show_calls/0` |  | |

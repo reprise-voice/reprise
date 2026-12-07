@@ -65,7 +65,12 @@
                                    ]).
 -define(SHARED_QUEUE_NAME(CoreUUID), list_to_binary(["ecallmgr_amqp_fetch_dialplan_", kz_term:to_binary(CoreUUID)])).
 -define(SHARED_QUEUE_OPTIONS, [{'exclusive', 'false'}]).
--define(SHARED_CONSUME_OPTIONS, [{'exclusive', 'false'}]).
+%% Consumed under a tag named here, so that a node that is draining its
+%% calls can cancel it.
+-define(SHARED_CONSUMER_TAG, <<"ecallmgr_fs_amqp_fetch_dialplan">>).
+-define(SHARED_CONSUME_OPTIONS, [{'exclusive', 'false'}
+                                ,{'consumer_tag', ?SHARED_CONSUMER_TAG}
+                                ]).
 
 -type state() :: map().
 
@@ -108,7 +113,8 @@ bindings(#{share_type := hashed} = Map) ->
 -spec init(list()) -> {'ok', state()}.
 init([#{node := Node, share_type := ShareType} = Map]) ->
     lager:debug("starting new ecallmgr amqp fetch dialplan listener (~s) for ~s", [ShareType, Node]),
-    {'ok', Map}.
+    _ = ecallmgr_drain:subscribe(),
+    {'ok', Map#{consuming => 'false'}}.
 
 -spec handle_call(any(), kz_term:pid_ref(), state()) -> kz_types:handle_call_ret_state(state()).
 handle_call(_Request, _From, State) ->
@@ -120,8 +126,8 @@ handle_call(_Request, _From, State) ->
 %% @end
 %%------------------------------------------------------------------------------
 -spec handle_cast(any(), state()) -> kz_types:handle_cast_ret_state(state()).
-handle_cast({'gen_listener',{'is_consuming', _IsConsuming}}, State) ->
-    {'noreply', State};
+handle_cast({'gen_listener',{'is_consuming', IsConsuming}}, State) ->
+    {'noreply', maybe_withdraw(State#{consuming => IsConsuming})};
 handle_cast({'gen_listener',{'created_queue', _Q}}, State) ->
     {'noreply', State};
 handle_cast(_Cast, State) ->
@@ -134,6 +140,8 @@ handle_cast(_Cast, State) ->
 %% @end
 %%------------------------------------------------------------------------------
 -spec handle_info(any(), state()) -> kz_types:handle_info_ret_state(state()).
+handle_info({'ecallmgr_drain', 'draining'}, State) ->
+    {'noreply', maybe_withdraw(State)};
 handle_info(_Info, State) ->
     lager:debug("unhandled message: ~p", [_Info]),
     {'noreply', State}.
@@ -166,6 +174,35 @@ terminate(_Reason, _State) ->
 -spec code_change(any(), state(), any()) -> {'ok', state()}.
 code_change(_OldVsn, State, _Extra) ->
     {'ok', State}.
+
+%% A node that is draining its calls takes no more route requests. A request
+%% this listener was already handed is still answered: nothing else will.
+%%
+%% Hashed, the listener's own queue leaves the exchange that spreads a media
+%% server's requests over the queues bound to it, and the exchange spreads
+%% them over the queues that are left. The queue goes on being consumed, for
+%% what it was sent before it left.
+%%
+%% Shared, the listener stops consuming the queue it shares with the other
+%% nodes. Its tag is cancelled only while the channel has it: a cancel for
+%% a tag the channel does not have closes the channel.
+-spec maybe_withdraw(state()) -> state().
+maybe_withdraw(#{consuming := 'false'}=State) -> State;
+maybe_withdraw(State) ->
+    case ecallmgr_drain:is_draining() of
+        'false' -> State;
+        'true' -> withdraw(State)
+    end.
+
+-spec withdraw(state()) -> state().
+withdraw(#{share_type := 'hashed', node := Node}=State) ->
+    lager:info("draining: no longer taking route requests for ~s", [Node]),
+    gen_listener:rm_binding(self(), 'bind', ?HASHED_BIND(State)),
+    State;
+withdraw(#{share_type := 'queue', node := Node}=State) ->
+    lager:info("draining: no longer taking route requests for ~s", [Node]),
+    kz_amqp_util:basic_cancel(?SHARED_CONSUMER_TAG),
+    State#{consuming => 'false'}.
 
 -spec handle_req(kz_json:object(), kz_term:proplist()) -> 'ok'.
 handle_req(JObj, Props) ->

@@ -1400,7 +1400,7 @@ basic_consume(Queue) -> basic_consume(Queue, []).
 -spec basic_consume(kz_term:ne_binary(), consume_options()) -> 'ok' | {'error', any()}.
 basic_consume(Queue, Options) ->
     BC = #'basic.consume'{queue = Queue
-                         ,consumer_tag = <<>>
+                         ,consumer_tag = ?P_GET('consumer_tag', Options, <<>>)
                          ,no_local = ?P_GET('no_local', Options, 'false')
                          ,no_ack = ?P_GET('no_ack', Options, 'true')
                          ,exclusive = ?P_GET('exclusive', Options, 'true')
