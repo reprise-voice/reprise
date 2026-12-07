@@ -74,10 +74,17 @@ ready for the call, it is controlled where it was.
 
 Each node hears the media server's events on its own, and two nodes can hear
 the same event a moment apart. The node that took a call may have heard the
-running command finish just before its new process listened for it, while
-the old node had not yet heard it when the old process let go. So the old
-process forwards each command finishing that it hears from then on, and the
-new process acts on whichever copy reaches it first.
+running command finish, or the call's channel be replaced, just before its
+new process listened for it, while the old node had not yet heard it when
+the old process let go. So the old process forwards each command finishing
+and each replacement that it hears from then on, and the new process acts on
+whichever copy reaches it first.
+
+A command sent to the call before the new node answered for its address
+reaches only the old process, and can still be waiting there when the new
+node says it is ready. The old process acts on those first, so they run
+before the commands that reach the new process direct: a flush sent before
+a connect still comes first.
 
 The old process reads nothing else while it waits to hear that the call was
 taken, for three seconds at most. If it does not hear, because the node that

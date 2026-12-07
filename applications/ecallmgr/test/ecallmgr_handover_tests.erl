@@ -174,6 +174,15 @@ handover_test_() ->
     ,[{"a call moves with what it is running and what is waiting", fun a_call_moves_with_its_commands/0}
      ,{"a command sent to the old address is run once, on the new node", fun a_command_sent_to_the_old_address_is_run_once/0}
      ,{"a command the old process had not got to is not lost", fun a_command_the_old_process_had_not_got_to_is_not_lost/0}
+     ,{"a flush sent before the new node answered runs before a connect sent after"
+      ,fun a_flush_sent_before_the_answer_runs_before_a_connect/0
+      }
+     ,{"a channel replaced as the call moves is controlled by the new process"
+      ,fun a_channel_replaced_as_the_call_moves_is_followed/0
+      }
+     ,{"a replacement both processes hear is made once"
+      ,{'timeout', 10, fun a_replacement_heard_twice_is_made_once/0}
+      }
      ,{"a flush handled just before the call moves is not left half done"
       ,fun a_flush_just_before_the_move_is_not_left_half_done/0
       }
@@ -296,6 +305,88 @@ a_command_the_old_process_had_not_got_to_is_not_lost() ->
     ?assertEqual({New, <<"cmd-1">>}, ran()),
     ?assertEqual('nothing', ran(100)),
     stop([Old, New]).
+
+%% A caller on hold is connected to an agent: a flush to stop the hold
+%% media, then the connect. The flush reached only the old process, before
+%% the new node answered for its address, and the old process had not read
+%% it when the new node said it was ready. The connect reached both.
+a_flush_sent_before_the_answer_runs_before_a_connect() ->
+    CallId = <<"call-flush-then-connect">>,
+    Old = old_process(CallId),
+    send(Old, ?OLD_QUEUE, command(CallId, <<"hold">>)),
+    ?assertEqual({Old, <<"hold">>}, ran()),
+    'ok' = ecallmgr_call_control:handover(Old),
+    Offer = offered(),
+    'ok' = sys:suspend(Old),
+    meck:reset('freeswitch'),
+    send(Old, ?OLD_QUEUE, command(CallId, <<"flush">>, <<"flush">>)),
+    New = new_process(Offer, ?NEW_QUEUE),
+    'ok' = mailbox_holds(Old, 2, 200),
+    send(Old, ?OLD_QUEUE, command(CallId, <<"connect">>)),
+    'ok' = sys:resume(Old),
+    %% The flush breaks into the hold and its command runs, before the call
+    %% is given away.
+    ?assertEqual({Old, <<"flush">>}, ran()),
+    _ = eventually(Old, fun(#{handover := Handover}) -> Handover =:= 'moved' end),
+    _ = eventually(New, fun(#{handover := Handover}) -> Handover =:= 'undefined' end),
+    ?assertEqual('nothing', ran(200)),
+    %% The connect runs after it, once.
+    New ! execute_complete(CallId, <<"flush">>),
+    ?assertEqual({New, <<"connect">>}, ran()),
+    ?assertEqual('nothing', ran(200)),
+    ?assertEqual(1, meck:num_calls('freeswitch', 'api', [?NODE, 'uuid_break', <<CallId/binary, " all">>])),
+    stop([Old, New]).
+
+%% The new node heard the channel was replaced before the new process
+%% listened for it, and the old node heard it after the old process let go.
+a_channel_replaced_as_the_call_moves_is_followed() ->
+    CallId = <<"call-replaced">>,
+    Replacement = <<"leg-replacement">>,
+    Mocked = replacement_found(Replacement),
+    Old = old_process(CallId),
+    'ok' = ecallmgr_call_control:handover(Old),
+    Offer = offered(),
+    'ok' = sys:suspend(Old),
+    New = new_process(Offer, ?NEW_QUEUE),
+    'ok' = mailbox_holds(Old, 1, 200),
+    Old ! channel_replaced(CallId, ecallmgr_handover:fetch_id(Offer), Replacement),
+    'ok' = sys:resume(Old),
+    _ = eventually(New, fun(#{call_id := Id}) -> Id =:= Replacement end),
+    %% A command sent where the applications have always sent them runs on
+    %% the channel that replaced the call's.
+    send(Old, ?OLD_QUEUE, command(CallId, <<"cmd-1">>)),
+    ?assertEqual({New, <<"cmd-1">>}, ran()),
+    ?assert(meck:called('ecallmgr_call_command', 'exec_cmd', [?NODE, Replacement, '_'])),
+    stop([Old, New]),
+    meck:unload(Mocked).
+
+a_replacement_heard_twice_is_made_once() ->
+    CallId = <<"call-replaced-twice">>,
+    Replacement = <<"leg-replacement-2">>,
+    Mocked = replacement_found(Replacement),
+    Old = old_process(CallId),
+    'ok' = ecallmgr_call_control:handover(Old),
+    Offer = offered(),
+    'ok' = sys:suspend(Old),
+    New = new_process(Offer, ?NEW_QUEUE),
+    'ok' = mailbox_holds(Old, 1, 200),
+    Replaced = channel_replaced(CallId, ecallmgr_handover:fetch_id(Offer), Replacement),
+    Old ! Replaced,
+    New ! Replaced,
+    meck:reset('freeswitch'),
+    'ok' = sys:resume(Old),
+    _ = eventually(New, fun(#{call_id := Id}) -> Id =:= Replacement end),
+    _ = eventually(Old, fun(#{handover := Handover}) -> Handover =:= 'moved' end),
+    %% A process that is given a replacement channel names itself on it a
+    %% moment later.
+    timer:sleep(2500),
+    Named = [Call || {_Pid, {'freeswitch', 'api', [_Node, 'kz_uuid_setvar_multi_encoded', <<Leg:(byte_size(Replacement))/binary, " ", _/binary>>]}, _Result}=Call
+                         <- meck:history('freeswitch'),
+                     Leg =:= Replacement
+            ],
+    ?assertEqual(1, length(Named)),
+    stop([Old, New]),
+    meck:unload(Mocked).
 
 %% The flush breaks into what is running and sends the process an advance,
 %% which is behind the node's answer in its mailbox. The call is given away
@@ -834,6 +925,16 @@ answered(Pid, Tries) ->
         {'message_queue_len', _} -> 'ok'
     end.
 
+%% The media server has the channel `Replacement'.
+replacement_found(Replacement) ->
+    catch meck:unload('ecallmgr_fs_channel'),
+    meck:new('ecallmgr_fs_channel', ['passthrough', 'no_link']),
+    meck:expect('ecallmgr_fs_channel', 'fetch', fun(UUID) when UUID =:= Replacement -> {'ok', kz_json:new()};
+                                                    (_UUID) -> {'error', 'not_found'}
+                                                 end),
+    meck:expect('ecallmgr_fs_channel', 'fetch', fun(_UUID, _Format) -> {'error', 'not_found'} end),
+    'ecallmgr_fs_channel'.
+
 %% Waits for `Count' messages to be in the mailbox of a process that is not
 %% reading it.
 mailbox_holds(_Pid, _Count, 0) -> 'never';
@@ -901,6 +1002,13 @@ execute_complete(CallId, MsgId) ->
 channel_sync(CallId, FetchId) ->
     {'event', CallId, kz_json:from_list([{<<"Event-Name">>, <<"CHANNEL_SYNC">>}
                                         ,{<<"Call-ID">>, CallId}
+                                        ,{<<"Custom-Channel-Vars">>, kz_json:from_list([{<<"Fetch-ID">>, FetchId}])}
+                                        ])}.
+
+channel_replaced(CallId, FetchId, ReplacedBy) ->
+    {'event', CallId, kz_json:from_list([{<<"Event-Name">>, <<"CHANNEL_REPLACED">>}
+                                        ,{<<"Call-ID">>, CallId}
+                                        ,{<<"Replaced-By">>, ReplacedBy}
                                         ,{<<"Custom-Channel-Vars">>, kz_json:from_list([{<<"Fetch-ID">>, FetchId}])}
                                         ])}.
 

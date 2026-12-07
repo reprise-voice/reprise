@@ -735,19 +735,32 @@ advance_queue(How, #state{current_cmd_uuid=EventUUID
 advance('force_queue_advance', State) -> force_queue_advance(State);
 advance('forward_queue', State) -> forward_queue(State).
 
-%% The same, sent before the call is given away and not yet read. The
-%% snapshot would say the call waits on the command these tell this process
-%% to move on from, and after the call has moved this process reads them to
-%% no effect. So they are acted on first, and the snapshot has what follows.
-%% A command that finishes as soon as it runs sends another, which is read
-%% here too.
--spec advance_pending(state()) -> state().
-advance_pending(#state{call_id=CallId}=State) ->
+%% What this process has sent itself and not yet read when the call is
+%% given away: the advances above, and the commands it was sent, which it
+%% passes to itself as casts (`handle_command/2'). Those are behind the
+%% node's answer in the mailbox, though they reached this process before it.
+%%
+%% The snapshot would leave them out. After the call has moved this process
+%% reads an advance to no effect, and forwards a command behind the ones the
+%% new process has had direct since it answered for this process's address:
+%% a flush sent before a connect would break into the connect. So they are
+%% acted on first, in the order they were sent, and the snapshot has what
+%% they did. One sent while they are, such as the advance a command that
+%% finishes as soon as it runs sends, is read here too.
+-spec catch_up(state()) -> state().
+catch_up(#state{call_id=CallId}=State) ->
     receive
-        {'force_queue_advance', CallId} -> advance_pending(advance_queue('force_queue_advance', State));
-        {'forward_queue', CallId} -> advance_pending(advance_queue('forward_queue', State))
+        {'force_queue_advance', CallId} -> catch_up(advance_queue('force_queue_advance', State));
+        {'forward_queue', CallId} -> catch_up(advance_queue('forward_queue', State));
+        {'$gen_cast', {'dialplan', _JObj}=Dialplan} -> catch_up(cast_now(Dialplan, State));
+        {'$gen_cast', {'dialplan', _JObj, _Key}=Dialplan} -> catch_up(cast_now(Dialplan, State))
     after 0 -> State
     end.
+
+-spec cast_now(tuple(), state()) -> state().
+cast_now(Dialplan, State) ->
+    {'noreply', State1} = handle_cast(Dialplan, State),
+    State1.
 
 %%------------------------------------------------------------------------------
 %% @doc Allows listener to pass options to handlers.
@@ -830,7 +843,7 @@ handle_handover_ready(Ready, #state{handover={'offered', OfferId, TRef}
     case {ecallmgr_handover:offer_id(Ready), ecallmgr_handover:control_queue(Ready)} of
         {OfferId, <<To/binary>>} ->
             _ = erlang:cancel_timer(TRef),
-            State = advance_pending(State0),
+            State = catch_up(State0),
             ecallmgr_handover:publish_commit(To, OfferId, snapshot(State)),
             Deadline = erlang:monotonic_time('millisecond') + ?HANDOVER_TAKEN_TIMEOUT,
             case await_taken(OfferId, Deadline) of
@@ -918,11 +931,15 @@ handover_state({'moved', _To}) -> 'moved'.
 %% is this process's to act on: it stays to forward, and goes with the call.
 %%
 %% Each node hears of the call's events on its own, and the node that took
-%% the call may have heard that a command finished before the new process
-%% listened for it, while this node had not yet when this process let go.
-%% Then only this process hears it, and the new one would wait for it for
-%% as long as the call lasts. So it is forwarded too. One the new process
-%% heard as well is for a command it no longer waits on, and changes nothing.
+%% the call may have heard an event before the new process listened for it,
+%% while this node had not yet when this process let go. Then only this
+%% process hears it. Two such events matter, and are forwarded too: a
+%% command finishing, which the new process would otherwise wait for as long
+%% as the call lasts, and the call's channel being replaced, without which
+%% the new process would go on controlling a channel that has gone. A copy
+%% the new process heard as well changes nothing: the completion is of a
+%% command it no longer waits on, and the replacement is of a channel it
+%% no longer controls.
 -spec handle_info_moved(any(), state()) -> kz_types:handle_info_ret_state(state()).
 handle_info_moved({'event', CallId, JObj}, #state{call_id=CallId
                                                  ,handover={'moved', To}
@@ -931,7 +948,8 @@ handle_info_moved({'event', CallId, JObj}, #state{call_id=CallId
         <<"CHANNEL_DESTROY">> ->
             lager:debug("the call has ended, nothing more to forward"),
             {'stop', 'normal', State};
-        <<"CHANNEL_EXECUTE_COMPLETE">> ->
+        Forwarded when Forwarded =:= <<"CHANNEL_EXECUTE_COMPLETE">>;
+                       Forwarded =:= <<"CHANNEL_REPLACED">> ->
             ecallmgr_handover:publish_event(To, JObj),
             {'noreply', State};
         _Else ->

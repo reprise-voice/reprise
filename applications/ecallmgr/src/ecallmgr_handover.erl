@@ -25,7 +25,7 @@
 %%%   <li>`command', old to new, for as long as the old node lives: the
 %%%   commands that still reach the old process.</li>
 %%%   <li>`event', old to new, as long: each of the call's commands that the
-%%%   old node hears finish.</li>
+%%%   old node hears finish, and the call's channel being replaced.</li>
 %%% </ol>
 %%%
 %%% Only one of the two runs commands: the old one until it sends `commit',
@@ -60,18 +60,24 @@
 %%% processes, and it is run once: it is known by when it was published and
 %%% what it says (`key/2'), `commit' lists the ones the old process ran, and
 %%% the new process runs each of the others the first time it sees it,
-%%% whether the old process forwarded it or it came direct.
+%%% whether the old process forwarded it or it came direct. A command that
+%%% reached the old process before the new one answered for its address
+%%% reaches no other, and can still be waiting in the old process's mailbox
+%%% behind `ready'. The old process acts on those before it sends `commit',
+%%% so they are not run after the commands that came direct.
 %%%
 %%% The call's events need less care. Every node hears every event of every
 %%% media server it is connected to, but each hears them on its own, and not
 %%% in step with the other. The new process hears the call's events from the
 %%% moment it starts, and its node may have heard one a moment before that
 %%% the old node had not yet heard when the old process let go. Of those,
-%%% the one that matters is a command finishing: the new process would wait
-%%% for it for as long as the call lasts, running nothing more. So the old
-%%% process forwards the finishing of each command it hears after it let go
-%%% (`event'). One that both processes heard, or heard twice, is for a
-%%% command the new process no longer waits on, and changes nothing.
+%%% two matter. A command finishing: the new process would wait for it for
+%%% as long as the call lasts, running nothing more. And the call's channel
+%%% being replaced: the new process would go on controlling a channel that
+%%% has gone. So the old process forwards each of these it hears after it
+%%% let go (`event'). One that both processes heard, or heard twice, is of a
+%%% command the new process no longer waits on, or of a channel it no longer
+%%% controls, and changes nothing.
 %%%
 %%% Which node publishes a channel's events to the applications is a variable
 %%% of the channel, and the media server copies it from one leg of a call to
