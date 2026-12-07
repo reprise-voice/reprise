@@ -396,9 +396,13 @@ FST_SETUP_BEGIN()
 		switch_assert(fake.documents[DOC_FIXTURE]);
 		/* what the two ecallmgr nodes of the soak served: each its own node
 		 * name and build time, in a document of the same length */
-		fake.documents[DOC_OTHER_NODE] = document_with(fake.documents[DOC_FIXTURE], "node=\"ecallmgr@ecallmgr.example.com\"",
-													   "node=\"ecallmgr@ecallmg2.example.com\"");
-		fake.documents[DOC_OTHER_NODE] = document_with(fake.documents[DOC_OTHER_NODE], "timestamp=\"1788295114\"", "timestamp=\"1788301977\"");
+		{
+			char *named = document_with(fake.documents[DOC_FIXTURE], "node=\"ecallmgr@ecallmgr.example.com\"",
+										"node=\"ecallmgr@ecallmg2.example.com\"");
+
+			fake.documents[DOC_OTHER_NODE] = document_with(named, "timestamp=\"1788295114\"", "timestamp=\"1788301977\"");
+			free(named);
+		}
 		fake.documents[DOC_VARIABLE] = document_with(fake.documents[DOC_OTHER_NODE], "<variable name=\"origination_nested_vars\" value=\"true\"/>",
 													 "<variable name=\"origination_nested_vars\" value=\"false\"/>");
 		fake.documents[DOC_EVENT] = document_with(fake.documents[DOC_OTHER_NODE], "<param name=\"amqp-exchange\" value=\"cdr\"/>",
