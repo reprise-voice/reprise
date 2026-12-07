@@ -275,24 +275,45 @@ static int part_index(uint32_t part)
 	return i;
 }
 
-static void part_append(reprise_config_t *config, uint32_t part, const char *text)
+/* The parts while the document is read. Each grows on the heap and is
+ * written into the config's pool once, when the document is done
+ * (parts_finish): a part can be many pieces (every X-PRE-PROCESS, every
+ * <connection>), and a pool gives nothing back until it is destroyed, so
+ * appending there left a copy of the part behind for every piece. */
+typedef struct {
+	char *text[REPRISE_CONF_N_PARTS];
+	switch_size_t len[REPRISE_CONF_N_PARTS];
+	switch_size_t cap[REPRISE_CONF_N_PARTS];
+} part_builder_t;
+
+/* out of memory aborts here, as it does in switch_xml_toxml, which most
+ * of the text comes from, and in the pool the part ends up in */
+static void part_append(part_builder_t *parts, uint32_t part, const char *text)
 {
 	int i = part_index(part);
+	switch_size_t add;
 
 	if (i >= REPRISE_CONF_N_PARTS || zstr(text)) return;
-	config->parts[i] = config->parts[i]
-		? switch_core_sprintf(config->pool, "%s%s", config->parts[i], text)
-		: switch_core_strdup(config->pool, text);
+	add = strlen(text);
+	if (parts->len[i] + add + 1 > parts->cap[i]) {
+		switch_size_t cap = parts->cap[i] ? parts->cap[i] : 1024;
+
+		while (cap < parts->len[i] + add + 1) cap *= 2;
+		parts->text[i] = switch_must_realloc(parts->text[i], cap);
+		parts->cap[i] = cap;
+	}
+	memcpy(parts->text[i] + parts->len[i], text, add + 1);
+	parts->len[i] += add;
 }
 
 /* the element as the parser read it, written back out: the same element
  * gives the same text whatever surrounds it in the document */
-static void part_add(reprise_config_t *config, uint32_t part, switch_xml_t node)
+static void part_add(part_builder_t *parts, uint32_t part, switch_xml_t node)
 {
 	char *xml;
 
 	if (!node || !(xml = switch_xml_toxml(node, SWITCH_FALSE))) return;
-	part_append(config, part, xml);
+	part_append(parts, part, xml);
 	free(xml);
 }
 
@@ -309,17 +330,19 @@ static int part_text_cmp(const void *a, const void *b)
  * brokers among themselves for failover, behind the bootstrap ones and
  * the local zone (reprise_brokers_snapshot), so a document that lists
  * the same connections in another order is no change. */
-static void part_add_connections(reprise_config_t *config, switch_xml_t connections)
+static void part_add_connections(part_builder_t *parts, switch_xml_t connections)
 {
 	switch_xml_t conn;
 	char **texts;
 	int n = 0, i;
 
 	for (i = 0; connections->attr && connections->attr[i]; i += 2) {
-		part_append(config, REPRISE_CONF_CONNECTIONS,
-					switch_core_sprintf(config->pool, "%s=\"%s\"\n", connections->attr[i], switch_str_nil(connections->attr[i + 1])));
+		part_append(parts, REPRISE_CONF_CONNECTIONS, connections->attr[i]);
+		part_append(parts, REPRISE_CONF_CONNECTIONS, "=\"");
+		part_append(parts, REPRISE_CONF_CONNECTIONS, connections->attr[i + 1]);
+		part_append(parts, REPRISE_CONF_CONNECTIONS, "\"\n");
 	}
-	part_append(config, REPRISE_CONF_CONNECTIONS, "\n"); /* a part even with no attribute and no connection */
+	part_append(parts, REPRISE_CONF_CONNECTIONS, "\n"); /* a part even with no attribute and no connection */
 
 	for (conn = switch_xml_child(connections, "connection"); conn; conn = conn->next) n++;
 	if (!n || !(texts = calloc(n, sizeof(*texts)))) return;
@@ -329,10 +352,24 @@ static void part_add_connections(reprise_config_t *config, switch_xml_t connecti
 	n = i;
 	qsort(texts, n, sizeof(*texts), part_text_cmp);
 	for (i = 0; i < n; i++) {
-		part_append(config, REPRISE_CONF_CONNECTIONS, texts[i]);
+		part_append(parts, REPRISE_CONF_CONNECTIONS, texts[i]);
 		free(texts[i]);
 	}
 	free(texts);
+}
+
+/* each part into the config's pool, once, and the builder is empty again */
+static void parts_finish(part_builder_t *parts, reprise_config_t *config)
+{
+	int i;
+
+	for (i = 0; i < REPRISE_CONF_N_PARTS; i++) {
+		if (parts->text[i]) {
+			config->parts[i] = switch_core_strdup(config->pool, parts->text[i]);
+			free(parts->text[i]);
+		}
+	}
+	memset(parts, 0, sizeof(*parts));
 }
 
 uint32_t reprise_config_diff(reprise_config_t *a, reprise_config_t *b)
@@ -365,6 +402,7 @@ reprise_config_t *reprise_config_parse(const char *xml_str)
 	switch_memory_pool_t *pool = NULL;
 	reprise_config_t *config = NULL;
 	switch_xml_t doc = NULL, section, configuration, node;
+	part_builder_t parts;
 	char *dup = strdup(xml_str);
 
 	if (!dup) return NULL;
@@ -384,6 +422,7 @@ reprise_config_t *reprise_config_parse(const char *xml_str)
 		return NULL;
 	}
 
+	memset(&parts, 0, sizeof(parts));
 	switch_core_new_memory_pool(&pool);
 	config = switch_core_alloc(pool, sizeof(*config));
 	config->pool = pool;
@@ -392,25 +431,25 @@ reprise_config_t *reprise_config_parse(const char *xml_str)
 	if ((node = switch_xml_child(configuration, "connections"))) {
 		config->local_zone = pdup(pool, switch_xml_attr_soft(node, "local-zone"));
 		config->brokers = parse_connections(pool, node, &config->n_brokers);
-		part_add_connections(config, node);
+		part_add_connections(&parts, node);
 	}
 	if ((node = switch_xml_child(configuration, "amqp-profiles"))) {
 		config->amqp_profiles = parse_amqp_profiles(pool, node, &config->n_amqp_profiles);
-		part_add(config, REPRISE_CONF_AMQP, node);
+		part_add(&parts, REPRISE_CONF_AMQP, node);
 	}
 	if ((node = switch_xml_child(configuration, "definitions"))) {
 		reprise_definition_t *d;
 		config->definitions = reprise_definitions_parse(pool, node);
 		for (d = config->definitions; d; d = d->next) config->n_definitions++;
-		part_add(config, REPRISE_CONF_DEFINITIONS, node);
+		part_add(&parts, REPRISE_CONF_DEFINITIONS, node);
 	}
 	if ((node = switch_xml_child(configuration, "event-handlers"))) {
 		config->event_profiles = parse_event_profiles(pool, node, config->definitions, &config->n_event_profiles);
-		part_add(config, REPRISE_CONF_EVENTS, node);
+		part_add(&parts, REPRISE_CONF_EVENTS, node);
 	}
 	if ((node = switch_xml_child(configuration, "fetch-handlers"))) {
 		config->fetch_profiles = parse_fetch_profiles(pool, node, config->definitions, &config->n_fetch_profiles);
-		part_add(config, REPRISE_CONF_FETCH, node);
+		part_add(&parts, REPRISE_CONF_FETCH, node);
 	}
 	/* X-PRE-PROCESS elements (the community module's kz_xml_process:
 	 * set / exec-set / stun-set / env-set), kept in document order and
@@ -427,16 +466,17 @@ reprise_config_t *reprise_config_parse(const char *xml_str)
 			if (tail) tail->next = kv; else config->preprocess = kv;
 			tail = kv;
 			config->n_preprocess++;
-			part_add(config, REPRISE_CONF_VARIABLES, node);
+			part_add(&parts, REPRISE_CONF_VARIABLES, node);
 		}
 	}
 	if ((node = switch_xml_child(configuration, "variables"))) {
 		reprise_kv_t *kv;
 		config->variables = parse_params(pool, node, "variable");
 		for (kv = config->variables; kv; kv = kv->next) config->n_variables++;
-		part_add(config, REPRISE_CONF_VARIABLES, node);
+		part_add(&parts, REPRISE_CONF_VARIABLES, node);
 	}
 
+	parts_finish(&parts, config);
 	switch_xml_free(doc);
 
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
