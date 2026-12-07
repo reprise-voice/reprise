@@ -228,7 +228,7 @@ a_drain_does_not_offer_the_channels_of_calls_that_moved(_) ->
     _ = supervisor:start_child(?CALL_CONTROL_SUP, [(info(<<"call-1">>, <<"hold">>, 0))#{taken_after => 1}]),
     _ = call(<<"call-2">>, <<"bridge">>, 0),
     {'timeout', Result} = ecallmgr_drain:drain(0, ?HANDING_OVER),
-    Taken = gen_server:call(Listener, 'taken'),
+    Taken = gen_server:call(Listener, 'taken', 5000),
     'ok' = gen_server:stop(Listener),
     {"a drain does not offer the channels of calls that moved"
     ,[?_assertMatch(#{moved := 1, channels := 1}, Result)
@@ -242,7 +242,7 @@ a_call_taken_as_the_time_runs_out_is_counted_as_moved(_) ->
     Listener = handover_listener(0),
     _ = supervisor:start_child(?CALL_CONTROL_SUP, [(info(<<"call-1">>, <<"hold">>, 0))#{taken_in => 1500}]),
     {'timeout', Result} = ecallmgr_drain:drain(0, maps:put('answer_ms', 4000, ?HANDING_OVER)),
-    Taken = gen_server:call(Listener, 'taken'),
+    Taken = gen_server:call(Listener, 'taken', 5000),
     'ok' = gen_server:stop(Listener),
     {"a call taken as the time runs out is counted as moved"
     ,[?_assertMatch(#{moved := 1, left := []}, Result)
@@ -370,7 +370,7 @@ handover_listener(Channels) ->
 
 %% How many times it was asked, and stops it.
 asked_for_orphans(Listener) ->
-    Asked = gen_server:call(Listener, 'asked'),
+    Asked = gen_server:call(Listener, 'asked', 5000),
     'ok' = gen_server:stop(Listener),
     Asked.
 
