@@ -292,6 +292,24 @@ static switch_event_t *make_presence_in(const char *direction, const char *statu
 	return e;
 }
 
+/* a document with 300 X-PRE-PROCESS elements; the one at differs_at, if
+ * any, has another value */
+static char *many_preprocess_doc(int differs_at)
+{
+	switch_stream_handle_t doc = {0};
+	int i;
+
+	SWITCH_STANDARD_STREAM(doc);
+	doc.write_function(&doc, "<document type=\"freeswitch/xml\"><section name=\"configuration\">"
+					   "<configuration name=\"com.kazoo.conf\"><connections local-zone=\"east\"/>");
+	for (i = 0; i < 300; i++) {
+		doc.write_function(&doc, "<X-PRE-PROCESS cmd=\"set\" data=\"reprise_test_variable_%d=%s\"/>", i,
+						   i == differs_at ? "another value" : "the same value in every document");
+	}
+	doc.write_function(&doc, "<variables><variable name=\"v\" value=\"true\"/></variables></configuration></section></document>");
+	return (char *) doc.data;
+}
+
 FST_MINCORE_BEGIN("../conf")
 
 FST_SUITE_BEGIN(reprise)
@@ -1013,6 +1031,40 @@ FST_TEST_BEGIN(config_diff_connections_in_any_order)
 		fst_requires(other);
 		fst_check_int_equals(reprise_config_diff(base, other), cases[i].changed);
 		fst_check_int_equals(reprise_config_diff(other, base), cases[i].changed);
+		reprise_config_destroy(&other);
+	}
+	reprise_config_destroy(&base);
+}
+FST_TEST_END()
+
+/* A part made of many pieces (here 300 X-PRE-PROCESS elements and the
+ * <variables> after them) is the pieces in document order, each once:
+ * the same pieces compare equal, and a piece that differs anywhere among
+ * them, the first, one in the middle or the last, is a change in that
+ * part and in no other. */
+FST_TEST_BEGIN(config_diff_part_of_many_pieces)
+{
+	static const int differs_at[] = {-1, 0, 150, 299};
+	char *xml = many_preprocess_doc(-1);
+	reprise_config_t *base = reprise_config_parse(xml);
+	size_t i;
+
+	free(xml);
+	fst_requires(base);
+	fst_check_int_equals(base->n_preprocess, 300);
+	fst_requires(base->parts[5]);
+	fst_check(strstr(base->parts[5], "reprise_test_variable_0=") != NULL);
+	fst_check(strstr(base->parts[5], "reprise_test_variable_299=") != NULL);
+	fst_check(strstr(base->parts[5], "<variables>") > strstr(base->parts[5], "reprise_test_variable_299="));
+	for (i = 0; i < sizeof(differs_at) / sizeof(differs_at[0]); i++) {
+		reprise_config_t *other;
+
+		xml = many_preprocess_doc(differs_at[i]);
+		other = reprise_config_parse(xml);
+		free(xml);
+		fst_requires(other);
+		fst_check_int_equals(strlen(other->parts[5]) > 20000, 1);
+		fst_check_int_equals(reprise_config_diff(base, other), differs_at[i] < 0 ? 0 : REPRISE_CONF_VARIABLES);
 		reprise_config_destroy(&other);
 	}
 	reprise_config_destroy(&base);
