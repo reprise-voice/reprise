@@ -209,6 +209,10 @@ handover_test_() ->
      ,{"a process that took a call keeps it when the channel does not say it was kept"
       ,{'timeout', 30, fun a_process_whose_call_was_not_kept_stays/0}
       }
+     ,{"a call kept twice says on its channel it was kept from both offers"
+      ,{'timeout', 30, fun a_call_kept_twice_names_both_offers/0}
+      }
+     ,{"a process finds its offer among those the call was kept from", fun a_process_finds_its_offer_among_the_kept/0}
      ]
     }.
 
@@ -599,6 +603,36 @@ a_process_whose_call_was_not_kept_stays() ->
     _ = persistent_term:erase(?KEPT),
     stop([Old, New]).
 
+%% The process that took the call under the first offer can ask after the
+%% call was kept from the second, and must find its own offer there.
+a_call_kept_twice_names_both_offers() ->
+    CallId = <<"call-kept-from-two">>,
+    Old = old_process(CallId),
+    {First, Gone1} = keeps_its_call(Old),
+    {Second, Gone2} = keeps_its_call(Old),
+    Expected = kept_variables(CallId, Old, [Second, First]),
+    ?assertEqual('ok', meck:wait('freeswitch', 'api', [?NODE, 'kz_uuid_setvar_multi_encoded', Expected], 1000)),
+    exit(Gone1, 'kill'),
+    exit(Gone2, 'kill'),
+    stop([Old]).
+
+a_process_finds_its_offer_among_the_kept() ->
+    _ = persistent_term:erase(?KEPT),
+    meck:expect('freeswitch', 'api', fun channel_variables/3),
+    _ = ecallmgr_handover:keep_control(?NODE, <<"leg-kept">>, ?OLD_QUEUE, self()
+                                      ,ecallmgr_handover:kept(<<"offer-2">>, [<<"offer-1">>])
+                                      ),
+    Asked = [ecallmgr_handover:was_kept(?NODE, <<"leg-kept">>, OfferId)
+             || OfferId <- [<<"offer-1">>, <<"offer-2">>, <<"offer-3">>]
+            ],
+    Oldest = ecallmgr_handover:kept(<<"offer-9">>, [<<"offer-", (integer_to_binary(N))/binary>> || N <- lists:seq(8, 1, -1)]),
+    meck:expect('freeswitch', 'api', fun(_Node, _Command, _Arg) -> {'ok', <<"+OK">>} end),
+    _ = persistent_term:erase(?KEPT),
+    ?assertEqual(['true', 'true', 'false'], Asked),
+    ?assertEqual(8, length(Oldest)),
+    ?assertEqual(<<"offer-9">>, hd(Oldest)),
+    ?assertNot(lists:member(<<"offer-1">>, Oldest)).
+
 %%%=============================================================================
 %%% Stand-ins
 %%%=============================================================================
@@ -637,8 +671,16 @@ control_variables(CallId, Queue, Pid) ->
                    ,";Call-Control-Node=", kz_term:to_binary(node())
                    ]).
 
-%% What a process that kept the call it gave away under `Offer' writes on
-%% the call's channel.
+%% What a process that kept the call it gave away under `Offer', or under
+%% each of `Offers', the latest first, writes on the call's channel.
+kept_variables(CallId, Pid, [_|_]=Offers) ->
+    list_to_binary([CallId
+                   ," ^^;Call-Control-Queue=", kapi:encode_pid(?OLD_QUEUE, Pid)
+                   ,";Call-Control-PID=", kz_term:to_binary(Pid)
+                   ,";ecallmgr_Ecallmgr-Node=", kz_term:to_binary(node())
+                   ,";Call-Control-Node=", kz_term:to_binary(node())
+                   ,";Call-Control-Kept=", kz_binary:join([ecallmgr_handover:offer_id(Offer) || Offer <- Offers], <<",">>)
+                   ]);
 kept_variables(CallId, Pid, Offer) ->
     list_to_binary([CallId
                    ," ^^;Call-Control-Queue=", kapi:encode_pid(?OLD_QUEUE, Pid)

@@ -48,7 +48,9 @@
 %%% offer it kept the call from on the call's channel (`keep_control/5'), and
 %%% the new process, once the old one has had time to give up on it, asks the
 %%% media server whether its offer is written there (`was_kept/3') and lets
-%%% go of the call if it is.
+%%% go of the call if it is. The old process writes every offer it kept the
+%%% call from, the last few of them: the call can be offered again and kept
+%%% once more before a process that took it under the first offer asks.
 %%%
 %%% The applications that command the call are told nothing. They go on
 %%% sending to the address they have, which names the old process and the old
@@ -135,6 +137,7 @@
         ,legs/2
         ,take_control/4
         ,keep_control/5
+        ,kept/2
         ,was_kept/3
         ,take_events/2
         ,adopt_events/3
@@ -156,10 +159,15 @@
 %% How long a command is remembered for, which is longer than the old node
 %% outlives the handover.
 -define(REMEMBER_MS, 2 * ?MILLISECONDS_IN_MINUTE).
-%% The channel variable a process that kept a call writes the offer under.
+%% The channel variable a process that kept a call writes the offers under.
 %% The media server does not copy it from one leg to the other at a bridge,
 %% as it does the variables that name the call's control.
 -define(KEPT_VARIABLE, <<"Call-Control-Kept">>).
+%% How many of the offers it kept a call from a process writes there. A
+%% process given the call under an offer asks a few seconds later whether
+%% it was kept, and a process keeps a call no sooner than a few seconds
+%% after it offered it, so only the last two or three are still asked about.
+-define(KEPT_OFFERS, 8).
 
 %% An address a call's control is known by: the name of a node's control
 %% queue, and the process on that node as the address spells it.
@@ -482,14 +490,22 @@ legs(CallId, OtherLegs) ->
 take_control(Node, UUID, ControlQ, Pid) ->
     freeswitch:api(Node, 'kz_uuid_setvar_multi_encoded', control_vars(UUID, ControlQ, Pid)).
 
-%% The same, for the process that gave the call away under the offer
-%% `OfferId' and did not hear it was taken. The offer is written on the
-%% channel with the rest, for the process that did take it to find.
--spec keep_control(atom(), kz_term:ne_binary(), kz_term:ne_binary(), pid(), kz_term:ne_binary()) ->
+%% The same, for the process that gave the call away under the offers
+%% `OfferIds' and did not hear it was taken. The offers are written on the
+%% channel with the rest, for the processes that did take it to find. All
+%% of them, and not the last alone: a process that took the call under one
+%% offer may ask after the call was kept from the next.
+-spec keep_control(atom(), kz_term:ne_binary(), kz_term:ne_binary(), pid(), kz_term:ne_binaries()) ->
           freeswitch:fs_api_return().
-keep_control(Node, UUID, ControlQ, Pid, OfferId) ->
-    Arg = <<(control_vars(UUID, ControlQ, Pid))/binary, ";", ?KEPT_VARIABLE/binary, "=", OfferId/binary>>,
+keep_control(Node, UUID, ControlQ, Pid, OfferIds) ->
+    Arg = <<(control_vars(UUID, ControlQ, Pid))/binary
+           ,";", ?KEPT_VARIABLE/binary, "=", (kz_binary:join(OfferIds, <<",">>))/binary
+          >>,
     freeswitch:api(Node, 'kz_uuid_setvar_multi_encoded', Arg).
+
+%% The offers a process has kept its call from, with `OfferId' the latest.
+-spec kept(kz_term:ne_binary(), kz_term:ne_binaries()) -> kz_term:ne_binaries().
+kept(OfferId, Kept) -> lists:sublist([OfferId | Kept], ?KEPT_OFFERS).
 
 -spec control_vars(kz_term:ne_binary(), kz_term:ne_binary(), pid()) -> kz_term:ne_binary().
 control_vars(UUID, ControlQ, Pid) ->
@@ -502,12 +518,13 @@ control_vars(UUID, ControlQ, Pid) ->
                    ]).
 
 %% Whether the channel `UUID' says the call given away under the offer
-%% `OfferId' was kept by the process that offered it. A media server that
+%% `OfferId' was kept by the process that offered it, among the offers it
+%% kept the call from. A media server that
 %% does not answer, or a channel that is gone, says nothing either way.
 -spec was_kept(atom(), kz_term:ne_binary(), kz_term:ne_binary()) -> boolean().
 was_kept(Node, UUID, OfferId) ->
     case freeswitch:api(Node, 'uuid_getvar', <<UUID/binary, " ", ?KEPT_VARIABLE/binary>>) of
-        {'ok', Value} -> string:trim(Value) =:= OfferId;
+        {'ok', Value} -> lists:member(OfferId, binary:split(string:trim(Value), <<",">>, ['global']));
         _Error -> 'false'
     end.
 

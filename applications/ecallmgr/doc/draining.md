@@ -101,7 +101,9 @@ The process that was told to let go may not hear that either. So the old
 process also writes the offer on the call's channel, in `Call-Control-Kept`,
 and a process that took a call asks the media server five seconds later
 whether the channel carries its offer. If it does, the call was kept, and the
-process lets go of it. Until then both hold the call's commands, and a
+process lets go of it. The old process writes there every offer it kept the
+call from, the latest eight, since the call can be offered again and kept
+once more before a process given it under the first offer asks. Until then both hold the call's commands, and a
 command that arrives in those seconds can be run by both.
 
 A call that was being given to another node when the time to hand over ran

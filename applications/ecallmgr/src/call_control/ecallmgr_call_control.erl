@@ -139,7 +139,7 @@
                ,aliases = [] :: ecallmgr_handover:aliases()
                ,ran = #{} :: ecallmgr_handover:remembered()
                ,took :: kz_term:api_ne_binary()
-               ,kept :: kz_term:api_ne_binary()
+               ,kept = [] :: kz_term:ne_binaries()
                }).
 -type state() :: #state{}.
 
@@ -151,7 +151,7 @@
 %% process took it, on the nodes that handed it over, `ran' the commands
 %% run since there was another process that could be sent them too, and
 %% `took' the offer this process took the call under, and `kept' the last
-%% offer it gave the call away under and kept it from.
+%% offers it gave the call away under and kept it from, the latest first.
 -type handover() :: 'undefined' |
                     {'offered', kz_term:ne_binary(), reference()} |
                     {'moved', kz_term:ne_binary()}.
@@ -453,9 +453,9 @@ committed_call_id(Node, OfferedCallId, CallId) ->
 take_channels(State) ->
     take_channels(State, 'undefined').
 
-%% `Kept' is the offer a process that keeps its call gave it away under,
-%% which it leaves on the channel for the process that took the call.
--spec take_channels(state(), kz_term:api_ne_binary()) -> 'ok'.
+%% `Kept' are the offers a process that keeps its call gave it away under,
+%% which it leaves on the channel for the processes that took the call.
+-spec take_channels(state(), kz_term:ne_binaries() | 'undefined') -> 'ok'.
 take_channels(#state{node=Node
                     ,call_id=CallId
                     ,control_q=ControlQ
@@ -467,8 +467,8 @@ take_channels(#state{node=Node
     Address = kapi:encode_pid(ControlQ),
     _ = kz_process:spawn(fun() ->
                                  _ = case Kept of
-                                         'undefined' -> ecallmgr_handover:take_control(Node, CallId, Address, Self);
-                                         _ -> ecallmgr_handover:keep_control(Node, CallId, Address, Self, Kept)
+                                         [_|_] -> ecallmgr_handover:keep_control(Node, CallId, Address, Self, Kept);
+                                         _None -> ecallmgr_handover:take_control(Node, CallId, Address, Self)
                                      end,
                                  lists:foreach(fun(Leg) -> ecallmgr_handover:take_events(Node, Leg) end
                                               ,ecallmgr_handover:legs(CallId, OtherLegs)
@@ -482,7 +482,7 @@ take_channels(#state{node=Node
 %% process that kept the call named itself, and after the process that took
 %% the call when it was offered again did. By now it has happened if it was
 %% going to, so the process that has the call names itself once more, with
-%% the offer it last kept the call from if it kept it. Not while the call
+%% the offers it kept the call from if it kept it. Not while the call
 %% is on offer, when the process that takes it may be naming itself: an
 %% offer is over in ?HANDOVER_TIMEOUT, one way or the other. And not once
 %% the call has moved.
@@ -823,9 +823,10 @@ handle_handover_ready(Ready, #state{handover={'offered', OfferId, TRef}
                                  ,[To, kz_json:get_value(<<"Node">>, Ready)]
                                  ),
                     ecallmgr_handover:publish_abort(To, OfferId),
-                    take_channels(State, OfferId),
+                    Kept = ecallmgr_handover:kept(OfferId, State#state.kept),
+                    take_channels(State, Kept),
                     _ = erlang:send_after(?HANDOVER_NAME_AGAIN, self(), 'handover_name_again'),
-                    State#state{handover='undefined', kept=OfferId}
+                    State#state{handover='undefined', kept=Kept}
             end;
         _Else ->
             refuse_handover(Ready),
