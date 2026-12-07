@@ -84,6 +84,7 @@ static struct {
 	int started;
 	volatile int stopping; /* restart: stream threads leave their loop */
 	reprise_carry_t *carry; /* under the mutex: filled by a restart's stop, emptied by its start */
+	uint64_t discarded;     /* under the mutex: carried events no stream took */
 } events;
 
 void reprise_events_init(switch_memory_pool_t *pool)
@@ -138,10 +139,12 @@ static reprise_carry_t *carry_for(const char *name)
  * out would hold the restart, with every binding already gone, for as
  * long as this stream's broker took to answer or to time out, and a
  * changed broker list is one reason to be restarting. At unload nothing
- * replaces the stream, and they are dropped, counted and logged. */
+ * replaces the stream, and they are dropped, counted and logged. A
+ * stream with nothing queued leaves nothing behind, so the start that
+ * follows has nothing to report for it. */
 static void stream_carry_out(reprise_stream_t *stream)
 {
-	reprise_carry_t *carry = reprise_globals.running ? carry_for(stream->name) : NULL;
+	reprise_carry_t *carry = NULL;
 	uint64_t dropped = 0;
 	void *pop;
 
@@ -150,6 +153,7 @@ static void stream_carry_out(reprise_stream_t *stream)
 
 		if (!msg) continue; /* reprise_events_stop's wake-up */
 		stream_account(stream, msg->body_len, 0);
+		if (!carry && reprise_globals.running) carry = carry_for(stream->name);
 		if (carry) {
 			msg->next = NULL;
 			if (carry->tail) carry->tail->next = msg; else carry->head = msg;
@@ -194,15 +198,24 @@ static void stream_carry_in(reprise_stream_t *stream)
 		}
 	}
 	stream->dropped += dropped;
-	switch_log_printf(SWITCH_CHANNEL_LOG, dropped ? SWITCH_LOG_WARNING : SWITCH_LOG_INFO,
-					  "event stream %s took over %" SWITCH_UINT64_T_FMT " events queued before the restart"
-					  " (%" SWITCH_UINT64_T_FMT " did not fit)\n", stream->name, taken, dropped);
+	if (dropped) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "event stream %s took over %" SWITCH_UINT64_T_FMT " events queued before the restart;"
+						  " %" SWITCH_UINT64_T_FMT " more did not fit and are not published\n",
+						  stream->name, taken, dropped);
+	} else if (taken) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+						  "event stream %s took over %" SWITCH_UINT64_T_FMT " events queued before the restart\n",
+						  stream->name, taken);
+	}
 	free(carry->name);
 	free(carry);
 }
 
 /* what no stream took: the new document has no stream of that name, or
- * the module is unloading (events.mutex held) */
+ * the module is unloading (events.mutex held). The stream that counted
+ * them as queued is gone, so reprise status shows the count on a line of
+ * its own. */
 static void carry_discard(void)
 {
 	reprise_carry_t *carry;
@@ -215,9 +228,13 @@ static void carry_discard(void)
 			carry->head = msg->next;
 			msg_free(msg);
 		}
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-						  "event stream %s is gone: %" SWITCH_UINT64_T_FMT " events queued before the restart not published\n",
-						  carry->name, carry->count);
+		if (carry->count) {
+			events.discarded += carry->count;
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "event stream %s is gone: %" SWITCH_UINT64_T_FMT
+							  " events queued before the restart not published\n",
+							  carry->name, carry->count);
+		}
 		free(carry->name);
 		free(carry);
 	}
@@ -651,6 +668,10 @@ void reprise_events_status(switch_stream_handle_t *stream)
 							   " failed=%" SWITCH_UINT64_T_FMT " dropped=%" SWITCH_UINT64_T_FMT " backlog=%" SWITCH_SIZE_T_FMT "B\n",
 							   s->name, s->pub->connected_broker ? s->pub->connected_broker : "(idle)",
 							   s->queued, s->published, s->failed, s->dropped, bytes);
+	}
+	if (events.discarded) {
+		stream->write_function(stream, "  %" SWITCH_UINT64_T_FMT " events queued before a restart had no stream to take them\n",
+							   events.discarded);
 	}
 	stream->write_function(stream, "event bindings (seen/published/filtered/key-missing):\n");
 	for (b = events.bindings; b; b = b->next) {

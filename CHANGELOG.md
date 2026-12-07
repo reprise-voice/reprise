@@ -224,7 +224,8 @@ All notable changes to Reprise are recorded here. The format follows
   now queue until they are unbound, and the stream that replaces a stopped
   one takes over its queue, in order, so the stop does not wait on the
   broker. Events queued for a stream the new configuration does not have
-  are counted and logged. Events the switch fires between the unbind and
+  are logged and counted in `reprise status`; a stream that had nothing
+  queued logs nothing. Events the switch fires between the unbind and
   the new bind are still not seen.
 - Kamailio replaces an AMQP channel the broker closed. A publish to an
   exchange that does not exist closes its channel, and at start-up the
