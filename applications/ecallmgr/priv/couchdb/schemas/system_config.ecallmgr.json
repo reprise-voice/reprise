@@ -383,6 +383,12 @@
             "minimum": 1,
             "type": "integer"
         },
+        "sync_channels_recheck_ms": {
+            "default": 10000,
+            "description": "ecallmgr how long a channel sync waits before it asks a FreeSWITCH node again about channels the node did not answer for",
+            "minimum": 0,
+            "type": "integer"
+        },
         "tcp_packet_type": {
             "default": 2,
             "description": "ecallmgr tcp packet type",

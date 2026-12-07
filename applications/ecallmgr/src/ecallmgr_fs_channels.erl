@@ -1134,36 +1134,112 @@ sync_node_channels(Node, Remove, Add) ->
               ,[Node, length(Remove), length(Add), Concurrency]
               ),
     Start = erlang:monotonic_time('millisecond'),
-    Removed = run_bounded(fun(UUID) -> remove_unlisted(Node, UUID) end, Remove, Concurrency),
+    {Removed, Unchecked} = ask_unlisted(Node, Remove, Concurrency),
     Renewed = run_bounded(fun(UUID) -> renew_channel(Node, UUID, PublishReconnect) end
                          ,Add
                          ,Concurrency
                          ),
     lager:info("synced channels of ~s in ~b ms: ~p"
               ,[Node, erlang:monotonic_time('millisecond') - Start, count_results(Removed ++ Renewed)]
-              ).
+              ),
+    recheck_unlisted(Node, Unchecked, Concurrency, 1).
 
 %%------------------------------------------------------------------------------
-%% @doc Remove a cached channel the node did not list, unless FreeSWITCH
-%% has it.
+%% @doc Ask the node about each cached channel it did not list. Returns what
+%% became of each, and the channels it did not answer for.
+%% @end
+%%------------------------------------------------------------------------------
+-spec ask_unlisted(atom(), kz_term:ne_binaries(), pos_integer()) ->
+          {[unlisted() | {'crashed', any()}], kz_term:ne_binaries()}.
+ask_unlisted(Node, UUIDs, Concurrency) ->
+    Asked = run_bounded(fun(UUID) -> {'asked', UUID, remove_unlisted(Node, UUID)} end, UUIDs, Concurrency),
+    {[case A of {'asked', _UUID, Result} -> Result; Crashed -> Crashed end || A <- Asked]
+    ,[UUID || {'asked', UUID, 'unchecked'} <- Asked]
+    }.
+
+%%------------------------------------------------------------------------------
+%% @doc Ask again, a little later, about the unlisted channels the node did
+%% not answer for.
+%%
+%% Nothing else would: a node is synced when it starts, when the broker
+%% returns and when its heartbeat was late, so a channel kept as unchecked
+%% could stay cached until the broker next restarted, counted against its
+%% account's limits and shown in channel queries. A few more questions
+%% settle most of them; one the node still does not answer for is kept and
+%% said so, and the node's next sync asks again.
+%%
+%% A channel destroyed meanwhile, or now on another node, is not asked
+%% about.
+%% @end
+%%------------------------------------------------------------------------------
+-define(RECHECK_ATTEMPTS, 3).
+-define(RECHECK_MS_KEY, <<"sync_channels_recheck_ms">>).
+-define(RECHECK_MS, 10 * ?MILLISECONDS_IN_SECOND).
+
+-spec recheck_unlisted(atom(), kz_term:ne_binaries(), pos_integer(), pos_integer()) -> 'ok'.
+recheck_unlisted(_Node, [], _Concurrency, _Attempt) -> 'ok';
+recheck_unlisted(Node, Unchecked, _Concurrency, Attempt)
+  when Attempt > ?RECHECK_ATTEMPTS ->
+    lager:warning("~s still did not say whether it has ~b channels it did not list, after asking ~b times more:"
+                  " keeping them until its next sync (~p)"
+                 ,[Node, length(Unchecked), ?RECHECK_ATTEMPTS, Unchecked]
+                 );
+recheck_unlisted(Node, Unchecked, Concurrency, Attempt) ->
+    timer:sleep(erlang:max(0, kapps_config:get_integer(?APP_NAME, ?RECHECK_MS_KEY, ?RECHECK_MS))),
+    Cached = [UUID || UUID <- Unchecked, is_cached_on(Node, UUID)],
+    {Results, Still} = ask_unlisted(Node, Cached, Concurrency),
+    lager:info("asked ~s again (~b of ~b) about ~b channels it did not list: ~p"
+              ,[Node, Attempt, ?RECHECK_ATTEMPTS, length(Cached), count_results(Results)]
+              ),
+    recheck_unlisted(Node, Still, Concurrency, Attempt + 1).
+
+-spec is_cached_on(atom(), kz_term:ne_binary()) -> boolean().
+is_cached_on(Node, UUID) ->
+    case ets:lookup(?CHANNELS_TBL, UUID) of
+        [#channel{node=Node}] -> 'true';
+        _ -> 'false'
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Remove a cached channel the node did not list, once FreeSWITCH has
+%% said it does not have it.
 %%
 %% The list is taken before the sync is handled: a channel whose
 %% CHANNEL_CREATE was inserted in between is cached but not listed, and
 %% removing it (with a disconnect, if handled here) would drop a live call
-%% from the cache. FreeSWITCH confirming the channel keeps it; a channel it
-%% does not have, or that cannot be checked, is removed as the list says.
+%% from the cache. FreeSWITCH confirming the channel keeps it, and its
+%% saying it has no such channel removes it.
+%%
+%% A channel that cannot be asked about is kept. It used to be removed as
+%% the list says, which was a guess made once, when a node started and
+%% carried little. A sync now follows every broker return and every late
+%% heartbeat, on a node in full traffic, and the disconnect published for a
+%% channel handled here is taken as the channel's end by whoever holds the
+%% call: a question that timed out hung up a caller who was talking. The
+%% sync asks about it again a few times (see recheck_unlisted/4).
+%%
+%% Only FreeSWITCH's own `false' says the channel is gone. Any other answer
+%% is no answer to the question, an ok one included: a node that has no
+%% `uuid_exists' to run answers `+OK uuid_exists not available'.
 %% @end
 %%------------------------------------------------------------------------------
--spec remove_unlisted(atom(), kz_term:ne_binary()) -> 'removed' | 'kept'.
+-type unlisted() :: 'removed' | 'kept' | 'unchecked'.
+
+-spec remove_unlisted(atom(), kz_term:ne_binary()) -> unlisted().
 remove_unlisted(Node, UUID) ->
     kz_log:put_callid(UUID),
     case freeswitch:api(Node, 'uuid_exists', UUID) of
         {'ok', <<"true">>} ->
             lager:debug("channel ~s is on ~s but was not listed (started meanwhile), keeping it", [UUID, Node]),
             'kept';
-        _Else ->
+        {'ok', <<"false">>} ->
             _ = delete_and_maybe_disconnect(Node, UUID, ets:lookup(?CHANNELS_TBL, UUID)),
-            'removed'
+            'removed';
+        _Else ->
+            lager:warning("channel ~s was not listed by ~s, which did not say whether it has it (~p): keeping it"
+                         ,[UUID, Node, _Else]
+                         ),
+            'unchecked'
     end.
 
 -spec renew_channel(atom(), kz_term:ne_binary(), boolean()) ->

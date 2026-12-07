@@ -90,5 +90,66 @@ FST_TEST_BEGIN(missing_body)
 	switch_event_destroy(&event);
 }
 FST_TEST_END()
+/* ecallmgr removes from its caches whatever a listing leaves out: only the
+ * node's own list, or the empty list of a node with nothing to answer the
+ * command, is answered ok */
+FST_TEST_BEGIN(a_listing_that_ran_is_answered_as_it_is)
+{
+	char *out = strdup("<conferences><conference name=\"one\"/></conferences>");
+	fst_check(api_listing(1, SWITCH_STATUS_SUCCESS, &out, "<", "<conferences></conferences>") == 1);
+	fst_check_string_equals(out, "<conferences><conference name=\"one\"/></conferences>");
+	free(out);
+
+	out = strdup("[]");
+	fst_check(api_listing(1, SWITCH_STATUS_SUCCESS, &out, "{[", "{\"row_count\":0,\"rows\":[]}") == 1);
+	fst_check_string_equals(out, "[]");
+	free(out);
+}
+FST_TEST_END()
+
+FST_TEST_BEGIN(a_listing_nothing_answers_is_the_empty_list)
+{
+	char *out = NULL;
+	fst_check(api_listing(0, SWITCH_STATUS_NOTFOUND, &out, "<", "<conferences></conferences>") == 1);
+	fst_check_string_equals(out, "<conferences></conferences>");
+	free(out);
+
+	/* the minimal core loads no modules: nothing answers `conference` */
+	out = NULL;
+	fst_check(api_dispatch("conference", "xml_list", &out) == 1);
+	fst_check_string_equals(out, "<conferences></conferences>");
+	free(out);
+}
+FST_TEST_END()
+
+FST_TEST_BEGIN(a_listing_that_failed_is_an_error)
+{
+	char *out = strdup("");
+	fst_check(api_listing(1, SWITCH_STATUS_FALSE, &out, "<", "<conferences></conferences>") == 0);
+	fst_check_string_equals(out, "-ERR no list");
+	free(out);
+
+	/* the command ran and answered with something that is no list */
+	out = strdup("+OK");
+	fst_check(api_listing(1, SWITCH_STATUS_SUCCESS, &out, "{[", "{\"row_count\":0,\"rows\":[]}") == 0);
+	fst_check_string_equals(out, "-ERR +OK");
+	free(out);
+
+	out = strdup("-ERR Database error!");
+	fst_check(api_listing(1, SWITCH_STATUS_SUCCESS, &out, "{[", "{\"row_count\":0,\"rows\":[]}") == 0);
+	fst_check_string_equals(out, "-ERR Database error!");
+	free(out);
+
+	/* a list that came with a failure is not taken for the node's list */
+	out = strdup("<conferences></conferences>");
+	fst_check(api_listing(1, SWITCH_STATUS_FALSE, &out, "<", "<conferences></conferences>") == 0);
+	fst_check(!strncmp(out, "-ERR", 4));
+	free(out);
+
+	out = NULL;
+	fst_check(api_listing(0, SWITCH_STATUS_MEMERR, &out, "<", "<conferences></conferences>") == 0);
+	fst_check(out == NULL);
+}
+FST_TEST_END()
 FST_SUITE_END()
 FST_MINCORE_END()

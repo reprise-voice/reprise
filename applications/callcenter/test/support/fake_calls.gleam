@@ -17,6 +17,7 @@ import callcenter/types.{
   type Member, type OfferId, type OfferReply, type Presence,
 }
 import gleam/dict.{type Dict}
+import gleam/erlang/atom
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/erlang/reference
 import gleam/list
@@ -69,6 +70,7 @@ pub opaque type Message {
   WillPresent(call_id: String, presence: Option(Presence), done: Subject(Nil))
   Presentations(done: Subject(List(Presented)))
   ActorDied(done: Subject(Nil))
+  ActorShutDown(done: Subject(Nil))
   ActorEnded(done: Subject(Nil))
   PresentNow(call_id: String, presence: Presence, done: Subject(Nil))
   RefuseJoins(done: Subject(Nil))
@@ -246,6 +248,13 @@ pub fn actor_died(fake: Fake) -> Nil {
   process.sleep(20)
 }
 
+/// The waiting callers' actors are shut down by their supervisor, as they
+/// are when their shard's tree ends: nobody is joined to a new one here.
+pub fn actor_shut_down(fake: Fake) -> Nil {
+  process.call(fake.subject, 5000, ActorShutDown)
+  process.sleep(20)
+}
+
 /// A caller's actor says now, after their join, where they stand: what a
 /// joined `resumed` whose answer was held back (`will_say_nothing`) says
 /// once it has found out.
@@ -338,6 +347,12 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
     }
     ActorDied(done) -> {
       process.kill(state.actor)
+      process.send(done, Nil)
+      let #(pid, end) = ender()
+      actor.continue(State(..state, actor: pid, actor_end: end))
+    }
+    ActorShutDown(done) -> {
+      shut_down(state.actor, atom.create("shutdown"))
       process.send(done, Nil)
       let #(pid, end) = ender()
       actor.continue(State(..state, actor: pid, actor_end: end))
@@ -437,3 +452,6 @@ pub fn nothing() -> config.Calls {
     positioned: fn(_member, _position, _waiting, _available) { Nil },
   )
 }
+
+@external(erlang, "erlang", "exit")
+fn shut_down(pid: Pid, reason: atom.Atom) -> Bool

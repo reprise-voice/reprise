@@ -247,6 +247,9 @@ type State {
     /// When this actor started, in the VM's monotonic milliseconds: a
     /// stall of the node after it is the shard maybe lost (`hooks.fresh`).
     since: Int,
+    /// The Gregorian second this node last lost a member consumer, as it
+    /// stood when this actor started; 0 when it never had (`held_before`).
+    lost: Int,
   )
 }
 
@@ -309,6 +312,11 @@ pub type Hooks {
     /// Whether a process of the shard started at this monotonic millisecond
     /// may still act for it: `stall.fresh` on a node.
     fresh: fn(Int) -> Bool,
+    /// The Gregorian second before which a caller's join is not this
+    /// node's to take at the broker's word (`held_before`), or 0 when there
+    /// is none: on a node, the later of its start and the last time it lost
+    /// a member consumer it had not given up (`unseen_before`).
+    lost: fn() -> Int,
   )
 }
 
@@ -363,6 +371,7 @@ pub fn hooks(count: Int, start_offer: StartOffer) -> Hooks {
     settle: listener.ack,
     count: Some(count),
     fresh: stall.fresh,
+    lost: unseen_before,
   )
 }
 
@@ -748,6 +757,7 @@ fn start_actor(
       tombstones: tombstones.new(),
       hooks: hooks,
       since: stall.now_ms(),
+      lost: hooks.lost(),
     ))
     |> actor.selecting(
       process.new_selector()
@@ -1695,11 +1705,63 @@ fn account_of(state: State, pid: Pid) -> Option(String) {
 fn hand_over(state: State, caller: types.Member) -> State {
   case dict.get(state.dispatchers, caller.account_id) {
     Ok(to) -> {
-      tell(state, to, caller, False)
+      tell(state, to, caller, held_before(state, caller))
       state
     }
     Error(Nil) -> start_for(state, caller.account_id)
   }
+}
+
+/// How far a caller's join, stamped by the node their callflow runs on, may
+/// be ahead of this node's clock and still count as before the loss: the
+/// stamp is whole seconds, and two nodes' clocks are not one.
+///
+/// One second holds for nodes whose clocks are kept together, which the
+/// rest of the cluster asks of them too. Where they are not, the margin
+/// errs both ways and the two errors do not cost the same. A node whose
+/// clock runs behind this one's stamps a caller who joined just after the
+/// loss as before it, and they are surveyed for nothing: no greeting, and
+/// no agent rung until the survey says they are waiting, some seconds. A
+/// node whose clock runs ahead stamps a caller held before the loss as
+/// after it, and they are taken as new: greeted again and offered to an
+/// agent while they may be talking to one. A wider margin buys fewer of
+/// the second at the price of more of the first, for every caller who
+/// joins in the seconds after a broker restart; it stays at what the
+/// rounding needs.
+const lost_margin_s = 1
+
+/// Whether a caller joined before this node last lost a member consumer,
+/// and so may have been held by a shard actor that is gone: waiting,
+/// ringing or talking, with nothing here knowing which. Such a caller is
+/// handed over as `recovered`, and their actor finds out where they stand
+/// before anybody is rung.
+///
+/// The broker says as much of a member it delivers a second time, and the
+/// dispatcher goes by that (`listener.redelivered`). A broker that
+/// restarted does not: LavinMQ keeps the flag in memory, so every member
+/// that was held when it went down comes back as if nobody had ever seen
+/// it. Taken at its word, a caller in conversation was greeted again and
+/// offered to another agent, and a caller who hung up while the broker was
+/// away was rung for ahead of the callers who were there. The loss of the
+/// consumer is what every node sees of a broker restart, so the time of it
+/// stands in for the flag: whatever joined before it and is still in the
+/// queue was delivered before, or was never served, and the survey costs a
+/// caller who was never served nothing but their greeting.
+///
+/// A node that restarted while the broker was away lost its note of the
+/// loss with its VM, and is no better told by the broker when it returns.
+/// So the node's own start counts as a loss too (`unseen_before`): whoever
+/// joined before it and is still in the queue was held by a node that is
+/// gone, or by this one in its last life, or by nobody.
+fn held_before(state: State, caller: types.Member) -> Bool {
+  state.lost > 0 && caller.joined <= state.lost + lost_margin_s
+}
+
+/// The second before which a caller's join was not seen by this node as it
+/// now runs: its start, or the last member consumer it lost if that was
+/// later.
+pub fn unseen_before() -> Int {
+  int.max(consumer_lost_at(), node_started_at())
 }
 
 /// Whether a dispatcher started for the account now may find offers the
@@ -1737,7 +1799,7 @@ fn start_for(state: State, account_id: String) -> State {
       }
     #(state, Some(to)) -> {
       list.each(dispatchable(state, account_id), fn(caller) {
-        tell(state, to, caller, recovered)
+        tell(state, to, caller, recovered || held_before(state, caller))
       })
       State(..state, orphaned: set.delete(state.orphaned, account_id))
     }
@@ -1843,7 +1905,10 @@ pub fn member_listener(shard: Int, to: Subject(Message)) -> listener.Listener {
     case info {
       // The broker gave this listener the consumer: the shard is this
       // node's from here, and not before.
-      listener.Consuming(True) -> process.send(to, Consuming)
+      listener.Consuming(True) -> {
+        consumer_held()
+        process.send(to, Consuming)
+      }
       // The channel went, the broker cancelled the consumer, or it refused
       // it because another node holds it. Every delivery the actor is
       // holding came on this channel and is good on no other, and the
@@ -1858,6 +1923,16 @@ pub fn member_listener(shard: Int, to: Subject(Message)) -> listener.Listener {
           <> int.to_string(shard)
           <> " go",
         )
+        // Only a consumer this listener was given is one lost. A refusal
+        // says another node holds the queue and nothing of the callers in
+        // it, and noted as a loss it had every caller who joined before
+        // it, and came here when that node let go, surveyed as if nobody
+        // knew where they stood: a new caller kept from the agents who
+        // were free for them.
+        case consumer_was_held() {
+          True -> consumer_lost()
+          False -> Nil
+        }
         stop_normally()
       }
       listener.QueueCreated(queue) -> system.log("member queue " <> queue)
@@ -2006,6 +2081,26 @@ fn monotonic_ms() -> Int
 /// End this process normally, from inside the callback it is running in.
 @external(erlang, "callcenter_ffi", "stop_normally")
 fn stop_normally() -> Nil
+
+/// Note that this process, a member listener, was given its consumer.
+@external(erlang, "callcenter_ffi", "consumer_held")
+fn consumer_held() -> Nil
+
+/// Whether this process was ever given its consumer (`consumer_held`).
+@external(erlang, "callcenter_ffi", "consumer_was_held")
+fn consumer_was_held() -> Bool
+
+/// Note that this node has just lost a member consumer (`held_before`).
+@external(erlang, "callcenter_ffi", "consumer_lost")
+fn consumer_lost() -> Nil
+
+/// The Gregorian second of the last `consumer_lost` on this node, or 0.
+@external(erlang, "callcenter_ffi", "consumer_lost_at")
+fn consumer_lost_at() -> Int
+
+/// The Gregorian second this node's VM started.
+@external(erlang, "callcenter_ffi", "node_started_at")
+fn node_started_at() -> Int
 
 /// Shut a supervisor down from any process, and wait for it to be gone:
 /// `True` once it is, `False` when it is not within the time given.

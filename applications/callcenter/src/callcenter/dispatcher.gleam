@@ -377,10 +377,7 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
     OfferDown(process.ProcessDown(pid: pid, reason: reason, ..)) ->
       case shut_down(reason) {
         True ->
-          step(
-            state,
-            offers.let_go(state, pid) |> arrival.actor_down(pid, False),
-          )
+          step(state, offers.let_go(state, pid) |> arrival.actor_shut_down(pid))
         False -> actor_ended(state, pid, reason)
       }
 
@@ -734,12 +731,17 @@ fn actor_ended(
   case pickup.down(state, pid, string.inspect(reason)) {
     Ok(after) ->
       actor.continue(arrival.actor_down(after, pid, crashed) |> pass.run)
-    Error(Nil) ->
-      case offers.down(state, pid, string.inspect(reason)) {
+    Error(Nil) -> {
+      let closed = case crashed {
+        True -> offers.down(state, pid, string.inspect(reason))
+        False -> offers.finished(state, pid)
+      }
+      case closed {
         Ok(after) -> step(state, arrival.actor_down(after, pid, crashed))
         // Settled already: nearly every offer's end is this.
         Error(Nil) -> step(state, arrival.actor_down(state, pid, crashed))
       }
+    }
   }
 }
 

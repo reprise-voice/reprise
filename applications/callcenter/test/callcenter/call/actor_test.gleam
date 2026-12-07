@@ -459,6 +459,22 @@ pub fn a_caller_left_is_settled_with_the_passage_left_test() {
   let _ = done(did)
   assert process.receive(told, 100) == Ok("handoff-1")
   assert process.receive(told, 0) == Error(Nil)
+  // The dispatcher is told too, by the actor itself and of that passage:
+  // the actor's end reaches it before the shard's word does.
+  assert list.contains(presences(replies, []), types.PresentLeft("handoff-1"))
+}
+
+/// Every presence an actor has said on `replies`, newest first.
+fn presences(
+  replies: Subject(#(OfferId, OfferReply)),
+  said: List(types.Presence),
+) -> List(types.Presence) {
+  case process.receive(replies, 50) {
+    Ok(#(_offer, types.Present(presence))) ->
+      presences(replies, [presence, ..said])
+    Ok(_other) -> presences(replies, said)
+    Error(Nil) -> said
+  }
 }
 
 /// An actor started after `quarantine_after` crashes of the call's actors

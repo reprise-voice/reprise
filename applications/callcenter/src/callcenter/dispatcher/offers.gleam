@@ -601,6 +601,41 @@ pub fn down(state: State, pid: Pid, reason: String) -> Result(State, Nil) {
   }
 }
 
+/// An actor that ended as it should, and the offer still held under it.
+///
+/// An actor ends normally when its call is done, and it is done with an
+/// unanswered offer out in one case only: the caller left while the phones
+/// rang. The actor called the ring off itself and told the shard the caller
+/// left, which tells this dispatcher (`Left`) -- by way of the shard, so
+/// the monitor's word of the actor's end can get here first, and when the
+/// shard no longer holds the member it is the only word that comes. Either
+/// way the offer is over because its caller went, and it is dropped as a
+/// caller leaving drops it: nobody's miss, no delay, and nothing for the
+/// log to call a crash. It used to be closed as one that crashed.
+///
+/// An answered call whose actor ended without saying how it ended is still
+/// a call whose end was lost, and is closed as `down` closes it.
+pub fn finished(state: State, pid: Pid) -> Result(State, Nil) {
+  case
+    dict.values(state.offers)
+    |> list.find(fn(offer) { offer.pid == Some(pid) })
+  {
+    Error(Nil) -> Error(Nil)
+    Ok(Offer(connected: Some(_), ..) as offer) ->
+      Ok(lost(state, offer, "Normal"))
+    Ok(offer) -> {
+      system.log(
+        "the actor of call "
+        <> offer.member.call_id
+        <> " finished with its offer to "
+        <> string.join(offer.agents, ", ")
+        <> " still out: the caller left while it rang, and the offer is dropped",
+      )
+      Ok(give_up(state, offer))
+    }
+  }
+}
+
 /// Let go of the offer held under an actor its supervisor shut down, with
 /// nothing written, published or told, and its agents freed here: the
 /// actor went with its shard's calls, the call goes on, and whichever actor

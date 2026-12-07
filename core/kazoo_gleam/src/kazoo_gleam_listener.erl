@@ -372,8 +372,46 @@ init([Spec]) ->
 handle_call(_Request, _From, State) ->
     {'reply', {'error', 'not_implemented'}, State}.
 
--spec handle_cast(any(), state()) -> {'noreply', state()}.
-handle_cast({'kazoo_gleam_event', _JObj, Deliver}, #state{on_event = 'undefined'} = State) ->
+-spec handle_cast(any(), state()) -> {'noreply', state()} | {'stop', 'normal', state()}.
+handle_cast(Msg, State) ->
+    ending(fun() -> cast(Msg, State) end, State).
+
+-spec handle_info(any(), state()) -> {'noreply', state()} | {'stop', 'normal', state()}.
+handle_info(Info, State) ->
+    ending(fun() -> inform(Info, State) end, State).
+
+%%------------------------------------------------------------------------------
+%% @doc Run a callback whose closures may end the listener on purpose.
+%%
+%% A closure runs in this process, so the way it has of ending the listener
+%% is to exit it: the shard's member listener does that when its consumer
+%% goes, and a dispatcher's listener does it when its owner has ended. That
+%% is an ordinary stop and has to look like one. Left to reach
+%% `gen_listener', an `exit(normal)' is caught there as an exception and
+%% logged at error with a stack trace -- thirty-two of them on each node
+%% when the broker restarts, one for every shard the node held -- before the
+%% listener stops with the same reason anyway.
+%%
+%% Only `normal' is taken here. Anything else a closure raises is a crash
+%% and keeps its stack trace.
+%%
+%% `handle_cast/2' and `handle_info/2' are the only callbacks that run a
+%% closure, and both go through here. A callback that comes to run one has
+%% to as well.
+%% @end
+%%------------------------------------------------------------------------------
+-spec ending(fun(() -> {'noreply', state()}), state()) ->
+          {'noreply', state()} | {'stop', 'normal', state()}.
+ending(Callback, State) ->
+    try Callback()
+    catch
+        'exit':'normal' ->
+            log('debug', "a closure ended the listener", []),
+            {'stop', 'normal', State}
+    end.
+
+-spec cast(any(), state()) -> {'noreply', state()}.
+cast({'kazoo_gleam_event', _JObj, Deliver}, #state{on_event = 'undefined'} = State) ->
     %% A listener with bindings and no event closure: nothing is going to
     %% settle this, so settle it here rather than hold a prefetch for good.
     %% Only when the delivery is ours to settle -- acking one the broker
@@ -381,31 +419,31 @@ handle_cast({'kazoo_gleam_event', _JObj, Deliver}, #state{on_event = 'undefined'
     _ = settle(Deliver, State),
     log('warning', "a delivery was discarded: this listener has no event closure", []),
     {'noreply', State};
-handle_cast({'kazoo_gleam_event', JObj, Deliver}, #state{on_event = OnEvent} = State) ->
+cast({'kazoo_gleam_event', JObj, Deliver}, #state{on_event = OnEvent} = State) ->
     _ = OnEvent(kz_json:to_map(JObj), {'kazoo_gleam_delivery', self(), Deliver}),
     {'noreply', State};
-handle_cast({'kazoo_gleam_notify', What}, State) ->
+cast({'kazoo_gleam_notify', What}, State) ->
     _ = register_notify(What),
     {'noreply', State};
-handle_cast({'gen_listener', {'is_consuming', IsConsuming}}, State) ->
+cast({'gen_listener', {'is_consuming', IsConsuming}}, State) ->
     _ = consuming(IsConsuming, State),
     _ = info(#{<<"kind">> => <<"consuming">>, <<"value">> => IsConsuming}, State),
     {'noreply', State};
-handle_cast({'gen_listener', {'created_queue', Queue}}, State) ->
+cast({'gen_listener', {'created_queue', Queue}}, State) ->
     _ = info(#{<<"kind">> => <<"queue_created">>, <<"queue">> => Queue}, State),
     {'noreply', State};
-handle_cast({'gen_listener', {'federators_consuming', IsConsuming}}, State) ->
+cast({'gen_listener', {'federators_consuming', IsConsuming}}, State) ->
     _ = info(#{<<"kind">> => <<"federators_consuming">>, <<"value">> => IsConsuming}, State),
     {'noreply', State};
-handle_cast({'kz_nodes', {Event, Node}}, State) ->
+cast({'kz_nodes', {Event, Node}}, State) ->
     _ = info(#{<<"kind">> => node_kind(Event), <<"node">> => node_map(Node)}, State),
     {'noreply', State};
-handle_cast(Msg, State) ->
+cast(Msg, State) ->
     _ = info(Msg, State),
     {'noreply', State}.
 
--spec handle_info(any(), state()) -> {'noreply', state()}.
-handle_info({'basic.cancel', ConsumerTag, _NoWait}, State) ->
+-spec inform(any(), state()) -> {'noreply', state()}.
+inform({'basic.cancel', ConsumerTag, _NoWait}, State) ->
     %% The broker cancelled the consumer: its queue was deleted, or the
     %% broker lost it. `gen_listener' has no clause for a server-sent
     %% `basic.cancel', so it reaches the callback module here, and
@@ -417,7 +455,7 @@ handle_info({'basic.cancel', ConsumerTag, _NoWait}, State) ->
     _ = consuming('false', State),
     _ = info(#{<<"kind">> => <<"consuming">>, <<"value">> => 'false'}, State),
     {'noreply', State};
-handle_info(Info, State) ->
+inform(Info, State) ->
     _ = info(Info, State),
     {'noreply', State}.
 
