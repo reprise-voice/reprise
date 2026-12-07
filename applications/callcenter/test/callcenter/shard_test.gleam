@@ -281,6 +281,21 @@ fn take_with(
   poison: List(String),
   fresh: fn(Int) -> Bool,
 ) -> Harness {
+  take_lost(shard_id, arrivals, on_left, on_stop, count, poison, fresh, 0)
+}
+
+/// The same, on a node that last lost a member consumer at the Gregorian
+/// second `lost`; 0 for one that never has.
+fn take_lost(
+  shard_id: Int,
+  arrivals: List(OnArrival),
+  on_left: OnLeft,
+  on_stop: OnStop,
+  count: option.Option(Int),
+  poison: List(String),
+  fresh: fn(Int) -> Bool,
+  lost: Int,
+) -> Harness {
   let acks = process.new_subject()
   let cancel_acks = process.new_subject()
   let starts = process.new_subject()
@@ -317,6 +332,7 @@ fn take_with(
       },
       count: count,
       fresh: fresh,
+      lost: fn() { lost },
     )
   let assert Ok(tree) = shard.take_using(shard_id, hooks)
   // The tree is linked to whoever took it, which on a node is the owner,
@@ -599,6 +615,7 @@ pub fn a_shard_is_not_held_until_its_listener_consumes_test() {
       settle: fn(_delivery) { process.send(acks, Nil) },
       count: None,
       fresh: fn(_since) { True },
+      lost: fn() { 0 },
     )
   let assert Ok(tree) = shard.take_using(52, hooks)
   process.unlink(tree)
@@ -1174,7 +1191,10 @@ pub fn the_same_call_id_in_two_accounts_is_two_members_test() {
 fn listener_init(args: List(Dict(String, Dynamic))) -> Result(Dynamic, Nil)
 
 @external(erlang, "kazoo_gleam_listener", "handle_info")
-fn listener_info(info: anything, state: Dynamic) -> #(Dynamic, Dynamic)
+fn listener_info(info: anything, state: Dynamic) -> Dynamic
+
+@external(erlang, "kazoo_gleam_listener", "as_term")
+fn as_term(value: anything) -> Dynamic
 
 /// The broker cancels the member consumer -- the queue
 /// was deleted, or lost -- and `gen_listener` does not notice. The shard's
@@ -1183,28 +1203,136 @@ fn listener_info(info: anything, state: Dynamic) -> #(Dynamic, Dynamic)
 /// it is the consumer lost, and the listener ends, as it does on a lost
 /// channel, and the tree with it (`a_listener_that_ends_ends_the_tree`).
 ///
-/// Here the listener's own callbacks are run in a process of their own, as
-/// `gen_listener` runs them; on a node `gen_listener` catches the exit and
-/// stops with it.
+/// Here the listener's own callback is called as `gen_listener` calls it.
+/// The closure ends the listener by exiting it, and the callback answers
+/// with an ordinary stop: an exit left for `gen_listener` to catch was
+/// logged at error with a stack trace, one for every shard a node held,
+/// each time the broker restarted.
 pub fn a_member_consumer_the_broker_cancelled_ends_the_listener_test() {
   let to = process.new_subject()
   let spec = listener.to_spec(shard.member_listener(60, to))
-  let pid =
-    process.spawn_unlinked(fn() {
+  let assert Ok(state) = listener_init([spec])
+  let reply =
+    listener_info(
+      #(atom.create("basic.cancel"), "amq.ctag-member-60", False),
+      state,
+    )
+  assert reply == as_term(#(atom.create("stop"), atom.create("normal"), state))
+}
+
+@external(erlang, "kazoo_gleam_listener", "handle_cast")
+fn listener_cast(message: anything, state: Dynamic) -> Dynamic
+
+@external(erlang, "callcenter_ffi", "consumer_lost_at")
+fn consumer_lost_at() -> Int
+
+@external(erlang, "application", "unset_env")
+fn unset_env(application: atom.Atom, key: atom.Atom) -> atom.Atom
+
+/// A listener is told its consumer is not its to consume when the broker
+/// took it away and when the broker never gave it, because another node
+/// holds the queue. Only the first is noted as a consumer lost. A refusal
+/// noted as one had every caller who joined before it surveyed when that
+/// other node let the shard go, as if a broker restart had hidden where
+/// they stood: a caller nobody had served yet waited out a survey with
+/// agents free.
+pub fn a_consumer_refused_is_not_a_consumer_lost_test() {
+  let forget = fn() {
+    unset_env(atom.create("callcenter"), atom.create("member_consumer_lost_at"))
+  }
+  // Each in a process of its own, as every listener is one: whether it was
+  // given the consumer is the process's own to know.
+  let noted = fn(given: Bool) {
+    let done = process.new_subject()
+    process.spawn(fn() {
+      forget()
+      let to = process.new_subject()
+      let spec = listener.to_spec(shard.member_listener(61, to))
       let assert Ok(state) = listener_init([spec])
-      let _ =
-        listener_info(
-          #(atom.create("basic.cancel"), "amq.ctag-member-60", False),
-          state,
-        )
-      process.sleep_forever()
+      case given {
+        True -> {
+          listener_cast(
+            #(atom.create("gen_listener"), #(atom.create("is_consuming"), True)),
+            state,
+          )
+          Nil
+        }
+        False -> Nil
+      }
+      listener_info(
+        #(atom.create("basic.cancel"), "amq.ctag-member-61", False),
+        state,
+      )
+      process.send(done, consumer_lost_at() > 0)
     })
-  let monitor = process.monitor(pid)
-  let assert Ok(process.ProcessDown(reason: reason, ..)) =
-    process.new_selector()
-    |> process.select_specific_monitor(monitor, fn(down) { down })
-    |> process.selector_receive(1000)
-  assert reason == process.Normal
+    let assert Ok(noted) = process.receive(done, 1000)
+    noted
+  }
+  assert noted(False) == False
+  assert noted(True) == True
+  forget()
+}
+
+@external(erlang, "callcenter_ffi", "consumer_lost")
+fn consumer_lost() -> Nil
+
+@external(erlang, "kazoo_gleam_modb_ffi", "now_s")
+fn now_s() -> Int
+
+/// What a node notes of a consumer lost is gone with its VM, and a node
+/// that restarted while the broker was away comes back to a broker that
+/// has forgotten what it delivered. So the second before which a join is
+/// not taken at the broker's word is never none on a node: it is the
+/// node's own start, until a consumer is lost after it.
+pub fn a_node_does_not_take_a_join_from_before_its_start_at_the_brokers_word_test() {
+  let forget = fn() {
+    unset_env(atom.create("callcenter"), atom.create("member_consumer_lost_at"))
+  }
+  forget()
+  let started = shard.unseen_before()
+  let now = now_s()
+  // This VM started in the last day, and not in the future.
+  assert started <= now
+  assert started > now - 86_400
+
+  consumer_lost()
+  let lost = shard.unseen_before()
+  assert lost == consumer_lost_at()
+  assert lost >= now
+  forget()
+  assert shard.unseen_before() - started <= 1
+}
+
+/// A broker that restarted hands back every member it held without saying
+/// it ever delivered them: LavinMQ keeps `redelivered` in memory. So a
+/// shard taken after this node lost a member consumer hands a caller who
+/// joined before the loss over as recovered -- their actor finds out
+/// whether they wait, ring, talk or have gone before anybody is rung --
+/// and one who joined after it as the new caller they are. A node that
+/// never lost a consumer takes every caller at the broker's word.
+pub fn a_caller_who_joined_before_the_consumer_was_lost_is_recovered_test() {
+  let lost = 63_900_000_100
+  let none = fn(_since) { True }
+  let h = take_lost(60, [Takes], Ignores, Stops, None, [], none, lost)
+  arrive_joined(h, account_id, "call-before", delivery(), lost - 30)
+  assert next(h.seen, 1000) == account_id <> ":handed:call-before"
+  assert next(h.seen, 1000) == account_id <> ":recovered:call-before"
+  // Joined in the second of the loss: the stamp is whole seconds.
+  arrive_joined(h, account_id, "call-during", delivery(), lost)
+  assert next(h.seen, 1000) == account_id <> ":handed:call-during"
+  assert next(h.seen, 1000) == account_id <> ":recovered:call-during"
+  arrive_joined(h, account_id, "call-after", delivery(), lost + 5)
+  assert next(h.seen, 1000) == account_id <> ":handed:call-after"
+  arrive_joined(h, account_id, "call-later", delivery(), lost + 60)
+  assert next(h.seen, 1000) == account_id <> ":handed:call-later"
+  finish(h)
+
+  let h = take(75, [Takes], Ignores, Stops)
+  arrive_joined(h, account_id, "call-one", delivery(), lost - 30)
+  assert next(h.seen, 1000) == account_id <> ":handed:call-one"
+  arrive_joined(h, account_id, "call-two", delivery(), lost + 30)
+  assert next(h.seen, 1000) == account_id <> ":handed:call-two"
+  finish(h)
 }
 
 /// A listener that ends -- its channel lost, its consumer refused or
@@ -1232,6 +1360,7 @@ pub fn a_listener_that_ends_ends_the_tree_test() {
       settle: fn(_delivery) { Nil },
       count: None,
       fresh: fn(_since) { True },
+      lost: fn() { 0 },
     )
   let assert Ok(tree) = shard.take_using(54, hooks)
   process.unlink(tree)

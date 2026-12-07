@@ -215,7 +215,10 @@ queue is administrative access.
   never freed (~2 KB a call)
 - command replies address by `Reply-To-PID` and must be `API` /
   `BACKGROUND_JOB` / `json_api.reply`; bgapi's ack is `+OK<job-uuid>`
-  byte-identical; `conference xml_list` must be XML
+  byte-identical; `conference xml_list` must be XML and `show ... as json`
+  JSON when the result is ok. A listing that ran and failed is an error
+  reply, never an empty list: ecallmgr removes from its caches whatever a
+  list leaves out
 - fetch requests are the kazoo.conf fetch profiles rendered verbatim;
   `Fetch-Timeout` is microseconds; the dialplan fetch IS the route_req
 - events are the event profiles rendered verbatim (`call.<EVENT>.<call-id>`

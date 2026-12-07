@@ -136,9 +136,12 @@ fn arriving(state: State, member: Member, resumed: Bool) -> State {
 }
 
 /// How long a caller handed over waits for their actor to say where they
-/// stand before they are rung like anybody else: the actor gives its survey
-/// eight seconds, and asks six times (`core.recover_attempts`).
-pub const present_wait_s = 60
+/// stand before they are rung like anybody else. It has to outlast the
+/// actor's tries at its survey, which take up to 64 seconds when no try
+/// hears back (`core.recover_attempts` of `core.recover_ms` each): rung
+/// before that, an actor still asking answers that the caller is not
+/// waiting, and agents are offered a caller who may be talking already.
+pub const present_wait_s = 70
 
 /// Tell the caller's actor they joined, and watch it while they wait. An
 /// actor that cannot be started is a caller nothing commands: logged, and
@@ -184,14 +187,16 @@ fn join(state: State, member: Member, resumed: Bool) -> State {
 /// A caller's actor has ended. A caller still waiting is joined to a new
 /// one, as a caller handed out again is: the one that ended may have
 /// finished the passage before just as the member of this one reached it,
-/// or crashed, and either way nothing commands the caller now.
+/// or crashed, and either way nothing commands the caller now. An actor
+/// that said its caller left this passage was let go of then (`left`), and
+/// its end joins nobody.
 ///
 /// A caller on their way out whose actor `crashed` is joined to a new one
 /// too, which finds them on their way out and hands them back
 /// (`call/recovery`'s `Departing`): their member is still held, and nothing
-/// else would ever hand them back. One whose actor ended as it should, or
-/// was shut down with the shard's calls, is forgotten: it handed them back,
-/// or the member goes back to the broker with the shard.
+/// else would ever hand them back. One whose actor ended as it should is
+/// forgotten: it handed them back. An actor shut down with the shard's
+/// calls is `actor_shut_down`'s.
 pub fn actor_down(state: State, pid: Pid, crashed: Bool) -> State {
   let leaving =
     dict.to_list(state.departing)
@@ -230,6 +235,23 @@ pub fn actor_down(state: State, pid: Pid, crashed: Bool) -> State {
       Error(Nil) -> state
     }
   })
+}
+
+/// A caller's actor was shut down with its shard's calls. The calls end
+/// only with the shard's whole tree, so this dispatcher is ending too, and
+/// the caller's member goes back to the broker for whoever takes the shard
+/// next. The actor is forgotten and the caller is joined to nothing: the
+/// registry a new actor would be had from has gone already, and saying so
+/// at error for every caller waiting, each time a shard was let go, was
+/// noise in a log somebody reads when the broker has just restarted.
+pub fn actor_shut_down(state: State, pid: Pid) -> State {
+  State(
+    ..state,
+    departing: dict.filter(state.departing, fn(_call_id, leaving) {
+      leaving.1 != pid
+    }),
+    actors: dict.filter(state.actors, fn(_call_id, actor) { actor != pid }),
+  )
 }
 
 /// A caller on their way out whose actor crashed, joined to a new actor to
@@ -361,16 +383,51 @@ fn looped_back(held: Wait, arriving: Member) -> Bool {
 pub fn present(state: State, id: OfferId, presence: Presence) -> State {
   let call_id = id.call_id
   case
+    presence,
     dict.get(state.presenting, call_id),
     dict.get(state.waiting, call_id),
     dict.get(state.actors, call_id)
   {
-    Ok(_), Ok(wait), Ok(pid) -> {
+    types.PresentLeft(handoff_id), _, Ok(wait), Ok(_pid) ->
+      left(state, wait.member, handoff_id)
+    types.PresentLeft(_), _, _, _ -> state
+    _, Ok(_), Ok(wait), Ok(pid) -> {
       let state =
         State(..state, presenting: dict.delete(state.presenting, call_id))
       presented(state, wait.member, id, pid, presence)
     }
-    _, _, _ -> state
+    _, _, _, _ -> state
+  }
+}
+
+/// A caller's actor says they have left the queue without an agent, and
+/// is about to end. The shard settles their member and says so too
+/// (`offers.leave`), and that is when they are taken out of the queue and
+/// their document closed; all that is done here is to let go of the actor.
+///
+/// Its end used to arrive with the caller still waiting here, the shard's
+/// word being a hop behind, and was taken for a caller nothing commanded:
+/// they were joined to a new actor, which asked the switches and the
+/// datastore about a caller who had gone, found them gone, and had the
+/// shard cancel a member it no longer held. Nobody is rung for them
+/// meanwhile, as for any caller whose standing is not known.
+///
+/// Only for the passage waiting here. The actor may be finishing an
+/// earlier one just as this one's member reaches it, and that caller is
+/// joined to a new actor when it ends (`actor_down`).
+fn left(state: State, member: Member, handoff_id: String) -> State {
+  case member.handoff_id == handoff_id {
+    False -> state
+    True ->
+      State(
+        ..state,
+        actors: dict.delete(state.actors, member.call_id),
+        presenting: dict.insert(
+          state.presenting,
+          member.call_id,
+          state.config.now() + present_wait_s,
+        ),
+      )
   }
 }
 
@@ -382,7 +439,8 @@ fn presented(
   presence: Presence,
 ) -> State {
   case presence {
-    types.PresentWaiting -> state
+    // `present` takes these before a caller is presented.
+    types.PresentWaiting | types.PresentLeft(_) -> state
     types.PresentRinging(agents, ceiling, is_pickup) ->
       ringing_elsewhere(state, member, id, pid, agents, ceiling, is_pickup)
     types.PresentConnected(agent_id, leg, at, is_pickup) ->

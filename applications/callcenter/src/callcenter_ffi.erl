@@ -40,6 +40,11 @@
         ,no_return/0
         ,broker_available/0
         ,stop_normally/0
+        ,consumer_held/0
+        ,consumer_was_held/0
+        ,consumer_lost/0
+        ,consumer_lost_at/0
+        ,node_started_at/0
         ,stop_shutdown/0
         ,terminate/2
         ,log_debug/1
@@ -495,6 +500,65 @@ leg_prefix(Serial) ->
 %%------------------------------------------------------------------------------
 -spec stop_normally() -> no_return().
 stop_normally() -> exit('normal').
+
+%%------------------------------------------------------------------------------
+%% @doc Note that this node has just lost a member consumer it had not given
+%% up, and when it last did, in Gregorian seconds; 0 when it never has.
+%%
+%% One time for the node and not one for each shard: a broker restart takes
+%% every consumer at once, and the shard that takes a member queue next may
+%% never have held it. Kept in the application's environment, which is
+%% there whether or not the application is running and is gone with the VM,
+%% as the consumers it speaks of are.
+%% @end
+%%------------------------------------------------------------------------------
+%%------------------------------------------------------------------------------
+%% @doc Note, in the listener's own process, that the broker gave it its
+%% consumer, and whether it ever did.
+%%
+%% A listener's consumer is not its to consume when the broker took it away
+%% and when the broker never gave it: another node holds the queue. Only
+%% the first is a consumer lost (`consumer_lost/0'), and the listener is
+%% told the two the same way.
+%% @end
+%%------------------------------------------------------------------------------
+-spec consumer_held() -> 'nil'.
+consumer_held() ->
+    _ = put('callcenter_member_consumer_held', 'true'),
+    'nil'.
+
+-spec consumer_was_held() -> boolean().
+consumer_was_held() ->
+    get('callcenter_member_consumer_held') =:= 'true'.
+
+-spec consumer_lost() -> 'nil'.
+consumer_lost() ->
+    Now = calendar:datetime_to_gregorian_seconds(calendar:universal_time()),
+    'ok' = application:set_env('callcenter', 'member_consumer_lost_at', Now),
+    'nil'.
+
+-spec consumer_lost_at() -> non_neg_integer().
+consumer_lost_at() ->
+    case application:get_env('callcenter', 'member_consumer_lost_at') of
+        {'ok', At} when is_integer(At), At > 0 -> At;
+        _ -> 0
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc The Gregorian second this VM started.
+%%
+%% What `consumer_lost/0' notes is gone with the VM. A node that restarts
+%% while the broker is away comes back knowing of no consumer lost, and the
+%% broker it comes back to has forgotten which members it had delivered. A
+%% caller who joined before the VM started was never this VM's to know of,
+%% whatever became of the node that held them.
+%% @end
+%%------------------------------------------------------------------------------
+-spec node_started_at() -> non_neg_integer().
+node_started_at() ->
+    Now = calendar:datetime_to_gregorian_seconds(calendar:universal_time()),
+    Up = erlang:monotonic_time() - erlang:system_info('start_time'),
+    Now - erlang:convert_time_unit(Up, 'native', 'second').
 
 %%------------------------------------------------------------------------------
 %% @doc The atom `sup' reads as "this command printed what it had to say".

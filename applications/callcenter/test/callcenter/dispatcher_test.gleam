@@ -1,6 +1,7 @@
 //// The dispatcher's state machine, against a fake clock and a fake offer.
 
 import callcenter/activity
+import callcenter/call/core
 import callcenter/dispatcher
 import callcenter/dispatcher/arrival
 import callcenter/dispatcher/offers
@@ -14,6 +15,7 @@ import cf_callcenter
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/atom
 import gleam/erlang/process
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -821,6 +823,35 @@ pub fn an_offer_that_crashes_before_an_answer_fails_test() {
   assert fake_offer.count(c.offers) == 2
 }
 
+/// An actor that ends as it should with an unanswered offer still held
+/// here is one whose caller left while the phones rang: it called the ring
+/// off and told the shard, whose word to this dispatcher the actor's end
+/// can overtake. That is no crash, and it is not treated as one. The offer
+/// is dropped as a caller leaving drops it: nothing is settled or called
+/// off from here, nobody missed anything, and the agent is not left alone
+/// for a moment as a failed offer leaves her, so the next caller rings her
+/// at once.
+pub fn an_actor_that_finishes_with_its_offer_out_has_it_dropped_test() {
+  let c = strict_queue(1)
+  cluster.arrive(c, "call-one", "support", 0, 0)
+  assert cluster.ringing(c, "call-one") == ["ann"]
+
+  fake_offer.finished(c.offers)
+  cluster.sync(c)
+  assert cluster.alive(c)
+  assert cluster.settled(c) == []
+  assert cluster.called_off(c) == []
+  assert cluster.availability_becomes(c, "ann", "logged_out") == "available"
+
+  // The shard's word that the caller left, come after the actor's end.
+  let _held = cluster.cancel(c, "call-one", Hangup)
+  assert cluster.waiting(c) == []
+  assert cluster.report(c).offers == []
+
+  cluster.arrive(c, "call-two", "support", 0, 1)
+  assert cluster.ringing(c, "call-two") == ["ann"]
+}
+
 /// After an answer the caller's actor is what watches the call, and one
 /// that ends without saying the call did leaves nothing to say it. The call
 /// is closed here, as a call whose end was lost, and settled, and the agent
@@ -1046,6 +1077,60 @@ pub fn a_departing_caller_is_settled_by_their_actor_test() {
   cluster.sync(c)
   assert list.length(fake_calls.joined(c.calls)) == 2
   assert cluster.settled(c) == []
+}
+
+/// An actor shut down with its shard's calls is not replaced here: the
+/// registry it would be joined through went with it, and the tree that
+/// takes the shard next adopts its caller.
+pub fn a_caller_whose_actor_was_shut_down_is_not_joined_again_test() {
+  let c = nobody_to_ring()
+  cluster.arrive(c, "call-one", "support", 0, 0)
+
+  fake_calls.actor_shut_down(c.calls)
+  cluster.sync(c)
+  assert fake_calls.joined(c.calls) == [#("call-one", False)]
+}
+
+/// A caller who leaves is told of by their actor, which tells the shard and
+/// ends. The shard's word that they left comes a hop behind the actor's
+/// end, and the caller, still waiting here when the end arrived, used to be
+/// joined to a new actor: one that asked the switches and the datastore
+/// about a caller who had gone. The actor now says so itself before it
+/// ends, and its end joins nobody. The caller stays in the queue, rung for
+/// by nobody, until the shard's word takes them out.
+pub fn a_caller_whose_actor_said_they_left_is_not_joined_again_test() {
+  let c = nobody_to_ring()
+  cluster.arrive(c, "call-one", "support", 0, 0)
+  let passage = "call-one-" <> int.to_string(cluster.start_of_time)
+
+  fake_calls.present_now(c.calls, "call-one", types.PresentLeft(passage))
+  fake_calls.actor_ended(c.calls)
+  cluster.sync(c)
+  assert cluster.alive(c)
+  assert fake_calls.joined(c.calls) == [#("call-one", False)]
+  assert cluster.settled(c) == []
+
+  let _held = cluster.cancel(c, "call-one", Hangup)
+  assert cluster.waiting(c) == []
+}
+
+/// Only the passage waiting here is let go of. An actor that says the
+/// caller left an earlier passage is finishing that one just as this one's
+/// member reached it, and when it ends this caller has nothing commanding
+/// them: they are joined to a new actor, as before.
+pub fn a_caller_whose_actor_left_an_earlier_passage_is_joined_again_test() {
+  let c = nobody_to_ring()
+  cluster.arrive(c, "call-one", "support", 0, 0)
+
+  fake_calls.present_now(
+    c.calls,
+    "call-one",
+    types.PresentLeft("call-one-an-earlier-passage"),
+  )
+  fake_calls.actor_ended(c.calls)
+  cluster.sync(c)
+  assert fake_calls.joined(c.calls)
+    == [#("call-one", False), #("call-one", True)]
 }
 
 /// A caller handed over whose actor finds them on their way out is let go
@@ -2118,6 +2203,13 @@ pub fn a_redelivery_is_not_a_new_caller_test() {
 }
 
 // --- Taking a caller over --------------------------------------------------
+
+/// The dispatcher's wait for a handed-over caller's actor outlasts the
+/// actor's tries at finding the caller out, every one of them unanswered: a
+/// caller rung while their actor still asks is refused as not waiting.
+pub fn the_wait_for_an_actors_word_outlasts_its_survey_test() {
+  assert arrival.present_wait_s * 1000 > core.recover_attempts * core.recover_ms
+}
 
 /// A caller the broker has handed out before joins their actor resumed, and
 /// nobody is rung for them until the actor says where they stand: phones

@@ -229,12 +229,12 @@ pub fn nothing_found_out_is_asked_again_test() {
   assert phase_name(call) == "waiting"
 }
 
-/// A node that has just started asks its switches nothing and hears back
-/// at once, while the caller's own channel answers the probe. With an
-/// agent ringing on the record, that is not taken to be waiting: the next
-/// try waits out this one's time, so that the tries span what the node
-/// takes to hear of its switches, and the listing that comes in then
-/// finds the ring.
+/// A node that has just started, or whose broker has just come back, asks
+/// its switches nothing and hears back at once, while the caller's own
+/// channel answers the probe. With an agent ringing on the record, that is
+/// not taken to be waiting, and the next try is not at once either: it
+/// waits `recover_soon_ms`, and the listing that comes in then finds the
+/// ring.
 pub fn a_listing_nobody_answered_is_asked_again_in_time_test() {
   let record =
     Some(records.Passage(
@@ -262,15 +262,15 @@ pub fn a_listing_nobody_answered_is_asked_again_in_time_test() {
       #(rejoin("h1", found_as()), at(0)),
       #(nobody, at_ms(100)),
       #(probe_done(1, []), at_ms(100)),
-      #(core.Tick, at_ms(core.recover_ms - 1)),
-      #(core.Tick, at_ms(core.recover_ms)),
+      #(core.Tick, at_ms(core.recover_soon_ms - 1)),
+      #(core.Tick, at_ms(core.recover_soon_ms)),
       #(
         surveyed([caller_row(None), leg_row("1", "ann", False, None)], record),
-        at_ms(core.recover_ms + 100),
+        at_ms(core.recover_soon_ms + 100),
       ),
-      #(probe_done(2, []), at_ms(core.recover_ms + 100)),
+      #(probe_done(2, []), at_ms(core.recover_soon_ms + 100)),
     ])
-  // Nothing before the attempt's time is up.
+  // Nothing before the try's wait is up.
   assert nth(done, 1) == Ok([])
   assert nth(done, 2) == Ok([])
   assert nth(done, 3) == Ok([])
@@ -286,6 +286,70 @@ pub fn a_listing_nobody_answered_is_asked_again_in_time_test() {
   })
 }
 
+/// The tries that could say nothing come soon only at first. A node whose
+/// broker came back hears of its switches within a few seconds, and the
+/// first two tries wait two each; one that has just started takes up to
+/// forty, and the tries after wait out `recover_ms`, so that all of them
+/// together outlast it.
+pub fn only_the_first_tries_come_soon_test() {
+  let nobody =
+    core.Surveyed(recovery.Survey(
+      channels: None,
+      record: recovery.RecordRead(
+        Some(records.Passage(
+          offer: Some(records.Offered(
+            agents: ["ann"],
+            at: t0,
+            leg_prefix: Some(prefix),
+            pickup: False,
+          )),
+          answered: None,
+          agent_id: None,
+          agent_call_id: None,
+          picked_up: False,
+          ended: None,
+          cancelled: None,
+          cancel_reason: None,
+        )),
+      ),
+    ))
+  let soon = core.recover_soon_ms
+  let third = 2 * soon
+  let #(call, done) =
+    script(fresh(), [
+      #(rejoin("h1", found_as()), at(0)),
+      #(nobody, at_ms(100)),
+      #(probe_done(1, []), at_ms(100)),
+      #(core.Tick, at_ms(soon)),
+      #(nobody, at_ms(soon + 100)),
+      #(probe_done(2, []), at_ms(soon + 100)),
+      #(core.Tick, at_ms(third)),
+      #(nobody, at_ms(third + 100)),
+      #(probe_done(3, []), at_ms(third + 100)),
+      #(core.Tick, at_ms(third + soon)),
+      #(core.Tick, at_ms(third + core.recover_ms - 1)),
+      #(core.Tick, at_ms(third + core.recover_ms)),
+    ])
+  assert nth(done, 3)
+    == Ok([core.Probe(recovery.probe_id("h1", 2)), core.Survey])
+  assert nth(done, 6)
+    == Ok([core.Probe(recovery.probe_id("h1", 3)), core.Survey])
+  // The third try waits out its whole time.
+  assert nth(done, 9) == Ok([])
+  assert nth(done, 10) == Ok([])
+  assert nth(done, 11)
+    == Ok([core.Probe(recovery.probe_id("h1", 4)), core.Survey])
+  assert phase_name(call) == "recovering"
+  // The sleep the actor is given between tries is the wait of the try.
+  let #(waiting, _) =
+    script(fresh(), [
+      #(rejoin("h1", found_as()), at(0)),
+      #(nobody, at_ms(100)),
+      #(probe_done(1, []), at_ms(100)),
+    ])
+  assert core.wait_ms(waiting, at_ms(100)) == soon - 100
+}
+
 // --- A record that could not be read -------------------------------------------
 
 /// A caller gone, whose record the datastore did not answer for, is asked
@@ -298,12 +362,13 @@ pub fn a_record_not_read_is_asked_again_test() {
     script(fresh(), [
       #(rejoin("h1", id), at(0)),
       #(surveyed_as([], recovery.RecordUnreadable("timeout")), at(1)),
+      #(core.Tick, at_ms(1000 + core.probe_ms - 1)),
       #(core.Tick, at_ms(1000 + core.probe_ms)),
-      #(core.Tick, at_ms(core.recover_ms)),
       #(surveyed([], answered_record(t0 - 30)), at_ms(core.recover_ms + 100)),
       #(core.Tick, at_ms(core.recover_ms + 100 + core.probe_ms)),
     ])
-  // Nothing concluded on the first try, and the next is at its end.
+  // Nothing concluded on the first try, and the next follows once the
+  // probe has had its time.
   assert nth(done, 1) == Ok([])
   assert nth(done, 2) == Ok([])
   assert nth(done, 3)
@@ -363,13 +428,15 @@ pub fn a_record_never_read_is_taken_as_the_switches_find_it_test() {
     #(recovery.departed_var, "h1"),
     #(recovery.departing_branch_var, "timeout"),
   ]
-  // The last try is classified at 40.1 seconds.
+  // The script gives every try its whole time, so the last one is
+  // classified a tenth of a second into it.
+  let last_s = { core.recover_attempts - 1 } * core.recover_ms / 1000
   let cases = [
     #(bridged, Some([]), "connected", fn(id) {
       [
         core.Present(
           Some(id),
-          types.PresentConnected("ann", leg("1"), t0 + 40, False),
+          types.PresentConnected("ann", leg("1"), t0 + last_s, False),
         ),
       ]
     }),

@@ -286,3 +286,51 @@ pub fn other_info_still_reaches_on_info_test() {
   assert process.receive(infos, 100)
     == Ok(listener.Other(dynamic.string("hello")))
 }
+
+// --- A closure ending its listener ------------------------------------------
+
+@external(erlang, "kazoo_gleam_listener", "handle_cast")
+fn handle_cast(message: anything, state: Dynamic) -> Dynamic
+
+@external(erlang, "erlang", "exit")
+fn exit(reason: atom.Atom) -> Nil
+
+/// A closure runs in the listener, so it ends the listener by exiting it,
+/// which is what a shard's member listener does when its consumer goes. That
+/// is a stop and the listener says so. Before, the exit went on to
+/// `gen_listener`, which caught it as an exception and logged it at error
+/// with a stack trace: thirty-two of them a node when the broker restarted.
+pub fn a_closure_that_ends_the_listener_stops_it_normally_test() {
+  let spec =
+    listener.new()
+    |> listener.on_info(fn(info) {
+      case info {
+        listener.Consuming(False) -> exit(atom.create("normal"))
+        _other -> Nil
+      }
+    })
+    |> listener.to_spec
+  let assert Ok(state) = init([spec])
+  let stop = as_term(#(atom.create("stop"), atom.create("normal"), state))
+
+  let lost = #(
+    atom.create("gen_listener"),
+    #(atom.create("is_consuming"), False),
+  )
+  assert handle_cast(lost, state) == stop
+
+  let cancel = #(atom.create("basic.cancel"), "amq.ctag-member-7", False)
+  assert as_term(handle_info(cancel, state)) == stop
+}
+
+/// And a listener whose closure does not end it carries on.
+pub fn a_closure_that_returns_leaves_the_listener_running_test() {
+  let spec =
+    listener.new() |> listener.on_info(fn(_info) { Nil }) |> listener.to_spec
+  let assert Ok(state) = init([spec])
+  let found = #(
+    atom.create("gen_listener"),
+    #(atom.create("is_consuming"), True),
+  )
+  assert handle_cast(found, state) == as_term(#(atom.create("noreply"), state))
+}

@@ -18,6 +18,8 @@
 -define(NODE, 'freeswitch@fs.example.invalid').
 -define(SYNC_NODE, 'freeswitch@sync.example.invalid').
 -define(REMOVE_NODE, 'freeswitch@remove.example.invalid').
+-define(RECHECK_NODE, 'freeswitch@recheck.example.invalid').
+-define(SILENT_NODE, 'freeswitch@silent.example.invalid').
 
 sync_plan_test_() ->
     Plan = fun(Cached, Listed) ->
@@ -80,9 +82,12 @@ table_test_() ->
              ,{"a channel that cannot be checked is not kept", fun unconfirmed_is_removed/0}
              ,{"an unlisted channel FreeSWITCH has is kept", fun unlisted_live_is_kept/0}
              ,{"an unlisted channel FreeSWITCH does not have is removed", fun unlisted_gone_is_removed/0}
-             ,{"an unlisted channel that cannot be checked is removed", fun unlisted_unconfirmed_is_removed/0}
+             ,{"an unlisted channel that cannot be checked is kept", fun unlisted_unconfirmed_is_kept/0}
+             ,{"an unlisted channel is removed on nothing but false", fun unlisted_odd_answer_is_kept/0}
              ,{"a sync returns at once and renews outside the server", fun sync_does_not_block/0}
              ,{"a sync removes only the unlisted channels that are gone", fun sync_removes_only_gone/0}
+             ,{"a sync asks again about a channel it could not check", fun sync_asks_again/0}
+             ,{"a sync stops asking after a few tries", fun sync_stops_asking/0}
              ]
      end
     }.
@@ -107,6 +112,7 @@ cleanup('existed') -> 'ok'.
 %% what the mocked FreeSWITCH says about a channel
 uuid_exists(<<"gone-", _/binary>>) -> {'ok', <<"false">>};
 uuid_exists(<<"unreachable-", _/binary>>) -> {'error', 'timeout'};
+uuid_exists(<<"odd-", _/binary>>) -> {'ok', <<"+OK uuid_exists not available">>};
 uuid_exists(_UUID) -> {'ok', <<"true">>}.
 
 renewed_is_added() ->
@@ -151,12 +157,21 @@ unlisted_gone_is_removed() ->
     ?assertEqual('removed', ecallmgr_fs_channels:remove_unlisted(?NODE, UUID)),
     ?assertEqual([], ets:lookup(?CHANNELS_TBL, UUID)).
 
-%% the list is what the node said: without an answer, it stands
-unlisted_unconfirmed_is_removed() ->
+%% a node that did not say whether it has the channel has not said it is
+%% gone: removing it would publish a disconnect for what may be a live call
+unlisted_unconfirmed_is_kept() ->
     UUID = <<"unreachable-unlisted">>,
     'true' = ets:insert_new(?CHANNELS_TBL, #channel{uuid=UUID, node=?NODE}),
-    ?assertEqual('removed', ecallmgr_fs_channels:remove_unlisted(?NODE, UUID)),
-    ?assertEqual([], ets:lookup(?CHANNELS_TBL, UUID)).
+    ?assertEqual('unchecked', ecallmgr_fs_channels:remove_unlisted(?NODE, UUID)),
+    ?assertMatch([#channel{uuid=UUID}], ets:lookup(?CHANNELS_TBL, UUID)).
+
+%% a node with no uuid_exists to run answers ok, and has not said the
+%% channel is gone
+unlisted_odd_answer_is_kept() ->
+    UUID = <<"odd-unlisted">>,
+    'true' = ets:insert_new(?CHANNELS_TBL, #channel{uuid=UUID, node=?NODE}),
+    ?assertEqual('unchecked', ecallmgr_fs_channels:remove_unlisted(?NODE, UUID)),
+    ?assertMatch([#channel{uuid=UUID}], ets:lookup(?CHANNELS_TBL, UUID)).
 
 %% the cast is handled while every renewal still waits on FreeSWITCH; the
 %% renewals then run at most sync_channels_concurrency at a time
@@ -209,6 +224,61 @@ sync_removes_only_gone() ->
                     ),
         wait_until(fun() -> not ets:member(?CHANNELS_TBL, Gone) end, 1000),
         ?assert(ets:member(?CHANNELS_TBL, Live))
+    after
+        meck:unload(kapps_config)
+    end.
+
+%% the first question about the channel timed out; nothing else syncs the
+%% node again, so the sync itself asks once more and hears it is gone
+sync_asks_again() ->
+    Late = <<"late-answer-at-sync">>,
+    'true' = ets:insert_new(?CHANNELS_TBL, #channel{uuid=Late, node=?RECHECK_NODE}),
+    Asked = counters:new(1, []),
+    meck:new(kapps_config, ['non_strict', 'no_link']),
+    try
+        meck:expect(freeswitch, 'api'
+                   ,fun(_Node, 'uuid_exists', UUID) when UUID =:= Late ->
+                            counters:add(Asked, 1, 1),
+                            case counters:get(Asked, 1) of
+                                1 -> {'error', 'timeout'};
+                                _ -> {'ok', <<"false">>}
+                            end;
+                       (_Node, 'uuid_exists', UUID) -> uuid_exists(UUID)
+                    end
+                   ),
+        meck:expect(kapps_config, 'get_integer', fun(_, <<"sync_channels_recheck_ms">>, _) -> 20;
+                                                    (_, _, Default) -> Default
+                                                 end),
+        meck:expect(kapps_config, 'get_boolean', fun(_, _, Default) -> Default end),
+        ?assertMatch({'noreply', 'state', 'hibernate'}
+                    ,ecallmgr_fs_channels:handle_cast({'sync_channels', ?RECHECK_NODE, []}, 'state')
+                    ),
+        wait_until(fun() -> not ets:member(?CHANNELS_TBL, Late) end, 1000),
+        ?assertEqual(2, counters:get(Asked, 1))
+    after
+        meck:expect(freeswitch, 'api', fun(_Node, 'uuid_exists', UUID) -> uuid_exists(UUID) end),
+        meck:unload(kapps_config)
+    end.
+
+%% a node that never answers is asked three times more, and its channel is
+%% kept: its silence is not the channel's end
+sync_stops_asking() ->
+    Silent = <<"unreachable-at-sync">>,
+    'true' = ets:insert_new(?CHANNELS_TBL, #channel{uuid=Silent, node=?SILENT_NODE}),
+    meck:new(kapps_config, ['non_strict', 'no_link']),
+    try
+        meck:expect(kapps_config, 'get_integer', fun(_, <<"sync_channels_recheck_ms">>, _) -> 10;
+                                                    (_, _, Default) -> Default
+                                                 end),
+        meck:expect(kapps_config, 'get_boolean', fun(_, _, Default) -> Default end),
+        ?assertMatch({'noreply', 'state', 'hibernate'}
+                    ,ecallmgr_fs_channels:handle_cast({'sync_channels', ?SILENT_NODE, []}, 'state')
+                    ),
+        Asks = fun() -> meck:num_calls(freeswitch, 'api', [?SILENT_NODE, 'uuid_exists', Silent]) end,
+        wait_until(fun() -> Asks() =:= 4 end, 1000),
+        timer:sleep(100),
+        ?assertEqual(4, Asks()),
+        ?assert(ets:member(?CHANNELS_TBL, Silent))
     after
         meck:unload(kapps_config)
     end.

@@ -167,12 +167,34 @@ pub const resume_attempts = 3
 /// query gives the switches two seconds, and the record is one read.
 pub const recover_ms = 8000
 
+/// How long the first tries (`recover_soon_attempts` of them) that could
+/// say nothing wait before the next, where the rest wait `recover_ms`.
+///
+/// A try that hears from everybody at once and still cannot say is, most
+/// often, a node whose `kz_nodes` has not heard of the `ecallmgr`s yet and
+/// so asked none of them. After a broker restart that lasts one to four
+/// seconds, and every caller who joined before the restart is asked about
+/// then (`shard.held_before`): waiting eight seconds for the second try
+/// kept a caller who had an agent ringing when the broker went from being
+/// decided for as long, and the callers behind them with them.
+pub const recover_soon_ms = 2000
+
+/// How many tries wait `recover_soon_ms` and not `recover_ms`.
+pub const recover_soon_attempts = 2
+
 /// How many times a caller nothing could be found out about is asked about
-/// before they are taken to be waiting. Each try takes `recover_ms`, so the
-/// tries span 48 seconds. That outlasts the 15 to 40 seconds a node that
-/// has just started takes to hear of the switches it asks
-/// (`recovery.standing`), and a caller with an agent ringing is not taken
-/// to be waiting before it could have heard.
+/// before they are taken to be waiting. A try that heard back and could
+/// say nothing is followed by the next after `recover_soon_ms` for the
+/// first two and `recover_ms` for the rest, so the last try starts 44
+/// seconds in and the tries span up to 52. That outlasts the 15 to 40
+/// seconds a node that has just started takes to hear of the switches it
+/// asks (`recovery.standing`), and a caller with an agent ringing is not
+/// taken to be waiting before it could have heard.
+///
+/// A try that hears nothing back runs its whole `recover_ms`, so the tries
+/// can take `recover_attempts` times that, 64 seconds. The dispatcher's
+/// wait for the actor's word (`arrival.present_wait_s`) has to stay above
+/// it.
 ///
 /// A caller whose record could not be read is asked about the same way,
 /// and a datastore that comes back within the tries decides them as it
@@ -180,7 +202,7 @@ pub const recover_ms = 8000
 /// record at all (`recovery.unread_as_none`): the caller is where the probe
 /// and the switches put them, and only a caller they cannot place either is
 /// taken to be waiting.
-pub const recover_attempts = 6
+pub const recover_attempts = 8
 
 /// How often a waiting, ringing or connected call asks the switches whether
 /// its caller -- and the agent's leg, once connected -- is still there. An
@@ -435,6 +457,9 @@ pub type Phase {
     /// The monotonic millisecond past which the call is classified with
     /// whatever has come in.
     until_ms: Int,
+    /// The monotonic millisecond before which a try that could say nothing
+    /// is not followed by the next. Never past `until_ms`.
+    again_ms: Int,
   )
   /// Nothing more is sent the caller.
   Done
@@ -630,11 +655,13 @@ pub type Effect {
 /// order.
 pub fn step(call: Call, input: Input, clock: Clock) -> #(Call, List(Effect)) {
   let before = call.phase
+  let #(input, lost) = disconnected(call, input)
   let #(call, recalled) = recalling(call, input, clock)
   let #(call, effects) = case recalled {
     True -> #(call, [])
     False -> phase_step(call, input, clock)
   }
+  let effects = list.append(lost, effects)
   // Whichever way a departure ends, the member the shard kept for it is
   // settled in the step that ends it.
   let handed_back = case departing_passage(before), departing(call.phase) {
@@ -644,6 +671,59 @@ pub fn step(call: Call, input: Input, clock: Clock) -> #(Call, List(Effect)) {
   let #(call, settled) = settle_recalls(call, clock)
   let #(call, audit) = audit(call, clock)
   #(call, list.flatten([effects, handed_back, settled, audit]))
+}
+
+/// A channel `ecallmgr` has stopped carrying, heard as the channel's end.
+///
+/// `CHANNEL_DISCONNECTED` is what `ecallmgr` publishes for a channel it
+/// takes out of its table without having heard it end: the media server
+/// went, or a sync found the server no longer has the channel. The second
+/// is how a hang-up lost to a broker restart is finally heard, since
+/// FreeSWITCH could not publish the `CHANNEL_DESTROY` at the time and does
+/// not publish it later. The callflow, the limits and the webhooks all take
+/// the event for the end of the channel, and so does the queue: without
+/// it, a caller who hung up while the broker was away went on being rung
+/// for until an audit noticed, with the callers who were still there
+/// waiting behind them.
+///
+/// The first is a flush of the node's channels
+/// (`ecallmgr_fs_channels:flush_node/1`), which says only that `ecallmgr`
+/// let the server go, and the server may still be carrying the call. It is
+/// taken as the end all the same, because the audit already takes it so: a
+/// flushed channel is on no switch `ecallmgr` can answer for, and the next
+/// audit, at most `audit_ms` on, ends the call on that alone. Asking again
+/// here would ask the table the flush has just emptied. The flush is run
+/// by `ecallmgr_fs_pinger`, which is not started for a media server added
+/// by its heartbeat (`ecallmgr_fs_nodes:maybe_start_node_pinger/1`), as
+/// every Reprise one is, and by `ecallmgr_maintenance flush_node_channels`,
+/// which an operator runs for a server that is gone.
+fn disconnected(call: Call, input: Input) -> #(Input, List(Effect)) {
+  case input {
+    Event(event) ->
+      case events.event_name(event), events.call_id(event) {
+        Some("CHANNEL_DISCONNECTED"), Some(id) -> #(Event(ended(id)), [
+          Log(
+            "call "
+            <> call.call_id
+            <> ": "
+            <> id
+            <> " is no longer on a switch ecallmgr can see; taking it as gone",
+          ),
+        ])
+        _, _ -> #(input, [])
+      }
+    _ -> #(input, [])
+  }
+}
+
+/// The end of a channel nobody published the end of.
+fn ended(id: String) -> Value {
+  doc.object([
+    #("Event-Category", doc.String("call_event")),
+    #("Event-Name", doc.String("CHANNEL_DESTROY")),
+    #("Call-ID", doc.String(id)),
+    #("Hangup-Cause", doc.String("NORMAL_CLEARING")),
+  ])
 }
 
 /// The passage the call is in, when it is in one: the member the shard is
@@ -725,14 +805,7 @@ fn audited(
   let #(legs, caller) = list.partition(gone, fn(id) { id != call.call_id })
   list.fold(list.append(legs, caller), #(call, []), fn(acc, id) {
     let #(call, effects) = acc
-    let destroy =
-      doc.object([
-        #("Event-Category", doc.String("call_event")),
-        #("Event-Name", doc.String("CHANNEL_DESTROY")),
-        #("Call-ID", doc.String(id)),
-        #("Hangup-Cause", doc.String("NORMAL_CLEARING")),
-      ])
-    let #(after, more) = heard(call, destroy, clock)
+    let #(after, more) = heard(call, ended(id), clock)
     let noted = case more == [] && after == call {
       True -> []
       False -> [
@@ -783,12 +856,22 @@ pub fn wait_ms(call: Call, clock: Clock) -> Int {
     | Departed(until_ms: until, ..)
     | Resuming(until_ms: until, ..)
     | Resumed(until_ms: until, ..) -> Some(until - clock.now_ms)
-    Recovering(probe: probe, survey: survey, probe_until_ms: probe_until, ..) as recovering ->
-      case probe, survey {
-        None, Some(_) -> Some(int.min(probe_until, recovering.until_ms))
-        _, _ -> Some(recovering.until_ms)
+    Recovering(probe: probe, survey: survey, probe_until_ms: probe_until, ..) as recovering -> {
+      // When the try is classified; and, once it has been and could say
+      // nothing, when the next one starts.
+      let due = case probe, survey {
+        Some(_), Some(_) -> recovering.again_ms
+        None, Some(_) -> int.min(probe_until, recovering.until_ms)
+        _, None -> recovering.until_ms
       }
-      |> option.map(fn(until) { until - clock.now_ms })
+      Some(
+        case due > clock.now_ms {
+          True -> due
+          False -> recovering.again_ms
+        }
+        - clock.now_ms,
+      )
+    }
   }
   let recall_wait =
     list.flat_map(call.recalls, fn(recall) {
@@ -1169,6 +1252,11 @@ fn recover(
       held: held,
       probe_until_ms: clock.now_ms + recover_ms,
       until_ms: clock.now_ms + recover_ms,
+      again_ms: clock.now_ms
+        + case attempt <= recover_soon_attempts {
+        True -> recover_soon_ms
+        False -> recover_ms
+      },
     ),
     [Probe(recovery.probe_id(joining.handoff.id, attempt)), Survey],
   )
@@ -1235,6 +1323,7 @@ fn found(call: Call, phase: Phase, clock: Clock) -> #(Call, List(Effect)) {
     held: held,
     probe_until_ms: probe_until,
     until_ms: until,
+    again_ms: again,
   ) = phase
   let due = case probe, survey {
     Some(_), Some(_) -> True
@@ -1255,11 +1344,11 @@ fn found(call: Call, phase: Phase, clock: Clock) -> #(Call, List(Effect)) {
         )
       let #(finding, stale) = recovery.classify(found)
       case finding, attempt < recover_attempts {
-        // What came in cannot say yet. The next try is at the end of this
-        // one's time and not at once: a node that asks nobody answers at
-        // once, and would spend every try in the same second.
+        // What came in cannot say yet. The next try is after this one's
+        // wait and not at once: a node that asks nobody answers at once,
+        // and would spend every try in the same second.
         recovery.Unknown, True ->
-          case clock.now_ms >= until {
+          case clock.now_ms >= again {
             True -> recover(call, joining, offer, attempt + 1, held, clock)
             False -> into(call, phase, [])
           }

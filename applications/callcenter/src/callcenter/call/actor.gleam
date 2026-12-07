@@ -805,7 +805,21 @@ pub fn perform(
     // context.
     core.Left(id, reason), _ ->
       case dict.get(context.members, id) {
-        Ok(member) -> shard.left(member, reason)
+        Ok(member) -> {
+          shard.left(member, reason)
+          // The dispatcher hears of the caller leaving from the shard, and
+          // of this actor ending from the actor itself, which is one hop
+          // less. Told here too, it knows the end that follows is no
+          // caller left with nothing commanding them.
+          case context.reply_to {
+            Some(reply_to) ->
+              process.send(reply_to, #(
+                types.OfferId(call_id: context.call_id, serial: reference.new()),
+                types.Present(types.PresentLeft(id)),
+              ))
+            None -> Nil
+          }
+        }
         // Every passage the actor has joined is among its members until it
         // is handed back. One that is not is not settled here, rather than
         // another passage's member settled in its place: the member stays

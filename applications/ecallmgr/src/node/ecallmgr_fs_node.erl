@@ -19,8 +19,13 @@
 -export([sync_channels/1
         ,sync_info/1
         ,sync_capabilities/1
+        ,resync/1
         ]).
 -export([info/1]).
+
+-ifdef(TEST).
+-export([listed_uuids/1]).
+-endif.
 -export([sip_url/1, sip_url/2]).
 -export([sip_external_ip/1, sip_external_ip/2]).
 -export([fs_node/1]).
@@ -44,6 +49,8 @@
 -include("ecallmgr.hrl").
 
 -define(SERVER, ?MODULE).
+%% gen_server:call/2's own default, written out
+-define(CALL_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
 
 -define(UPTIME_S, kapps_config:get_integer(?APP_NAME, <<"fs_node_uptime_s">>, 600)).
 
@@ -137,6 +144,11 @@
 
 -define(FS_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
 
+%% A node that did not list its channels is asked again this many times in
+%% all, this far apart, and then left as it is cached.
+-define(SYNC_ATTEMPTS, 3).
+-define(SYNC_RETRY_MS, 5 * ?MILLISECONDS_IN_SECOND).
+
 -type fs_node() :: atom() | kz_term:ne_binary() | pid().
 
 %%%=============================================================================
@@ -176,6 +188,35 @@ start_link(Node, Options) when is_atom(Node) ->
 sync_channels(Srv) ->
     gen_server:cast(find_srv(Srv), 'sync_channels').
 
+%%------------------------------------------------------------------------------
+%% @doc Bring the channel and conference caches back in line with a node that
+%% was already up, from the calling process.
+%%
+%% The caches are kept by the node's events and by nothing else, so an event
+%% that never arrives leaves them wrong for good: a channel whose
+%% CHANNEL_DESTROY was lost is listed by every channel query from then on,
+%% and whoever asks takes a caller who hung up for one who is still there.
+%% That is what a broker restart does. FreeSWITCH cannot publish while the
+%% broker is away and does not publish again what it could not, and this
+%% node hears nothing while its own connection is down.
+%%
+%% An error is returned, and nothing is synced, when the node does not list
+%% its channels: a node that did not answer has not said it carries none,
+%% and syncing against an empty list would take every live call of the node
+%% out of the cache and publish a CHANNEL_DISCONNECTED for each. The
+%% conferences are synced by their own server, which holds to the same rule
+%% (ecallmgr_fs_conferences:sync_node/1).
+%% @end
+%%------------------------------------------------------------------------------
+-spec resync(atom()) -> 'ok' | {'error', any()}.
+resync(Node) ->
+    case list_channels(Node) of
+        {'ok', UUIDs} ->
+            _ = ecallmgr_fs_channels:sync(Node, UUIDs),
+            ecallmgr_fs_conferences:sync_node(Node);
+        {'error', _}=Error -> Error
+    end.
+
 -spec sync_conferences(fs_node()) -> 'ok'.
 sync_conferences(Srv) ->
     gen_server:cast(find_srv(Srv), 'sync_conferences').
@@ -203,7 +244,7 @@ sip_url(Srv) ->
 
 -spec sip_url(fs_node(), kz_term:ne_binary()) -> kz_term:api_binary().
 sip_url(Srv, Profile) ->
-    gen_server:call(find_srv(Srv), {'sip_url', Profile}).
+    gen_server:call(find_srv(Srv), {'sip_url', Profile}, ?CALL_TIMEOUT).
 
 -spec sip_external_ip(fs_node()) -> kz_term:api_binary().
 sip_external_ip(Srv) ->
@@ -211,7 +252,7 @@ sip_external_ip(Srv) ->
 
 -spec sip_external_ip(fs_node(), kz_term:ne_binary()) -> kz_term:api_binary().
 sip_external_ip(Srv, Profile) ->
-    gen_server:call(find_srv(Srv), {'sip_external_ip', Profile}).
+    gen_server:call(find_srv(Srv), {'sip_external_ip', Profile}, ?CALL_TIMEOUT).
 
 -spec handle_reload_acls(kz_json:object(), kz_term:proplist()) -> 'ok'.
 handle_reload_acls(JObj, Props) ->
@@ -345,10 +386,7 @@ handle_cast('sync_capabilities', #state{node=Node, info=Info}=State) ->
     lager:debug("syncing capabilities in ~p", [_Pid]),
     {'noreply', State};
 handle_cast('sync_channels', #state{node=Node}=State) ->
-    Channels = [kz_json:get_value(<<"uuid">>, J)
-                || J <- channels_as_json(Node)
-               ],
-    _ = ecallmgr_fs_channels:sync(Node, Channels),
+    _ = sync_channels(Node, 1),
     {'noreply', State};
 handle_cast('sync_conferences', #state{node=Node}=State) ->
     _ = ecallmgr_fs_conferences:sync_node(Node),
@@ -371,6 +409,9 @@ handle_info({'bgerror', _Job, _Result}, State) ->
 handle_info({'DOWN', Ref, 'process', Pid, _Reason}, #state{node=_Node, start_cmds_pid_ref={Pid, Ref}}=State) ->
     lager:debug("fs sync complete"),
     {'noreply', State#state{start_cmds_pid_ref='undefined'}};
+handle_info({'sync_channels', Attempt}, #state{node=Node}=State) ->
+    _ = sync_channels(Node, Attempt),
+    {'noreply', State};
 handle_info({'EXIT', _, 'noconnection'}, State) ->
     {'stop', {'shutdown', 'noconnection'}, State};
 handle_info({'EXIT', _, Reason}, State) ->
@@ -532,11 +573,60 @@ print_api_response({'error', {Cmd, Args}, Res}) ->
 print_api_response({'timeout', {Cmd, Arg}}) ->
     lager:info("timeout: ~s(~s)", [Cmd, Arg]).
 
--spec channels_as_json(atom()) -> kz_json:objects().
-channels_as_json(Node) ->
-    case freeswitch:api(Node, 'show', "channels as json") of
-        {'ok', Bin} -> kz_json:get_list_value(<<"rows">>, kz_json:decode(Bin), []);
-        {'error', _} -> []
+%% Sync the channel cache with the node, from the node's own server.
+%%
+%% A node that does not list its channels is not synced against an empty
+%% list (see resync/1), and it is not left at that either: this runs when
+%% the node is first connected to, which is when it is likeliest still to be
+%% loading and when the cache may hold the channels of its last life, which
+%% nothing but a sync takes out. It is asked again, a few times.
+-spec sync_channels(atom(), pos_integer()) -> any().
+sync_channels(Node, Attempt) ->
+    case list_channels(Node) of
+        {'ok', UUIDs} -> ecallmgr_fs_channels:sync(Node, UUIDs);
+        {'error', _R} when Attempt < ?SYNC_ATTEMPTS ->
+            lager:warning("not syncing channels of ~s, it did not list them (try ~b of ~b): ~p"
+                         ,[Node, Attempt, ?SYNC_ATTEMPTS, _R]
+                         ),
+            erlang:send_after(?SYNC_RETRY_MS, self(), {'sync_channels', Attempt + 1});
+        {'error', _R} ->
+            lager:warning("not syncing channels of ~s, it did not list them in ~b tries: ~p"
+                         ,[Node, Attempt, _R]
+                         )
+    end.
+
+%% The call ids of the channels a node carries, for a sync. A node that did
+%% not answer, or answered with something other than its list, is an error
+%% and not a node with no channels.
+-spec list_channels(atom()) -> {'ok', kz_term:ne_binaries()} | {'error', any()}.
+list_channels(Node) ->
+    try freeswitch:api(Node, 'show', "channels as json") of
+        {'ok', Bin} -> listed_uuids(Bin);
+        {'error', _}=Error -> Error;
+        Other -> {'error', Other}
+    catch
+        _E:R -> {'error', R}
+    end.
+
+%% FreeSWITCH always says how many rows it lists, and leaves `rows' out when
+%% there are none.
+-spec listed_uuids(any()) -> {'ok', kz_term:ne_binaries()} | {'error', any()}.
+listed_uuids(Bin) ->
+    try kz_json:decode(Bin) of
+        JObj ->
+            case kz_json:is_json_object(JObj)
+                andalso is_integer(kz_json:get_integer_value(<<"row_count">>, JObj))
+            of
+                'true' ->
+                    {'ok', [UUID
+                            || J <- kz_json:get_list_value(<<"rows">>, JObj, []),
+                               UUID <- [kz_json:get_ne_binary_value(<<"uuid">>, J)],
+                               UUID =/= 'undefined'
+                           ]};
+                'false' -> {'error', 'not_a_channel_list'}
+            end
+    catch
+        _E:R -> {'error', R}
     end.
 
 -spec probe_capabilities(atom(), kz_json:object()) -> 'ok'.
@@ -568,7 +658,7 @@ maybe_add_capability(Node, Capability, Fun) ->
 
 -spec interfaces(atom() | binary()) -> kz_term:api_object().
 interfaces(Node) ->
-    gen_server:call(find_srv(Node), 'interfaces').
+    gen_server:call(find_srv(Node), 'interfaces', ?CALL_TIMEOUT).
 
 -spec interface(atom() | binary()) -> kz_term:api_object().
 interface(Node) ->
@@ -576,29 +666,29 @@ interface(Node) ->
 
 -spec interface(atom() | binary(), kz_term:ne_binary()) -> kz_term:api_object().
 interface(Node, Profile) ->
-    gen_server:call(find_srv(Node), {'interface', Profile}).
+    gen_server:call(find_srv(Node), {'interface', Profile}, ?CALL_TIMEOUT).
 
 -spec instance_uuid(atom() | binary() | pid()) -> kz_term:api_ne_binary().
 instance_uuid(Node) ->
     case find_srv(Node) of
         'undefined' -> 'undefined';
-        Pid -> gen_server:call(Pid, 'instance_uuid')
+        Pid -> gen_server:call(Pid, 'instance_uuid', ?CALL_TIMEOUT)
     end.
 
 -spec sessions(fs_node()) -> kz_term:api_binary().
 sessions(Srv) ->
-    gen_server:call(find_srv(Srv), 'sessions').
+    gen_server:call(find_srv(Srv), 'sessions', ?CALL_TIMEOUT).
 
 -spec version(fs_node()) -> kz_term:api_binary().
 version(Srv) ->
-    gen_server:call(find_srv(Srv), 'version').
+    gen_server:call(find_srv(Srv), 'version', ?CALL_TIMEOUT).
 
 -spec info(fs_node()) -> kz_term:api_object().
 info(Srv) ->
     case find_srv(Srv) of
         Pid when is_pid(Pid) ->
             try
-                gen_server:call(Pid, 'info')
+                gen_server:call(Pid, 'info', ?CALL_TIMEOUT)
             catch
                 _:_:_ -> 'undefined'
             end;

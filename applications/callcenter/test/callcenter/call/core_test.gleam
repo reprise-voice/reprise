@@ -1415,6 +1415,68 @@ pub fn a_connected_call_is_audited_test() {
   assert core.finished(call)
 }
 
+// --- A channel `ecallmgr` stopped carrying ---------------------------------------
+
+/// `ecallmgr` takes a channel out of its table without having heard it end
+/// -- a sync found the switch no longer has it, after a broker restart lost
+/// its `CHANNEL_DESTROY` -- and says so with `CHANNEL_DISCONNECTED`. A
+/// waiting caller's is their hang-up: before, nothing was made of it, and a
+/// caller who hung up while the broker was away was rung for until an audit
+/// found them gone.
+pub fn a_waiting_caller_ecallmgr_lost_has_gone_test() {
+  let #(call, done) =
+    script(waiting(), [#(event(call_id, "CHANNEL_DISCONNECTED", []), at(10))])
+  let assert [core.Log(_), core.Left("h1", types.Hangup)] = last(done)
+  assert core.finished(call)
+}
+
+/// A caller lost while their agents ring is one who hung up while they
+/// rang: whatever a `CHANNEL_DESTROY` does about the ring is done.
+pub fn a_ringing_caller_ecallmgr_lost_stops_the_ring_test() {
+  let #(id, endpoints) = offer(["ann"])
+  let ringing = fn(name) {
+    script(waiting(), [
+      #(ring(id, ["ann"], endpoints, False), at(10)),
+      #(event(leg_of(id, 1), "CHANNEL_CREATE", []), at(10)),
+      #(
+        event(call_id, name, [
+          #("Hangup-Cause", doc.String("NORMAL_CLEARING")),
+        ]),
+        at(11),
+      ),
+    ])
+  }
+  let #(lost, lost_did) = ringing("CHANNEL_DISCONNECTED")
+  let #(hung_up, hung_up_did) = ringing("CHANNEL_DESTROY")
+  let assert [core.Log(_), ..rest] = last(lost_did)
+  assert rest == last(hung_up_did)
+  assert rest != []
+  assert lost == hung_up
+}
+
+/// A leg lost while the agent talks is the agent's end of the call gone, as
+/// the audit takes it.
+pub fn a_connected_leg_ecallmgr_lost_ends_the_call_test() {
+  let #(id, endpoints) = offer(["ann"])
+  let leg = leg_of(id, 1)
+  let #(call, _) =
+    script(waiting(), [
+      #(ring(id, ["ann"], endpoints, False), at(10)),
+      #(event(leg, "CHANNEL_ANSWER", []), at(12)),
+      #(marks_ran(leg), at(12)),
+      #(parked(leg), at(12)),
+      #(bridged_to(leg), at(12)),
+    ])
+  let #(call, done) =
+    script(call, [
+      #(event(leg, "CHANNEL_DISCONNECTED", []), at(20)),
+      #(Tick, at_ms(21_000)),
+    ])
+  let assert [core.Log(_), ..] = list.first(done) |> result_or([])
+  assert list.contains(last(done), core.HangUpCaller)
+  assert core.finished(call)
+}
+
 /// Nothing is audited while the call is on its way out, or done.
 pub fn a_departing_call_is_not_audited_test() {
   let #(_call, done) =

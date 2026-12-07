@@ -91,6 +91,13 @@ handle_cast({'gen_listener',{'created_queue', QueueName}}, State) ->
     {'noreply', State#{queue => QueueName}};
 handle_cast({'gen_listener', _}, State) ->
     {'noreply', State};
+handle_cast({'kz_amqp_channel', {'new_channel', 'true'}}, State) ->
+    %% The channel replaces one that was lost: what the media servers said
+    %% meanwhile was not heard, and the monitor has them synced.
+    _ = mod_com_kazoo_monitor:broker_returned(),
+    {'noreply', State};
+handle_cast({'kz_amqp_channel', {'new_channel', 'false'}}, State) ->
+    {'noreply', State};
 handle_cast(_Msg, State) ->
     lager:warning("unhandled cast: ~p", [_Msg]),
     {'noreply', State}.

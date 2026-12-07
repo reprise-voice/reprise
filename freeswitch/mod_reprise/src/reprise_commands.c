@@ -211,8 +211,50 @@ static char *api_erlang(const char *arg)
 	return ret;
 }
 
+/* What a listing command is answered with: 1 for Result ok, 0 for error;
+ * *out stays malloc'd. `opens` is what a list may start with, `none` the
+ * empty list.
+ *
+ * ecallmgr syncs its caches against these lists and removes whatever a
+ * list leaves out, so an answer that is not the node's own list must not
+ * read as an empty one. A command that ran and failed, or answered with
+ * something that is no list, used to be answered with the empty list and
+ * Result ok: every conference the node was hosting went out of ecallmgr's
+ * cache, and every cached channel was questioned one by one. It is an
+ * error now, which ecallmgr skips and asks again.
+ *
+ * Only a node with nothing to answer the command is answered with the
+ * empty list: the module that would is not loaded, so the node has none
+ * of what it lists. */
+static int api_listing(int found, switch_status_t status, char **out, const char *opens, const char *none)
+{
+	char *err;
+
+	if (!found) {
+		switch_safe_free(*out);
+		if (status == SWITCH_STATUS_MEMERR) {
+			return 0;
+		}
+		*out = strdup(none);
+		return *out ? 1 : 0;
+	}
+	if (status == SWITCH_STATUS_SUCCESS && !zstr(*out) && strchr(opens, **out)) {
+		return 1;
+	}
+	if (zstr(*out)) {
+		err = strdup("-ERR no list");
+	} else if (!strncmp(*out, "-ERR", 4)) {
+		return 0;
+	} else {
+		err = switch_mprintf("-ERR %s", *out);
+	}
+	switch_safe_free(*out);
+	*out = err;
+	return 0;
+}
+
 /* the api dispatcher: real switch commands where they exist, contract
- * shaped fallbacks where the module that answers may not be loaded
+ * shaped answers where the module that answers may not be loaded
  * (conference xml_list must be XML, show ... as json must be JSON).
  * Returns 1 for Result ok, 0 for error; *out is malloc'd. */
 static int api_dispatch(const char *cmd, const char *arg, char **out)
@@ -229,20 +271,12 @@ static int api_dispatch(const char *cmd, const char *arg, char **out)
 	found = api_execute(cmd, arg, out, &status);
 
 	if (!strcasecmp(cmd, "conference") && arg && !strncasecmp(arg, "xml_list", 8)) {
-		/* ecallmgr_fs_conferences xmerl-parses this: never answer non-XML */
-		if (!found || status != SWITCH_STATUS_SUCCESS || zstr(*out) || **out != '<') {
-			switch_safe_free(*out);
-			*out = strdup("<conferences></conferences>");
-		}
-		return 1;
+		/* ecallmgr_fs_conferences xmerl-parses this: never answer ok with non-XML */
+		return api_listing(found, status, out, "<", "<conferences></conferences>");
 	}
 
 	if (!strcasecmp(cmd, "show") && arg && strstr(arg, "as json")) {
-		if (!found || status != SWITCH_STATUS_SUCCESS || zstr(*out) || (**out != '{' && **out != '[')) {
-			switch_safe_free(*out);
-			*out = strdup("{\"row_count\":0,\"rows\":[]}");
-		}
-		return 1;
+		return api_listing(found, status, out, "{[", "{\"row_count\":0,\"rows\":[]}");
 	}
 
 	if (!found) {

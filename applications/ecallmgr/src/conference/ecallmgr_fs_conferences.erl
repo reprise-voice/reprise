@@ -51,11 +51,22 @@
         ,sync_participants/2
         ]).
 
+-ifdef(TEST).
+-export([listed_conferences/2]).
+-endif.
+
 -include("ecallmgr.hrl").
 
 -elvis([{elvis_style, no_debug_call, disable}]).
 
 -define(SERVER, ?MODULE).
+%% gen_server:call/2's own default, written out
+-define(CALL_TIMEOUT, 5 * ?MILLISECONDS_IN_SECOND).
+
+%% A node that did not list its conferences is asked again this many times
+%% in all, this far apart, and then left as it is cached.
+-define(SYNC_ATTEMPTS, 3).
+-define(SYNC_RETRY_MS, 5 * ?MILLISECONDS_IN_SECOND).
 
 -record(state, {}).
 -type state() :: #state{}.
@@ -124,15 +135,15 @@ details(UUID) ->
 
 -spec create(kz_json:object(), atom()) -> conference().
 create(JObj, Node) ->
-    gen_server:call(?SERVER, {'conference_create', JObj, Node}).
+    gen_server:call(?SERVER, {'conference_create', JObj, Node}, ?CALL_TIMEOUT).
 
 -spec update(kz_term:ne_binary(), kz_term:proplist() | {integer(), any()}) -> 'ok'.
 update(UUID, Update) ->
-    gen_server:call(?SERVER, {'conference_update', UUID, Update}).
+    gen_server:call(?SERVER, {'conference_update', UUID, Update}, ?CALL_TIMEOUT).
 
 -spec destroy(kz_term:ne_binary()) -> 'ok'.
 destroy(UUID) ->
-    gen_server:call(?SERVER, {'conference_destroy', UUID}).
+    gen_server:call(?SERVER, {'conference_destroy', UUID}, ?CALL_TIMEOUT).
 
 -spec node(kz_term:ne_binary()) ->
           {'ok', atom()} |
@@ -184,13 +195,13 @@ participants_to_json(Participants) ->
 
 -spec participant_create(kz_evt_freeswitch:payload(), atom()) -> participant().
 participant_create(Props, Node) ->
-    Participant = gen_server:call(?SERVER, {'participant_create', Props, Node}),
+    Participant = gen_server:call(?SERVER, {'participant_create', Props, Node}, ?CALL_TIMEOUT),
     _ = ecallmgr_conference_command:maybe_notify_participant(Participant),
     Participant.
 
 -spec participant_update(kz_term:ne_binary(), kz_term:proplist()) -> 'ok'.
 participant_update(CallId, Update) ->
-    gen_server:call(?SERVER, {'participant_update', CallId, Update}).
+    gen_server:call(?SERVER, {'participant_update', CallId, Update}, ?CALL_TIMEOUT).
 
 -spec participant_get(kz_term:ne_binary()) -> participant().
 participant_get(CallId) ->
@@ -203,7 +214,7 @@ participant_get(CallId) ->
 
 -spec participant_destroy(kz_term:ne_binary()) -> 'ok'.
 participant_destroy(CallId) ->
-    gen_server:call(?SERVER, {'participant_destroy', CallId}).
+    gen_server:call(?SERVER, {'participant_destroy', CallId}, ?CALL_TIMEOUT).
 
 -spec sync_node(atom()) -> 'ok'.
 sync_node(Node) -> gen_server:cast(?SERVER, {'sync_node', Node}).
@@ -362,18 +373,7 @@ handle_call(_Req, _From, State) ->
 %%------------------------------------------------------------------------------
 -spec handle_cast(any(), state()) -> kz_types:handle_cast_ret_state(state()).
 handle_cast({'sync_node', Node}, State) ->
-    Sync = list_conferences(Node),
-    Conferences = get_conference_dictionary(Sync),
-    Participants = get_participant_dictionary(Sync),
-    _ = sync_conferences(Conferences, Node),
-    _ = sync_participants(Participants, Node),
-    %% Make sure we didn't cache a conference with no participants
-    _ = [maybe_destroy_conference(UUID)
-         || [UUID] <- ets:match(?CONFERENCES_TBL, #conference{node=Node
-                                                             ,uuid='$1'
-                                                             ,_='_'
-                                                             })
-        ],
+    _ = sync_node(Node, 1),
     {'noreply', State};
 handle_cast({'flush_node', Node}, State) ->
     lager:debug("flushing all conferences in cache associated to node ~s", [Node]),
@@ -395,6 +395,9 @@ handle_cast(_Req, State) ->
 %% @end
 %%------------------------------------------------------------------------------
 -spec handle_info(any(), state()) -> kz_types:handle_info_ret_state(state()).
+handle_info({'sync_node', Node, Attempt}, State) ->
+    _ = sync_node(Node, Attempt),
+    {'noreply', State};
 handle_info(_Msg, State) ->
     lager:debug("unhandled msg: ~p", [_Msg]),
     {'noreply', State}.
@@ -518,16 +521,70 @@ conference_to_props(#conference{name=Name
       ,{<<"Custom-Conference-Vars">>, CCVs}
       ]).
 
--spec list_conferences(atom()) -> conferences() | participants().
+%%------------------------------------------------------------------------------
+%% @doc Bring the cache in line with the conferences a node lists.
+%%
+%% A sync removes every cached conference and participant of the node that
+%% is not in the list, so only a list is synced against. A node that did not
+%% answer, or answered with something else, used to be read as a node with
+%% no conferences, and every conference it was running went out of the
+%% cache. That was once at the node's start; a sync now follows every broker
+%% return and every late heartbeat, with conferences in progress. It is
+%% asked again instead, a few times, and then left as it is cached.
+%% @end
+%%------------------------------------------------------------------------------
+-spec sync_node(atom(), pos_integer()) -> any().
+sync_node(Node, Attempt) ->
+    case list_conferences(Node) of
+        {'ok', Sync} -> sync_listed(Node, Sync);
+        {'error', _R} when Attempt < ?SYNC_ATTEMPTS ->
+            lager:warning("not syncing conferences of ~s, it did not list them (try ~b of ~b): ~p"
+                         ,[Node, Attempt, ?SYNC_ATTEMPTS, _R]
+                         ),
+            erlang:send_after(?SYNC_RETRY_MS, self(), {'sync_node', Node, Attempt + 1});
+        {'error', _R} ->
+            lager:warning("not syncing conferences of ~s, it did not list them in ~b tries: ~p"
+                         ,[Node, Attempt, _R]
+                         )
+    end.
+
+-spec sync_listed(atom(), conferences() | participants()) -> 'ok'.
+sync_listed(Node, Sync) ->
+    Conferences = get_conference_dictionary(Sync),
+    Participants = get_participant_dictionary(Sync),
+    _ = sync_conferences(Conferences, Node),
+    _ = sync_participants(Participants, Node),
+    %% Make sure we didn't cache a conference with no participants
+    _ = [maybe_destroy_conference(UUID)
+         || [UUID] <- ets:match(?CONFERENCES_TBL, #conference{node=Node
+                                                             ,uuid='$1'
+                                                             ,_='_'
+                                                             })
+        ],
+    'ok'.
+
+%% The conferences and participants a node lists. A node that did not
+%% answer, or answered with something other than its list, is an error and
+%% not a node with no conferences.
+-spec list_conferences(atom()) -> {'ok', conferences() | participants()} | {'error', any()}.
 list_conferences(Node) ->
-    case freeswitch:api(Node, 'conference', "xml_list") of
-        {'ok', XmlStr} ->
-            {Xml, _} = xmerl_scan:string(kz_term:to_list(XmlStr)),
-            case catch xml_list_to_records(Xml, Node) of
-                {'EXIT', _R} -> [];
-                Rs -> Rs
-            end;
-        {'error', _} -> []
+    try freeswitch:api(Node, 'conference', "xml_list") of
+        {'ok', XmlStr} -> listed_conferences(XmlStr, Node);
+        {'error', _}=Error -> Error;
+        Other -> {'error', Other}
+    catch
+        _E:R -> {'error', R}
+    end.
+
+%% FreeSWITCH lists its conferences inside one `conferences' element, which
+%% is empty when it has none.
+-spec listed_conferences(any(), atom()) -> {'ok', conferences() | participants()} | {'error', any()}.
+listed_conferences(XmlStr, Node) ->
+    try xmerl_scan:string(kz_term:to_list(XmlStr), [{'quiet', 'true'}]) of
+        {#xmlElement{name='conferences'}=Xml, _} -> {'ok', xml_list_to_records(Xml, Node)};
+        _Other -> {'error', 'not_a_conference_list'}
+    catch
+        _E:R -> {'error', R}
     end.
 
 -spec xml_list_to_records(kz_types:xml_els(), atom()) -> conferences() | participants().

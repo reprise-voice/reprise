@@ -191,6 +191,12 @@ pub type Presence {
   /// On their way out of the queue: the actor hands them back, and their
   /// member is settled once it has (`call/core`'s `HandedBack`).
   PresentLeaving
+  /// Gone from the queue without an agent, on the passage `handoff_id`.
+  /// The actor has told the shard, which settles their member and tells
+  /// the dispatcher they left. This is said as well, and straight to the
+  /// dispatcher, because the actor's own end reaches it the same way and
+  /// can overtake the shard's word (`arrival.left`).
+  PresentLeft(handoff_id: String)
 }
 
 pub type EndResult {

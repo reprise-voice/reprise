@@ -29,6 +29,7 @@ pub opaque type Message {
   Succeed(done: Subject(Nil))
   Clear(done: Subject(Nil))
   Died(done: Subject(Nil))
+  Finished(done: Subject(Nil))
   ShutDown(reason: Dynamic, done: Subject(Nil))
   CallOf(pid: Pid, done: Subject(Result(String, Nil)))
 }
@@ -72,6 +73,13 @@ pub fn requests(fake: Fake) -> List(OfferRequest) {
 pub fn died(fake: Fake) -> Nil {
   process.call(fake.subject, 5000, Died)
   // The kill is a signal, and `is_alive` is only false once it has landed.
+  process.sleep(20)
+}
+
+/// The most recent offer's process has ended as it should, without
+/// replying: an actor whose caller left while its phones rang.
+pub fn finished(fake: Fake) -> Nil {
+  process.call(fake.subject, 5000, Finished)
   process.sleep(20)
 }
 
@@ -149,8 +157,15 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
         }
         Ok(Nil) -> {
           // A real offer is a process, and one that is still alive has not
-          // finished: `died` is how a test says it has.
-          let pid = process.spawn_unlinked(fn() { process.sleep_forever() })
+          // finished: `died` is how a test says it has, and `finished` how
+          // it says the process ended as it should, which is the one word
+          // this process waits for.
+          let pid =
+            process.spawn_unlinked(fn() {
+              process.new_selector()
+              |> process.select_other(fn(_done) { Nil })
+              |> process.selector_receive_forever
+            })
           process.send(done, Ok(pid))
           actor.continue(
             State(
@@ -196,6 +211,19 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
         }
       }
     }
+    Finished(done) -> {
+      case state.processes {
+        [pid, ..rest] -> {
+          let _ = raw_send(pid, Nil)
+          process.send(done, Nil)
+          actor.continue(State(..state, processes: rest))
+        }
+        [] -> {
+          process.send(done, Nil)
+          actor.continue(state)
+        }
+      }
+    }
     Died(done) -> {
       case state.processes {
         [pid, ..rest] -> {
@@ -211,3 +239,7 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
     }
   }
 }
+
+/// A message to a process that has no subject.
+@external(erlang, "erlang", "send")
+fn raw_send(pid: Pid, message: anything) -> anything
