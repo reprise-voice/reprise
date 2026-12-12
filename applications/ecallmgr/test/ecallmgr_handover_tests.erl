@@ -356,7 +356,9 @@ a_channel_replaced_as_the_call_moves_is_followed() ->
     %% the channel that replaced the call's.
     send(Old, ?OLD_QUEUE, command(CallId, <<"cmd-1">>)),
     ?assertEqual({New, <<"cmd-1">>}, ran()),
-    ?assert(meck:called('ecallmgr_call_command', 'exec_cmd', [?NODE, Replacement, '_'])),
+    %% The mock says it ran before meck records the call, so wait for the
+    %% record rather than read the history at once.
+    ?assertEqual('ok', meck:wait('ecallmgr_call_command', 'exec_cmd', [?NODE, Replacement, '_'], 1000)),
     stop([Old, New]),
     meck:unload(Mocked).
 
