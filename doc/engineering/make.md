@@ -132,7 +132,7 @@ Builds a bash auto-completion file for use with `SUP`.
 
 ## `make elvis`
 
-Runs [Elvis style checker](https://github.com/inaka/elvis).
+Runs [Elvis style checker](https://github.com/inaka/elvis) on the Erlang files changed against the base branch. The `.erl` files of a Gleam package are not among them, and with no file to check it runs nothing.
 
 ## `make fmt`
 

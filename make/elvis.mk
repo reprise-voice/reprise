@@ -18,10 +18,23 @@ elvis-escript: $(ELVIS_DEP_DIR)
 $(ELVIS): $(ELVIS_DEP_DIR)
 	@ERLANG_MK_FILENAME=$(ROOT)/erlang.mk DEPS_DIR=$(ROOT)/deps ESCRIPT_NAME=elvis ESCRIPT_FILE=$(ROOT)/elvis make -C $(ELVIS_DEP_DIR) escript
 
+## The changed .erl files, relative to $(ROOT) as elvis takes them. The
+## Makefile has dropped the Gleam packages' from CHANGED by now: gleam
+## compiles those, and `make gleam-check` is their check.
+ELVIS_FILES = $(subst $(ROOT)/,,$(filter %.erl,$(CHANGED_ERL)))
+
+## `elvis rock` with no file named checks every file its config names. A
+## branch with nothing for elvis to check, such as one whose only changed
+## .erl files are a Gleam package's, would answer for the whole tree. So
+## with no file there is no run, and the escript is not built for it.
 .PHONY: elvis
+ifeq ($(strip $(ELVIS_FILES)),)
+elvis:
+	@echo "elvis: no changed .erl files to check"
+else
 elvis: $(ELVIS)
-# need $(CHANGED_ERL) absolute paths to be relative to $(ROOT)
-	@ERL_LIBS=$(DEPS_DIR):$(CORE_DIR) $(ELVIS) --config $(ROOT)/make/elvis.config --verbose --parallel auto rock $(subst $(ROOT)/,,$(filter %.erl,$(CHANGED_ERL)))
+	@ERL_LIBS=$(DEPS_DIR):$(CORE_DIR) $(ELVIS) --config $(ROOT)/make/elvis.config --verbose --parallel auto rock $(ELVIS_FILES)
+endif
 
 .PHONY: clean-elvis
 clean-elvis:
