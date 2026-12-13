@@ -22,7 +22,9 @@
 -export([entitlements_id/0]).
 
 -ifdef(TEST).
--export([calculate_entitlements/2]).
+-export([calculate_entitlements/2
+        ,ancestors/1
+        ]).
 
 -include_lib("eunit/include/eunit.hrl").
 -endif.
@@ -56,15 +58,24 @@ entitlements(<<AccountId/binary>>) ->
     %% none).
     AccountEntitlements = overlay_entitlements(AccountId),
 
-    ResellerTree = tl(kzd_accounts:tree(AccountId)) ++ [AccountEntitlements], % ancestor -> parent -> account
+    ResellerTree = ancestors(kzd_accounts:tree(AccountId)) ++ [AccountEntitlements], % ancestor -> parent -> account
 
     calculate_entitlements(ResellerTree);
 entitlements({ResellerId, AccountId}) ->
     AccountEntitlements = overlay_entitlements({ResellerId, AccountId}),
-    ResellerTree = tl(kzd_accounts:tree(AccountId)) ++ [AccountEntitlements], % ancestor -> parent -> account+overlay
+    ResellerTree = ancestors(kzd_accounts:tree(AccountId)) ++ [AccountEntitlements], % ancestor -> parent -> account+overlay
     calculate_entitlements(ResellerTree);
 entitlements(AccountDoc) ->
     entitlements(kz_doc:id(AccountDoc)).
+
+%% The ancestors whose entitlements are folded in, oldest first. An
+%% account's tree starts at the master account, which the fold leaves out:
+%% the master's capabilities are the system's, where the fold starts. The
+%% master's own tree is empty, so it has no ancestors and its entitlements
+%% are folded straight onto the system's.
+-spec ancestors(kz_term:ne_binaries()) -> kz_term:ne_binaries().
+ancestors([]) -> [];
+ancestors([_Master | Ancestors]) -> Ancestors.
 
 overlay_entitlements(<<AccountId/binary>>) ->
     ResellerId = kz_services_reseller:get_id(AccountId),
@@ -92,7 +103,7 @@ entitlements(<<AccountId/binary>>, <<UserId/binary>>) ->
 
     lager:debug("user ents: ~p", [UserEntitlements]),
 
-    ResellerTree = tl(kzd_accounts:tree(AccountId)) ++ [AccountEntitlements, UserEntitlements], % ancestor -> parent -> account -> user
+    ResellerTree = ancestors(kzd_accounts:tree(AccountId)) ++ [AccountEntitlements, UserEntitlements], % ancestor -> parent -> account -> user
 
     calculate_entitlements(ResellerTree);
 entitlements({ResellerId, AccountId}, <<UserId/binary>>) ->
@@ -102,7 +113,7 @@ entitlements({ResellerId, AccountId}, <<UserId/binary>>) ->
 
     lager:debug("user ents: ~p", [UserEntitlements]),
 
-    ResellerTree = tl(kzd_accounts:tree(AccountId)) ++ [AccountEntitlements, UserEntitlements], % ancestor -> parent -> account+overlay -> user
+    ResellerTree = ancestors(kzd_accounts:tree(AccountId)) ++ [AccountEntitlements, UserEntitlements], % ancestor -> parent -> account+overlay -> user
     calculate_entitlements(ResellerTree).
 
 -spec calculate_entitlements([kzd_entitlements:doc()] | kz_term:ne_binaries()) -> kzd_entitlements:doc().
