@@ -117,8 +117,9 @@ SBC to FreeSWITCH, FreeSWITCH to Kazoo over AMQP.
 
 Outbound: `stepswitch` picks gateways and FreeSWITCH dials them. A local
 resource on an account with a dedicated IP routes the INVITE through an
-SBC (`Proxy-IP`, rendered by ecallmgr as `;fs_path=`); global resources
-are dialled from FreeSWITCH directly. Signing in Kazoo does not depend on
+SBC (`Proxy-IP`, rendered by ecallmgr as `;fs_path=`). Global resources
+are dialled from FreeSWITCH directly, or through an SBC the same way when
+`global_resources_via_sbc` or the resource's `via_sbc` is on. Signing in Kazoo does not depend on
 which of the two a call takes.
 
 ## 3. Architecture
@@ -143,7 +144,7 @@ phone ──► SBC ──► FreeSWITCH ──► Kazoo callflow ──► step
                                                       │     exclude_outgoing_extra_header
                                                       ▼
                      FreeSWITCH ──Identity: <jws>;info=<x5u>;alg=ES256;ppt=shaken──► carrier
-                     (direct, or through an SBC when the account has a dedicated IP)
+                     (direct, or through an SBC: a dedicated IP, or via_sbc)
 
 INBOUND
 carrier ──► SBC (trusted carrier source) ──X-AUTH-Trusted-Type, X-AUTH-Token, X-AUTH-Verstat...──► FreeSWITCH

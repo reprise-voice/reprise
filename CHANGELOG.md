@@ -19,6 +19,15 @@ All notable changes to Reprise are recorded here. The format follows
   probe rates that was 480 atoms an hour on ecallmgr, which reaches the
   default atom limit, where the runtime aborts, after about 88 days up.
 
+- Calls on global carrier resources can leave through the SBCs, so a carrier
+  sees an SBC's public address and not that of whichever media server holds
+  the call. `global_resources_via_sbc` in the `stepswitch` configuration
+  turns it on for all of them, and `via_sbc` on a resource overrides it. Both
+  are off unless set. The audio still goes between the carrier and the media
+  server. A Kamailio that should take no carrier calls needs `no-carriers`
+  among its `KZ_NODE_TAGS`. See "Sending calls out through the SBCs" in
+  `applications/crossbar/doc/resources.md`.
+
 ### Fixed
 
 - Kamailio's memory no longer grows with every presence NOTIFY. db_kazoo,

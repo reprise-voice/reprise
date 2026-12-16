@@ -16,7 +16,9 @@
 -export([fetch_global_resources/0
         ,fetch_local_resources/1
         ]).
--export([maybe_add_proxies/3]).
+-export([maybe_add_proxies/3
+        ,add_resource_proxies/3
+        ]).
 -export([gateways_to_endpoints/4]).
 -export([check_diversion_fields/1]).
 -export([is_test_number/2]).
@@ -180,6 +182,7 @@
                ,sip_interface :: kz_term:api_binary()
                ,supports_pidflo = 'false' :: boolean()
                ,stir_sign = 'true' :: boolean()
+               ,via_sbc :: kz_term:api_boolean()
                }).
 
 -type gateway_strategy() :: 'sequential' | 'random'.
@@ -250,6 +253,7 @@ resource_to_props(#resrc{}=Resource) ->
       ,{<<"Privacy-Hide-Name">>, Resource#resrc.privacy_hide_name}
       ,{<<"Privacy-Hide-Number">>, Resource#resrc.privacy_hide_number}
       ,{<<"Supports-Pidflo">>, Resource#resrc.supports_pidflo}
+      ,{<<"Via-SBC">>, Resource#resrc.via_sbc}
       ]).
 
 -spec sort_resources(resources()) -> resources().
@@ -266,7 +270,10 @@ sort_resources(Resources) ->
 endpoints(Number, OffnetJObj) ->
     case maybe_get_endpoints(Number, OffnetJObj) of
         [] -> [];
-        Endpoints -> sort_endpoints(stepswitch_stir:maybe_sign(Number, OffnetJObj, Endpoints))
+        Endpoints ->
+            Signed = stepswitch_stir:maybe_sign(Number, OffnetJObj, Endpoints),
+            %% the SBCs are given out in the order the endpoints are dialled
+            stepswitch_sbc:route(sort_endpoints(Signed))
     end.
 
 -spec is_test_number(kz_term:ne_binary(), kz_term:ne_binary()) -> boolean().
@@ -601,7 +608,6 @@ maybe_resource_to_endpoints(#resrc{id=Id
                                   ,cid_rules=CallerIdRules
                                   ,global=Global
                                   ,weight=Weight
-                                  ,proxies=Proxies
                                   ,classifier=Classifier
                                   ,classifier_include_pidflo=IncludePidflo
                                   ,stir_sign=StirSign
@@ -641,7 +647,7 @@ maybe_resource_to_endpoints(#resrc{id=Id
             EndpointList = [update_endpoint(Endpoint, Updates, CCVUpdates)
                             || Endpoint <- gateways_to_endpoints(NumberMatch, Gateways, OffnetJObj, [])
                            ],
-            maybe_add_proxies(EndpointList, Proxies, Endpoints)
+            add_resource_proxies(EndpointList, Resource, Endpoints)
     end.
 
 %% `Stir-Sign' is the resource's opt-out, and only the opt-out is worth
@@ -667,6 +673,17 @@ check_diversion_fields(OffnetJObj) ->
           kz_json:object().
 update_endpoint(Endpoint, Updates, CCVUpdates) ->
     kz_json:set_values(Updates, update_ccvs(Endpoint, CCVUpdates)).
+
+%% A local resource's proxies are its account's dedicated IPs, and an account
+%% without any dials directly, as before. A global resource has none of its own
+%% and may go out through the SBCs. Its endpoints are only marked here:
+%% `stepswitch_sbc:route/1' picks the SBCs once the call's endpoints are all
+%% known.
+-spec add_resource_proxies(endpoints(), resource(), endpoints()) -> endpoints().
+add_resource_proxies(Endpoints, #resrc{global='true', proxies=[], via_sbc=ViaSBC}, Acc) ->
+    Acc ++ stepswitch_sbc:mark(Endpoints, ViaSBC);
+add_resource_proxies(Endpoints, #resrc{proxies=Proxies}, Acc) ->
+    maybe_add_proxies(Endpoints, Proxies, Acc).
 
 -spec maybe_add_proxies(kz_json:objects(), kz_term:proplist(), kz_json:objects()) -> kz_json:objects().
 maybe_add_proxies([], _, Acc) -> Acc;
@@ -1235,6 +1252,7 @@ resource_from_jobj(JObj) ->
                      ,sip_interface = kzd_resources:custom_sip_interface(JObj)
                      ,supports_pidflo = kzd_resources:supports_pidflo(JObj)
                      ,stir_sign = kz_json:is_true([<<"stir">>, <<"sign">>], JObj, 'true')
+                     ,via_sbc = kz_json:get_boolean_value(<<"via_sbc">>, JObj)
                      },
     Gateways = gateways_from_jobjs(kzd_resources:gateways(JObj, []), Resource),
     Resource#resrc{gateways=Gateways}.

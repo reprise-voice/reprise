@@ -468,7 +468,7 @@ resources_to_endpoints(Resources, Number, OffnetJObj) ->
 -spec resources_to_endpoints(stepswitch_resources:resources(), kz_term:ne_binary(), kapi_offnet_resource:req(), kz_json:objects()) ->
           kz_json:objects().
 resources_to_endpoints([], _Number, _OffnetJObj, Endpoints) ->
-    lists:reverse(Endpoints);
+    stepswitch_sbc:route(lists:reverse(Endpoints));
 resources_to_endpoints([Resource|Resources], Number, OffnetJObj, Endpoints) ->
     MoreEndpoints = maybe_resource_to_endpoints(Resource, Number, OffnetJObj, Endpoints),
     resources_to_endpoints(Resources, Number, OffnetJObj, MoreEndpoints).
@@ -485,7 +485,6 @@ maybe_resource_to_endpoints(Resource
     Gateways = stepswitch_resources:get_resrc_gateways(Resource),
     Global = stepswitch_resources:get_resrc_global(Resource),
     Weight = stepswitch_resources:get_resrc_weight(Resource),
-    Proxies = stepswitch_resources:get_resrc_proxies(Resource),
     %% TODO: update CID Number from regex_cid_rules result
     %% DestinationNumber = maybe_update_number(Resource, Number),
     DestinationNumber = Number,
@@ -507,7 +506,7 @@ maybe_resource_to_endpoints(Resource
     EndpointList = [kz_json:set_values(Updates, update_ccvs(Endpoint, CCVUpdates))
                     || Endpoint <- stepswitch_resources:gateways_to_endpoints(DestinationNumber, Gateways, OffnetJObj, [])
                    ],
-    stepswitch_resources:maybe_add_proxies(EndpointList, Proxies, Endpoints).
+    stepswitch_resources:add_resource_proxies(EndpointList, Resource, Endpoints).
 
 -spec stir_sign_ccv(boolean()) -> 'false' | 'undefined'.
 stir_sign_ccv('false') -> 'false';

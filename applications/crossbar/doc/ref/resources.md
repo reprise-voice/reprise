@@ -95,6 +95,7 @@ Key | Description | Type | Default | Required | Support Level
 `stir.verify` | How the verdict on calls arriving from this resource is reached: trust_upstream takes the carrier's own verdict (verstat, P-Attestation-Indicator) and verifies the Identity header only when the carrier gave none, verify always verifies the Identity header, ignore records nothing | `string('trust_upstream' \| 'verify' \| 'ignore')` | `trust_upstream` | `false` |  
 `stir` | STIR/SHAKEN policy for calls through this resource | `object()` |   | `false` |  
 `supports_pidflo` | Whether or not the resource supports multi-part PIDF+LO INVITEs for calls | `boolean()` |   | `false` |  
+`via_sbc` | Whether calls sent through this global resource leave through the SBCs (true) or directly from the media server holding the call (false). When not set, global_resources_via_sbc in the stepswitch system configuration decides. Has no effect on an account's own resources | `boolean()` |   | `false` |  
 `weight_cost` | A value between 0 and 100 that determines the order of resources when multiple can be used | `integer(0..100)` | `50` | `false` |  
 
 ### caller_id_options
