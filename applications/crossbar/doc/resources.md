@@ -111,6 +111,7 @@ Key | Description | Type | Default | Required | Support Level
 `stir.verify` | How the verdict on calls arriving from this resource is reached: trust_upstream takes the carrier's own verdict (verstat, P-Attestation-Indicator) and verifies the Identity header only when the carrier gave none, verify always verifies the Identity header, ignore records nothing | `string('trust_upstream' \| 'verify' \| 'ignore')` | `trust_upstream` | `false` |  
 `stir` | STIR/SHAKEN policy for calls through this resource | `object()` |   | `false` |  
 `supports_pidflo` | Whether or not the resource supports multi-part PIDF+LO INVITEs for calls | `boolean()` |   | `false` |  
+`via_sbc` | Whether calls sent through this global resource leave through the SBCs (true) or directly from the media server holding the call (false). When not set, global_resources_via_sbc in the stepswitch system configuration decides. Has no effect on an account's own resources | `boolean()` |   | `false` |  
 `weight_cost` | A value between 0 and 100 that determines the order of resources when multiple can be used | `integer(0..100)` | `50` | `false` |  
 
 ### caller_id_options
@@ -264,6 +265,29 @@ The `stir` object sets the resource's STIR/SHAKEN policy in both directions.
 `stir.verify` says how the verdict on calls arriving from the resource is reached: `trust_upstream` (the default) takes the carrier's own verdict from the `verstat` parameter of the P-Asserted-Identity or From header and from `P-Attestation-Indicator` / `P-Origination-ID`, and verifies the `Identity` header itself only when the carrier gave no verdict; `verify` ignores the carrier's verdict and always verifies the `Identity` header; `ignore` records nothing. A verdict is only ever taken from a call the SBC classified as coming from this resource's addresses, and `trust_upstream` is honoured only for a global carrier — a local (account-level) resource's calls are verified by Kazoo, since only a global resource is a carrier whose own verification the platform warrants. Verification as a whole is subordinate to `verify_enabled` in the `stir` system configuration in the same way `stir.sign` is to `sign_enabled`.
 
 The verdict is on the call as the `STIR-Verstat`, `STIR-Attest`, `STIR-Orig-ID` and `STIR-Verdict-Source` channel variables.
+
+## Sending calls out through the SBCs
+
+A call to a carrier on a global resource is sent by the media server holding it, so the carrier sees the media server's address. `global_resources_via_sbc` in the `stepswitch` system configuration sends such calls out through the SBCs instead, and the carrier sees an SBC's public address. It is `false` by default.
+
+`via_sbc` on a resource overrides the setting for that resource: `true` sends its calls through the SBCs, `false` keeps them direct, and leaving it out follows the setting. Carriers can be moved one at a time that way.
+
+Before moving a carrier:
+
+- Have it allow the public address of every SBC. The SBCs send from UDP port 5060.
+- Keep the media servers' public addresses allowed as well. The audio still goes between the carrier and the media server, and a call made while no SBC is running leaves from the media server.
+- Check that the SBCs trust every address the carrier signals from. A gateway's `server` is trusted on the gateway's `port` only, when it has one. An address in the resource's `inbound_ips` is trusted on any port, so list the carrier's addresses there if it signals from other ports, as it does over TLS. The SBCs challenge a re-INVITE from any other address, and a carrier that sends one to refresh a long call will not answer the challenge.
+
+Only SBCs in the same zone as the `stepswitch` handling the call are used, never another zone's. Each attempt at a gateway goes through one of them, and the next gateway's through another, also when it belongs to another resource. An emergency gateway is tried through each SBC in turn and then from the media server. If no SBC is running in the zone, the call is sent from the media server.
+
+Every Kamailio in the zone with a UDP listener on port 5060 counts as an SBC. One that should take no carrier calls, for example because it only serves presence, needs `no-carriers` among its node tags: `#!define KZ_NODE_TAGS "no-carriers"` in its `local.cfg`.
+
+Some resources keep the path they have:
+
+- an account's own resources, which use the account's dedicated IPs if it has any
+- a gateway with a `custom_sip_interface`
+- a gateway whose `route` has an `fs_path` or SIP headers in it
+- a gateway that is not a SIP gateway, or whose `invite_format` is not `route`
 
 ## Formatting the From
 

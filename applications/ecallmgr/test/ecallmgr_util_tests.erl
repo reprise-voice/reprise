@@ -107,6 +107,48 @@ signed_leg_through_the_bridge_command_test_() ->
      }
     ].
 
+%% A carrier endpoint is dialled directly, or through the SBC or dedicated IP
+%% stepswitch gave it. The path goes in front of nothing: it is a parameter of
+%% the carrier's own address, which the INVITE still names.
+carrier_endpoint_path_test_() ->
+    Endpoint = kz_json:from_list([{<<"Invite-Format">>, <<"route">>}
+                                 ,{<<"Route">>, <<"sip:+15552001353@carrier.invalid">>}
+                                 ]),
+    Via = fun(IP) -> kz_json:set_value(<<"Proxy-IP">>, IP, Endpoint) end,
+    Direct = <<"sofia/", ?SIP_INTERFACE, "/+15552001353@carrier.invalid">>,
+    [{"directly"
+     ,?_assertEqual([Direct], ecallmgr_util:build_simple_channels([Endpoint]))
+     }
+    ,{"through an SBC"
+     ,?_assertEqual([<<Direct/binary, ";fs_path=sip:10.142.0.5:5060">>]
+                   ,ecallmgr_util:build_simple_channels([Via(<<"10.142.0.5:5060">>)])
+                   )
+     }
+    ,{"through a dedicated IP, which has no port"
+     ,?_assertEqual([<<Direct/binary, ";fs_path=sip:192.0.2.9">>]
+                   ,ecallmgr_util:build_simple_channels([Via(<<"192.0.2.9">>)])
+                   )
+     }
+    ,{"on the resource's SIP interface"
+     ,?_assertEqual([<<"sofia/sipinterface_2/+15552001353@carrier.invalid;fs_path=sip:192.0.2.9">>]
+                   ,ecallmgr_util:build_simple_channels([kz_json:set_value(<<"SIP-Interface">>, <<"sipinterface_2">>, Via(<<"192.0.2.9">>))])
+                   )
+     }
+    ,{"an emergency endpoint through two SBCs and directly is three legs, in order"
+     ,?_assertEqual(<<Direct/binary, ";fs_path=sip:10.142.0.5:5060|"
+                     ,Direct/binary, ";fs_path=sip:10.142.0.6:5060|"
+                     ,Direct/binary
+                    >>
+                   ,ecallmgr_util:build_bridge_string([Via(<<"10.142.0.5:5060">>), Via(<<"10.142.0.6:5060">>), Endpoint], <<"|">>)
+                   )
+     }
+    ,{"the same route through the same SBC is one leg"
+     ,?_assertEqual(<<Direct/binary, ";fs_path=sip:10.142.0.5:5060">>
+                   ,ecallmgr_util:build_bridge_string([Via(<<"10.142.0.5:5060">>), Via(<<"10.142.0.5:5060">>)], <<"|">>)
+                   )
+     }
+    ].
+
 %% A carrier endpoint as stepswitch_stir leaves it after a signed answer.
 -spec signed_endpoint() -> kz_json:object().
 signed_endpoint() ->

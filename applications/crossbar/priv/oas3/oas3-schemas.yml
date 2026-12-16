@@ -9827,6 +9827,10 @@
       'description': |-
         Whether or not the resource supports multi-part PIDF+LO INVITEs for calls
       'type': boolean
+    'via_sbc':
+      'description': |-
+        Whether calls sent through this global resource leave through the SBCs (true) or directly from the media server holding the call (false). When not set, global_resources_via_sbc in the stepswitch system configuration decides. Has no effect on an account's own resources
+      'type': boolean
     'weight_cost':
       'default': 50
       'description': |-
@@ -16104,6 +16108,11 @@
     'format_from_uri':
       'default': false
       'description': stepswitch format from uri
+      'type': boolean
+    'global_resources_via_sbc':
+      'default': false
+      'description': |-
+        Whether calls sent through global resources leave through the SBCs instead of directly from the media server holding the call. A resource's via_sbc overrides it
       'type': boolean
     'inbound_user_field':
       'default': Request

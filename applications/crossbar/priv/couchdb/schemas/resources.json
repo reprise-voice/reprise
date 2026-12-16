@@ -494,6 +494,10 @@
             "description": "Whether or not the resource supports multi-part PIDF+LO INVITEs for calls",
             "type": "boolean"
         },
+        "via_sbc": {
+            "description": "Whether calls sent through this global resource leave through the SBCs (true) or directly from the media server holding the call (false). When not set, global_resources_via_sbc in the stepswitch system configuration decides. Has no effect on an account's own resources",
+            "type": "boolean"
+        },
         "weight_cost": {
             "default": 50,
             "description": "A value between 0 and 100 that determines the order of resources when multiple can be used",

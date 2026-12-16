@@ -140,6 +140,11 @@
             "description": "stepswitch format from uri",
             "type": "boolean"
         },
+        "global_resources_via_sbc": {
+            "default": false,
+            "description": "Whether calls sent through global resources leave through the SBCs instead of directly from the media server holding the call. A resource's via_sbc overrides it",
+            "type": "boolean"
+        },
         "inbound_user_field": {
             "default": "Request",
             "description": "stepswitch inbound destination user field",
