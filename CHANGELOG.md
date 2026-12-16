@@ -321,6 +321,9 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Changed
 
+- FreeSWITCH 1.11.5 with sofia-sip 1.13.20 (security fixes). FreeSWITCH no
+  longer ships its own libsrtp, so the image builds against Debian's
+  `libsrtp2` and carries it.
 - Kamailio's broker connections are named after the node, and show under
   that name in the broker's connection list.
 - The relay exchange is `relay.<server id>` and its queues are exclusive, so
