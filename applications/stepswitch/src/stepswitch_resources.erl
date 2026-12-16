@@ -1252,7 +1252,7 @@ resource_from_jobj(JObj) ->
                      ,sip_interface = kzd_resources:custom_sip_interface(JObj)
                      ,supports_pidflo = kzd_resources:supports_pidflo(JObj)
                      ,stir_sign = kz_json:is_true([<<"stir">>, <<"sign">>], JObj, 'true')
-                     ,via_sbc = kzd_resources:via_sbc(JObj)
+                     ,via_sbc = kz_json:get_boolean_value(<<"via_sbc">>, JObj)
                      },
     Gateways = gateways_from_jobjs(kzd_resources:gateways(JObj, []), Resource),
     Resource#resrc{gateways=Gateways}.

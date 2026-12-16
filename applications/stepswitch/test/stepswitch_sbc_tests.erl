@@ -238,7 +238,7 @@ paths(Endpoints) ->
     [begin
          [_, Host] = binary:split(kz_json:get_value(<<"Route">>, Endpoint), <<"@">>),
          ?assertEqual('undefined', kz_json:get_value(<<"Via-SBC">>, Endpoint)),
-         {Host, proplists:get_value(kz_json:get_value(<<"Proxy-IP">>, Endpoint), Names)}
+         {Host, props:get_value(kz_json:get_value(<<"Proxy-IP">>, Endpoint), Names)}
      end
      || Endpoint <- Endpoints
     ].

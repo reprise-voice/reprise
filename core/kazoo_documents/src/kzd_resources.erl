@@ -42,7 +42,6 @@
 -export([rules/1, rules/2, set_rules/2]).
 -export([rules_test/1, rules_test/2, set_rules_test/2]).
 -export([supports_pidflo/1, supports_pidflo/2, set_supports_pidflo/2]).
--export([via_sbc/1, via_sbc/2, set_via_sbc/2]).
 -export([weight_cost/1, weight_cost/2, set_weight_cost/2]).
 
 -export([media_fax_option/1, media_fax_option/2
@@ -441,18 +440,6 @@ supports_pidflo(Doc, Default) ->
 -spec set_supports_pidflo(doc(), boolean()) -> doc().
 set_supports_pidflo(Doc, SupportsPidflo) ->
     kz_json:set_value([<<"supports_pidflo">>], SupportsPidflo, Doc).
-
--spec via_sbc(doc()) -> kz_term:api_boolean().
-via_sbc(Doc) ->
-    via_sbc(Doc, 'undefined').
-
--spec via_sbc(doc(), Default) -> boolean() | Default.
-via_sbc(Doc, Default) ->
-    kz_json:get_boolean_value([<<"via_sbc">>], Doc, Default).
-
--spec set_via_sbc(doc(), boolean()) -> doc().
-set_via_sbc(Doc, ViaSbc) ->
-    kz_json:set_value([<<"via_sbc">>], ViaSbc, Doc).
 
 -spec weight_cost(doc()) -> integer().
 weight_cost(Doc) ->
