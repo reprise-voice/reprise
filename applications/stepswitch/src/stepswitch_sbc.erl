@@ -8,6 +8,11 @@
 %%% string as `fs_path'. The carrier then sees the SBC's public address, and
 %%% its requests in the dialog come back through the SBC.
 %%%
+%%% A carrier reached over TLS is sent to the SBC's internal listener instead,
+%%% where the SBC has one. The SBC then record-routes twice, its public TLS
+%%% address facing the carrier and its private one facing the media server, so
+%%% the media server's own requests in the dialog stay on the private network.
+%%%
 %%% The SBCs are the ones advertising themselves in the local zone, so there is
 %%% no list to keep. One that stops is forgotten when its last advertisement
 %%% expires.
@@ -34,8 +39,13 @@
 
 %% The listener phones and carriers use. It advertises the SBC's public address
 %% in Via and Record-Route. The listener the media servers are reached from
-%% (`proxy-default-uri', port 5070) advertises nothing, and a carrier given its
+%% (`proxy-default-uri', port 5070) advertises nothing. A request from it to a
+%% carrier over UDP leaves from that same socket, and a carrier given its
 %% private address could not send a BYE back.
+%%
+%% Over TLS the request has to leave from the TLS listener, which advertises
+%% the public address, so there the internal listener is used (see
+%% `proxy_for/2').
 -define(SBC_PORT, 5060).
 
 %% On an endpoint between `mark/2' and `route/1' only, never sent to ecallmgr.
@@ -44,7 +54,9 @@
 %% A Kamailio with this among its `KZ_NODE_TAGS' takes no carrier calls.
 -define(TAG_NO_CARRIERS, <<"no-carriers">>).
 
--type proxy() :: {kz_term:ne_binary(), kz_term:ne_binary()}.
+%% An SBC: its zone, its address for carriers on UDP and TLS, and its internal
+%% listener's address when it has one.
+-type proxy() :: {kz_term:ne_binary(), kz_term:ne_binary(), kz_term:api_ne_binary()}.
 -type proxies() :: [proxy()].
 
 %%------------------------------------------------------------------------------
@@ -127,16 +139,57 @@ route_through([Marked|Endpoints], [Proxy|Others]=Proxies, Taken) ->
         'true' ->
             case {is_emergency(Endpoint), maps:get(Route, Taken, 'undefined')} of
                 {'true', _Earlier} ->
-                    stepswitch_resources:maybe_add_proxies([Endpoint], Proxies, [])
+                    add_proxies(Endpoint, Proxies)
                         ++ [Endpoint | route_through(Endpoints, Others ++ [Proxy], Taken#{Route => Proxy})];
                 {'false', 'undefined'} ->
-                    stepswitch_resources:maybe_add_proxies([Endpoint], [Proxy], [])
+                    add_proxies(Endpoint, [Proxy])
                         ++ route_through(Endpoints, Others ++ [Proxy], Taken#{Route => Proxy});
                 {'false', Earlier} ->
-                    stepswitch_resources:maybe_add_proxies([Endpoint], [Earlier], [])
+                    add_proxies(Endpoint, [Earlier])
                         ++ route_through(Endpoints, Proxies, Taken)
             end
     end.
+
+-spec add_proxies(stepswitch_resources:endpoint(), proxies()) -> stepswitch_resources:endpoints().
+add_proxies(Endpoint, Proxies) ->
+    stepswitch_resources:maybe_add_proxies([Endpoint], [proxy_for(Endpoint, Proxy) || Proxy <- Proxies], []).
+
+%%------------------------------------------------------------------------------
+%% @doc The address of an SBC an endpoint is sent to.
+%%
+%% The SBC record-routes with the socket the request came in on facing the
+%% media server, and the media server's requests in the dialog (re-INVITEs
+%% with SRTP keys among them, and the BYE) go there. On the carriers' listener
+%% that is the SBC's public address, which takes them off the private network.
+%%
+%% A request in on the internal listener and out over TLS changes socket, so
+%% the SBC writes two Record-Routes: the internal one facing the media server
+%% and the public TLS one facing the carrier. Over UDP it would leave from the
+%% internal listener itself, and the carrier would see its private address, so
+%% only TLS goes there.
+%% @end
+%%------------------------------------------------------------------------------
+-spec proxy_for(stepswitch_resources:endpoint(), proxy()) -> {kz_term:ne_binary(), kz_term:ne_binary()}.
+proxy_for(Endpoint, {Zone, Carriers, Internal}) ->
+    case Internal =/= 'undefined'
+        andalso is_tls(Endpoint)
+    of
+        'true' -> {Zone, Internal};
+        'false' -> {Zone, Carriers}
+    end.
+
+%% A gateway asks for TLS with `transport=tls' among its invite parameters,
+%% which FreeSWITCH adds to the request URI.
+-spec is_tls(stepswitch_resources:endpoint()) -> boolean().
+is_tls(Endpoint) ->
+    Parameters = kz_json:get_list_value(<<"SIP-Invite-Parameters">>, Endpoint, []),
+    Route = kz_json:get_ne_binary_value(<<"Route">>, Endpoint),
+    lists:any(fun is_tls_parameter/1, [Route | Parameters]).
+
+-spec is_tls_parameter(any()) -> boolean().
+is_tls_parameter(Parameter) when is_binary(Parameter) ->
+    'nomatch' =/= re:run(Parameter, <<"(^|;)\\s*transport\\s*=\\s*tls\\s*(;|$)">>, ['caseless']);
+is_tls_parameter(_Parameter) -> 'false'.
 
 %% Only a plain SIP route can be given an SBC. A SIP interface of the
 %% resource's own or an `fs_path' in the route is a path somebody chose. After
@@ -169,10 +222,14 @@ proxies() ->
 
 -spec node_proxies(kz_types:kz_nodes()) -> proxies().
 node_proxies(Nodes) ->
-    lists:usort([{kz_term:to_binary(Zone), <<Address/binary, ":", (integer_to_binary(?SBC_PORT))/binary>>}
+    lists:usort([{kz_term:to_binary(Zone)
+                 ,<<Address/binary, ":", (integer_to_binary(?SBC_PORT))/binary>>
+                 ,internal_listener(Role)
+                 }
                  || #kz_node{roles=Roles, zone=Zone, runtime=Runtime} <- Nodes,
                     not lists:member(?TAG_NO_CARRIERS, node_tags(Runtime)),
-                    Address <- sbc_address(props:get_value(<<"Proxy">>, Roles))
+                    Role <- [props:get_value(<<"Proxy">>, Roles)],
+                    Address <- sbc_address(Role)
                 ]).
 
 -spec node_tags(kz_term:api_object()) -> kz_term:ne_binaries().
@@ -211,5 +268,21 @@ internal_address(URI) ->
     %% kzsip_uri:parse/1 throws on a URI with no user, as this one is
     case re:run(URI, <<"^sip:([^:;]+)">>, [{'capture', 'all_but_first', 'binary'}]) of
         {'match', [Address]} -> Address;
+        'nomatch' -> 'undefined'
+    end.
+
+%% The internal listener as `address:port', when the SBC has one on UDP: the
+%% address goes into the dial string as a path with no transport of its own,
+%% and FreeSWITCH sends that over UDP.
+-spec internal_listener(kz_term:api_object()) -> kz_term:api_ne_binary().
+internal_listener('undefined') -> 'undefined';
+internal_listener(Role) ->
+    URI = kz_json:get_ne_binary_value(<<"proxy-default-uri">>, Role, <<>>),
+    case re:run(URI
+               ,<<"^sip:([^:;]+:[0-9]+)(;transport=udp)?$">>
+               ,[{'capture', [1], 'binary'}, 'caseless']
+               )
+    of
+        {'match', [Listener]} -> Listener;
         'nomatch' -> 'undefined'
     end.
