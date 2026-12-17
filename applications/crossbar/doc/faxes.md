@@ -34,6 +34,8 @@ Key | Description | Type | Default | Required | Support Level
 `notifications.sms.send_to` | A list or string of sms recipient(s) | `array(string()) | string()` |   | `false` |  
 `notifications.sms` | SMS notifications | `object()` |   | `false` |  
 `notifications` | Status notifications | `object()` |   | `false` |  
+`read_at` | When the received fax was marked read, in Gregorian seconds. Read-only: set by the inbox mark_read action, removed by mark_unread. A received fax without it is unread | `integer()` |   | `false` |  
+`read_by` | The id of the user who marked the received fax read, when a user made the request. Read-only: set by the inbox mark_read action, removed by mark_unread | `string()` |   | `false` |  
 `retries` | The number of times to retry | `integer(0..4)` | `1` | `false` |  
 `subject` | The subject header in an email to fax message | `string()` |   | `false` |  
 `to_name` | The recipient name for the fax | `string()` |   | `false` |  
@@ -343,6 +345,30 @@ curl -v -X GET \
 ```
 
 See the `outbox` equivalent above for instructions on setting the `disposition` of the response for download vs viewing of the attachment.
+
+### Mark A Fax Read Or Unread
+
+A received fax is unread until it is marked read. `mark_read` sets `read_at`, the time in Gregorian seconds, and `read_by`, the id of the user making the request (left out when the request is not made by a user). `mark_unread` removes both. Marking a fax read again keeps the first `read_at` and `read_by`, and marking an unread fax unread changes nothing. The response is the updated fax.
+
+Faxes listed from the inbox carry `read_at` and `read_by` when they are set. To list only unread faxes, add `key_missing=read_at` to the query string.
+
+The same requests work under a fax box, as `/v2/accounts/{ACCOUNT_ID}/faxboxes/{FAXBOX_ID}/faxes/inbox/{FAX_ID}`.
+
+> PUT /v2/accounts/{ACCOUNT_ID}/faxes/inbox/{FAX_ID}
+
+```shell
+curl -v -X PUT \
+    -H "X-Auth-Token: {AUTH_TOKEN}" \
+    -d '{"action": "mark_read", "data": {}}' \
+    http://{SERVER}:8000/v2/accounts/{ACCOUNT_ID}/faxes/inbox/{FAX_ID}
+```
+
+```shell
+curl -v -X PUT \
+    -H "X-Auth-Token: {AUTH_TOKEN}" \
+    -d '{"action": "mark_unread", "data": {}}' \
+    http://{SERVER}:8000/v2/accounts/{ACCOUNT_ID}/faxes/inbox/{FAX_ID}
+```
 
 ### Remove A Fax From The Inbox Folder
 

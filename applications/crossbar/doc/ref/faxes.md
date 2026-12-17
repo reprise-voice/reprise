@@ -25,6 +25,8 @@ Key | Description | Type | Default | Required | Support Level
 `notifications.sms.send_to` | A list or string of sms recipient(s) | `array(string()) | string()` |   | `false` |  
 `notifications.sms` | SMS notifications | `object()` |   | `false` |  
 `notifications` | Status notifications | `object()` |   | `false` |  
+`read_at` | When the received fax was marked read, in Gregorian seconds. Read-only: set by the inbox mark_read action, removed by mark_unread. A received fax without it is unread | `integer()` |   | `false` |  
+`read_by` | The id of the user who marked the received fax read, when a user made the request. Read-only: set by the inbox mark_read action, removed by mark_unread | `string()` |   | `false` |  
 `retries` | The number of times to retry | `integer(0..4)` | `1` | `false` |  
 `subject` | The subject header in an email to fax message | `string()` |   | `false` |  
 `to_name` | The recipient name for the fax | `string()` |   | `false` |  

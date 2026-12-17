@@ -24,7 +24,9 @@
         ]).
 
 -ifdef(TEST).
--export([get_view_and_filter/3]).
+-export([get_view_and_filter/3
+        ,read_state_updates/4
+        ]).
 -endif.
 
 -include("crossbar.hrl").
@@ -66,7 +68,15 @@
 -define(OUTBOX_ACTIONS, [?OUTBOX_ACTION_RESUBMIT]).
 
 -define(INBOX_ACTION_FORWARD, <<"forward">>).
--define(INBOX_ACTIONS, [?INBOX_ACTION_FORWARD]).
+-define(INBOX_ACTION_MARK_READ, <<"mark_read">>).
+-define(INBOX_ACTION_MARK_UNREAD, <<"mark_unread">>).
+-define(INBOX_ACTIONS, [?INBOX_ACTION_FORWARD
+                       ,?INBOX_ACTION_MARK_READ
+                       ,?INBOX_ACTION_MARK_UNREAD
+                       ]).
+
+-define(READ_AT, <<"read_at">>).
+-define(READ_BY, <<"read_by">>).
 
 %%%=============================================================================
 %%% API
@@ -824,6 +834,61 @@ do_put_action(Context, ?INBOX, ?INBOX_ACTION_FORWARD, Id) ->
         {'error', Error} ->
             lager:error("error resubmitting fax : ~p", [Error]),
             cb_context:add_system_error(<<"error when forwarding fax">>, Context)
+    end;
+do_put_action(Context, ?INBOX, ?INBOX_ACTION_MARK_READ=Action, _Id) ->
+    set_read_state(Context, Action);
+do_put_action(Context, ?INBOX, ?INBOX_ACTION_MARK_UNREAD=Action, _Id) ->
+    set_read_state(Context, Action).
+
+%%------------------------------------------------------------------------------
+%% @doc Mark a received fax read or unread. The decision is made against the
+%% doc as stored, not the cached copy validation loaded, so a repeat request
+%% changes nothing and does not publish another `doc_edited'.
+%% @end
+%%------------------------------------------------------------------------------
+-spec set_read_state(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
+set_read_state(Context, Action) ->
+    Db = cb_context:db_name(Context),
+    DocId = kz_doc:id(cb_context:doc(Context)),
+    case kz_datamgr:open_doc(Db, DocId) of
+        {'ok', Doc} ->
+            Updates = read_state_updates(Action, Doc, cb_context:auth_user_id(Context), kz_time:now_s()),
+            Context1 = crossbar_doc:update(Context, DocId, Updates, [], [{'should_create', 'false'}]),
+            case cb_context:resp_status(Context1) of
+                'success' -> crossbar_util:apply_response_map(Context1, ?OUTBOX_FAX_DOC_MAP);
+                _Status -> Context1
+            end;
+        {'error', Error} ->
+            crossbar_doc:handle_datamgr_errors(Error, DocId, Context)
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc The updates that bring a fax doc to the requested read state; empty
+%% when it is already there. Marking read again keeps the first reader and
+%% time. A `null' value removes the key.
+%% @end
+%%------------------------------------------------------------------------------
+-spec read_state_updates(kz_term:ne_binary(), kz_json:object(), kz_term:api_ne_binary(), kz_time:gregorian_seconds()) ->
+          kz_json:flat_proplist().
+read_state_updates(?INBOX_ACTION_MARK_READ, Doc, ReaderId, Now) ->
+    case kz_json:get_value(?READ_AT, Doc) of
+        'undefined' ->
+            props:filter_undefined([{[?READ_AT], Now}
+                                   ,{[?READ_BY], ReaderId}
+                                   ,{[<<"pvt_modified">>], Now}
+                                   ]);
+        _ReadAt -> []
+    end;
+read_state_updates(?INBOX_ACTION_MARK_UNREAD, Doc, _ReaderId, Now) ->
+    case kz_json:get_value(?READ_AT, Doc) =:= 'undefined'
+        andalso kz_json:get_value(?READ_BY, Doc) =:= 'undefined'
+    of
+        'true' -> [];
+        'false' ->
+            [{[?READ_AT], 'null'}
+            ,{[?READ_BY], 'null'}
+            ,{[<<"pvt_modified">>], Now}
+            ]
     end.
 
 -spec set_resubmit_data(kz_json:object()) -> kz_json:object().

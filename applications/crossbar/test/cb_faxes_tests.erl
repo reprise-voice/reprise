@@ -14,6 +14,10 @@
 -define(ACCOUNT_ID, <<"4fe69c5b61015084f1fe5684abc6e502">>).
 -define(FAXBOX_ID, <<"c0ba1fa3a4d8b0ff29a2c35ed7aba0b6">>).
 -define(CREATED, 63900000000).
+-define(NOW, 63900000000).
+-define(EARLIER, 63800000000).
+-define(USER, <<"user0000000000000000000000000001">>).
+-define(OTHER, <<"user0000000000000000000000000002">>).
 
 context() ->
     cb_context:set_account_id(cb_context:new(), ?ACCOUNT_ID).
@@ -39,3 +43,52 @@ outgoing_account_keys_test_() ->
     ,?_assertEqual([?ACCOUNT_ID], props:get_value('startkey', Opts))
     ,?_assertEqual([?ACCOUNT_ID, kz_json:new()], props:get_value('endkey', Opts))
     ].
+
+unread() ->
+    kz_json:from_list([{<<"_id">>, <<"202612-fax">>}, {<<"folder">>, <<"inbox">>}]).
+
+read(By) ->
+    kz_json:set_values(props:filter_undefined([{<<"read_at">>, ?EARLIER}
+                                              ,{<<"read_by">>, By}
+                                              ])
+                      ,unread()
+                      ).
+
+apply_updates(Updates, Doc) ->
+    kz_json:set_values(Updates, Doc).
+
+mark_read_test_() ->
+    Updates = cb_faxes:read_state_updates(<<"mark_read">>, unread(), ?USER, ?NOW),
+    Doc = apply_updates(Updates, unread()),
+    [?_assertEqual(?NOW, kz_json:get_value(<<"read_at">>, Doc))
+    ,?_assertEqual(?USER, kz_json:get_value(<<"read_by">>, Doc))
+    ,?_assertEqual(?NOW, kz_json:get_value(<<"pvt_modified">>, Doc))
+    ].
+
+mark_read_without_user_test_() ->
+    Doc = apply_updates(cb_faxes:read_state_updates(<<"mark_read">>, unread(), 'undefined', ?NOW), unread()),
+    [?_assertEqual(?NOW, kz_json:get_value(<<"read_at">>, Doc))
+    ,?_assertNot(kz_json:is_defined(<<"read_by">>, Doc))
+    ].
+
+mark_read_again_keeps_first_reader_test_() ->
+    [?_assertEqual([], cb_faxes:read_state_updates(<<"mark_read">>, read(?USER), ?OTHER, ?NOW))
+    ,?_assertEqual([], cb_faxes:read_state_updates(<<"mark_read">>, read('undefined'), ?OTHER, ?NOW))
+    ].
+
+mark_unread_test_() ->
+    Updates = cb_faxes:read_state_updates(<<"mark_unread">>, read(?USER), ?OTHER, ?NOW),
+    Doc = apply_updates(Updates, read(?USER)),
+    [?_assertNot(kz_json:is_defined(<<"read_at">>, Doc))
+    ,?_assertNot(kz_json:is_defined(<<"read_by">>, Doc))
+    ,?_assertEqual(?NOW, kz_json:get_value(<<"pvt_modified">>, Doc))
+    ,?_assertEqual(<<"inbox">>, kz_json:get_value(<<"folder">>, Doc))
+    ].
+
+mark_unread_when_unread_test_() ->
+    [?_assertEqual([], cb_faxes:read_state_updates(<<"mark_unread">>, unread(), ?USER, ?NOW))].
+
+mark_unread_stray_read_by_test_() ->
+    Stray = kz_json:set_value(<<"read_by">>, ?USER, unread()),
+    Doc = apply_updates(cb_faxes:read_state_updates(<<"mark_unread">>, Stray, ?USER, ?NOW), Stray),
+    [?_assertNot(kz_json:is_defined(<<"read_by">>, Doc))].

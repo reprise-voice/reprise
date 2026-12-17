@@ -6936,6 +6936,14 @@
                 - 'type': string
           'type': object
       'type': object
+    'read_at':
+      'description': |-
+        When the received fax was marked read, in Gregorian seconds. Read-only: set by the inbox mark_read action, removed by mark_unread. A received fax without it is unread
+      'type': integer
+    'read_by':
+      'description': |-
+        The id of the user who marked the received fax read, when a user made the request. Read-only: set by the inbox mark_read action, removed by mark_unread
+      'type': string
     'retries':
       'default': 1
       'description': The number of times to retry
