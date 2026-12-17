@@ -15,7 +15,11 @@
 
 -define(SBC_1, <<"10.142.0.5:5060">>).
 -define(SBC_2, <<"10.142.0.6:5060">>).
--define(PROXIES, [{<<"local">>, ?SBC_1}, {<<"local">>, ?SBC_2}]).
+-define(SBC_1_INTERNAL, <<"10.142.0.5:5070">>).
+-define(SBC_2_INTERNAL, <<"10.142.0.6:5070">>).
+-define(PROXY_1, {<<"local">>, ?SBC_1, ?SBC_1_INTERNAL}).
+-define(PROXY_2, {<<"local">>, ?SBC_2, ?SBC_2_INTERNAL}).
+-define(PROXIES, [?PROXY_1, ?PROXY_2]).
 -define(NUMBER, <<"+15552001353">>).
 -define(ROUTE, <<"sip:+15552001353@sip.carrier.invalid">>).
 -define(ROUTE_B, <<"sip:+15552001353@sip.other.invalid">>).
@@ -27,7 +31,7 @@
 
 node_proxies_test_() ->
     [{"the address behind the public one, on the port carriers use"
-     ,?_assertEqual([{<<"local">>, ?SBC_1}], stepswitch_sbc:node_proxies([sbc(<<"10.142.0.5">>)]))
+     ,?_assertEqual([?PROXY_1], stepswitch_sbc:node_proxies([sbc(<<"10.142.0.5">>)]))
      }
     ,{"every SBC once, whatever the order"
      ,?_assertEqual(?PROXIES
@@ -35,12 +39,12 @@ node_proxies_test_() ->
                    )
      }
     ,{"an SBC without an internal listener"
-     ,?_assertEqual([{<<"local">>, ?SBC_1}]
+     ,?_assertEqual([{<<"local">>, ?SBC_1, 'undefined'}]
                    ,stepswitch_sbc:node_proxies([sbc([listener(<<"udp">>, <<"10.142.0.5">>, 5060)], 'undefined')])
                    )
      }
     ,{"with several addresses, the one the media servers reach"
-     ,?_assertEqual([{<<"local">>, ?SBC_2}]
+     ,?_assertEqual([?PROXY_2]
                    ,stepswitch_sbc:node_proxies([sbc([listener(<<"udp">>, <<"10.142.0.5">>, 5060)
                                                      ,listener(<<"udp">>, <<"10.142.0.6">>, 5060)
                                                      ]
@@ -57,11 +61,25 @@ node_proxies_test_() ->
                                                     )])
                    )
      }
+    ,{"an internal listener on another transport is not one the media servers can be sent to"
+     ,?_assertEqual([{<<"local">>, ?SBC_1, 'undefined'}]
+                   ,stepswitch_sbc:node_proxies([sbc([listener(<<"udp">>, <<"10.142.0.5">>, 5060)]
+                                                    ,<<"sip:10.142.0.5:5070;transport=tcp">>
+                                                    )])
+                   )
+     }
+    ,{"an internal listener named without its transport is on UDP"
+     ,?_assertEqual([?PROXY_1]
+                   ,stepswitch_sbc:node_proxies([sbc([listener(<<"udp">>, <<"10.142.0.5">>, 5060)]
+                                                    ,<<"sip:10.142.0.5:5070">>
+                                                    )])
+                   )
+     }
     ,{"a node that is no SBC"
      ,?_assertEqual([], stepswitch_sbc:node_proxies([#kz_node{zone='local', roles=[]}]))
      }
     ,{"a Kamailio tagged as taking no carrier calls"
-     ,?_assertEqual([{<<"local">>, ?SBC_1}]
+     ,?_assertEqual([?PROXY_1]
                    ,stepswitch_sbc:node_proxies([tagged([<<"presence">>, <<"no-carriers">>], sbc(<<"10.142.0.6">>))
                                                 ,tagged([<<"edge">>], sbc(<<"10.142.0.5">>))
                                                 ])
@@ -114,6 +132,63 @@ untouched_test_() ->
                ,{"a T1 span", endpoint([{<<"Endpoint-Type">>, <<"freetdm">>}])}
                ,{"a registration", endpoint([{<<"Invite-Format">>, <<"e164">>}])}
                ]
+    ].
+
+%%%=============================================================================
+%%% Carriers reached over TLS
+%%%=============================================================================
+
+tls_test_() ->
+    Plain = endpoint([]),
+    TLS = tls(Plain),
+    [{"a TLS carrier is sent to the SBC's internal listener"
+     ,?_assertEqual([?SBC_1_INTERNAL], proxy_ips([TLS]))
+     }
+    ,{"a UDP carrier still goes to the carriers' listener"
+     ,?_assertEqual([?SBC_1], proxy_ips([Plain]))
+     }
+    ,{"TLS asked for in the route"
+     ,?_assertEqual([?SBC_1_INTERNAL]
+                   ,proxy_ips([endpoint([{<<"Route">>, <<?ROUTE/binary, ":5061;transport=TLS">>}])])
+                   )
+     }
+    ,{"TLS among other invite parameters"
+     ,?_assertEqual([?SBC_1_INTERNAL]
+                   ,proxy_ips([endpoint([{<<"SIP-Invite-Parameters">>, [<<"npdi">>, <<"transport=tls">>]}])])
+                   )
+     }
+    ,{"another transport, or a parameter that only looks like one"
+     ,?_assertEqual([?SBC_1, ?SBC_2]
+                   ,proxy_ips([endpoint([{<<"SIP-Invite-Parameters">>, [<<"transport=tcp">>]}])
+                              ,endpoint([{<<"Route">>, ?ROUTE_B}, {<<"SIP-Invite-Parameters">>, [<<"x-transport=tls">>]}])
+                              ])
+                   )
+     }
+    ,{"a TLS carrier through an SBC with no internal listener"
+     ,?_assertEqual([?SBC_1]
+                   ,[kz_json:get_value(<<"Proxy-IP">>, Endpoint)
+                     || Endpoint <- stepswitch_sbc:route_through(marked([TLS]), [{<<"local">>, ?SBC_1, 'undefined'}])
+                    ]
+                   )
+     }
+    ,{"the next TLS carrier goes through the next SBC"
+     ,?_assertEqual([?SBC_1_INTERNAL, ?SBC_2_INTERNAL]
+                   ,proxy_ips([TLS, tls(endpoint([{<<"Route">>, ?ROUTE_B}]))])
+                   )
+     }
+    ,{"an emergency TLS carrier is tried through each internal listener, then directly"
+     ,?_assertEqual([?SBC_1_INTERNAL, ?SBC_2_INTERNAL, 'undefined'], proxy_ips([emergency(TLS)]))
+     }
+    ,{"TLS and UDP carriers in one call share out the SBCs alike"
+     ,?_assertEqual([?SBC_1_INTERNAL, ?SBC_2, ?SBC_1_INTERNAL]
+                   ,proxy_ips([TLS, endpoint([{<<"Route">>, ?ROUTE_B}]), tls(endpoint([{<<"Route">>, ?ROUTE_C}]))])
+                   )
+     }
+    ,{"only the proxy is added"
+     ,?_assertEqual([kz_json:set_values([{<<"Proxy-Zone">>, <<"local">>}, {<<"Proxy-IP">>, ?SBC_1_INTERNAL}], TLS)]
+                   ,stepswitch_sbc:route_through(marked([TLS]), ?PROXIES)
+                   )
+     }
     ].
 
 %%%=============================================================================
@@ -217,6 +292,26 @@ request_test_() ->
         {Name, Endpoints} <- [{"by resource", fun by_resource/1}, {"by selectors", fun by_selectors/1}]
     ].
 
+%% A gateway set up for TLS, from the resource document to the endpoint.
+tls_resource_test_() ->
+    TLS = resource([{<<"gateways">>, [tls_gateway(<<"sip.carrier.invalid">>)]}]),
+    Plain = resource([{<<"_id">>, <<"plain">>}, {<<"weight_cost">>, 20}
+                     ,{<<"gateways">>, [gateway(<<"sip.other.invalid">>)]}
+                     ]),
+    {"a TLS gateway goes to the internal listener, a UDP one to the carriers' listener"
+    ,with_platform('true', [sbc(<<"10.142.0.5">>)]
+                  ,fun() ->
+                           Resources = [stepswitch_resources:resource_from_jobj(JObj) || JObj <- [TLS, Plain]],
+                           [{kz_json:get_value(<<"Route">>, Endpoint), kz_json:get_value(<<"Proxy-IP">>, Endpoint)}
+                            || Endpoint <- by_resource(Resources)
+                           ]
+                   end
+                  ,[{<<"sip:", ?NUMBER/binary, "@sip.carrier.invalid:5061">>, ?SBC_1_INTERNAL}
+                   ,{<<"sip:", ?NUMBER/binary, "@sip.other.invalid">>, ?SBC_1}
+                   ]
+                  )
+    }.
+
 by_resource(Resources) ->
     meck:expect('kz_cache', 'fetch_local', fun(_Cache, 'global_resources') -> {'ok', Resources} end),
     stepswitch_resources:endpoints(?NUMBER, offnet_req()).
@@ -285,6 +380,9 @@ proxy_ips(Endpoints, 'routed') ->
 marked(Endpoints) ->
     stepswitch_sbc:mark(Endpoints, 'true').
 
+tls(Endpoint) ->
+    kz_json:set_value(<<"SIP-Invite-Parameters">>, [<<"transport=tls">>], Endpoint).
+
 emergency(Endpoint) ->
     kz_json:set_value([<<"Custom-Channel-Vars">>, <<"Emergency-Resource">>], <<"true">>, Endpoint).
 
@@ -310,6 +408,14 @@ resource(Props) ->
 
 gateway(Server) ->
     kz_json:from_list([{<<"server">>, Server}, {<<"enabled">>, 'true'}]).
+
+%% As the carrier form sets one up for TLS.
+tls_gateway(Server) ->
+    kz_json:set_values([{<<"port">>, 5061}
+                       ,{<<"invite_parameters">>, kz_json:from_list([{<<"static">>, [<<"transport=tls">>]}])}
+                       ]
+                      ,gateway(Server)
+                      ).
 
 %% What an SBC advertises (nodes-role.cfg) when it has a private address, a
 %% public one in front of it and a listener of its own for the media servers.
