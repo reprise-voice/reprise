@@ -100,6 +100,23 @@ commands:
             echo "base $base: $(echo "$changed" | wc -w) changed files"
             echo "export CHANGED='$changed'" >> "$BASH_ENV"
 
+  # deps/ from the cache, then `make prerequisites deps`, which builds it
+  # only on a miss. One key and no fallback: `make deps-restored` marks what
+  # was restored as current, which is right only for an exact match (see the
+  # Makefile). erlang-build saves the cache; eunit restores it alone, so the
+  # two can start together.
+  restore-deps:
+    steps:
+      - restore_cache:
+          keys:
+            - deps-v2-{{ arch }}-{{ checksum "make/deps.mk" }}-{{ checksum "make/repos.mk" }}-{{ checksum "make/erlang_version" }}
+      - run:
+          name: Mark the restored deps/ as current (make deps-restored)
+          command: make deps-restored
+      - run:
+          name: make prerequisites deps
+          command: make prerequisites deps
+
   ghcr-login:
     steps:
       - run:
@@ -171,12 +188,7 @@ jobs:
       - erlang-prerequisites
       - install-gleam
       - changed-files
-      - restore_cache:
-          keys:
-            - deps-v2-{{ arch }}-{{ checksum "make/deps.mk" }}-{{ checksum "make/repos.mk" }}-{{ checksum "make/erlang_version" }}
-      - run:
-          name: make prerequisites deps
-          command: make prerequisites deps
+      - restore-deps
       - save_cache:
           # before core/apps: the Gleam applications install into deps/
           key: deps-v2-{{ arch }}-{{ checksum "make/deps.mk" }}-{{ checksum "make/repos.mk" }}-{{ checksum "make/erlang_version" }}
@@ -185,7 +197,6 @@ jobs:
             - erlang.mk
             - .erlang.mk
             - .rebar
-            - make/.deps.mk.*
       - run:
           name: make core apps (warnings are errors, make/kz.mk)
           command: make core apps
@@ -206,20 +217,25 @@ jobs:
           root: .
           paths: [.]
 
+  # Its own checkout and deps/ rather than erlang-build's workspace, so it
+  # starts with erlang-build instead of after it: the suites are compiled
+  # with -DTEST, so nothing erlang-build compiles is used here anyway. No
+  # Gleam: stir and callcenter have no eunit suite, and the Erlang tests that
+  # call stir compile a stand-in of their own.
   eunit:
     executor: erlang
     steps:
+      - checkout
       - erlang-prerequisites
       - fax-conversion-tools
-      - attach_workspace:
-          at: .
+      - restore-deps
       - run:
           # -k: a failing application does not stop the others, so a red job
-          # reports every failing suite to test-results/ (core/Makefile still
-          # runs kazoo_stdlib, kazoo_amqp and kazoo_data before the rest of
-          # core, so a failure there skips the remaining core suites)
-          name: make -k eunit
-          command: make -k eunit
+          # reports every failing suite to test-results/. The test compile is
+          # one application at a time (JOBS); the suites then run EUNIT_JOBS
+          # at a time, one per vCPU of the large resource class.
+          name: make -k eunit-parallel
+          command: make -k eunit-parallel EUNIT_JOBS=4
           no_output_timeout: 30m
       - store_test_results:
           path: test-results
@@ -343,8 +359,7 @@ workflows:
       - lint
       - gleam
       - erlang-build
-      - eunit:
-          requires: [erlang-build]
+      - eunit
       - schemas:
           requires: [erlang-build]
 
@@ -364,7 +379,6 @@ workflows:
           <<: *all-and-release-tags
       - eunit:
           <<: *all-and-release-tags
-          requires: [erlang-build]
       - schemas:
           <<: *all-and-release-tags
           requires: [erlang-build]

@@ -211,6 +211,23 @@ $(DEPS_HASH_FILE):
 	ROOT=$(ROOT) $(MAKE) -C $(DEPS_DIR)/ deps
 	@touch $(DEPS_HASH_FILE)
 
+## Marks a deps/ restored from CI's cache as current, so `deps` keeps it
+## instead of cleaning it and building every dependency again. The stamp
+## cannot travel in the cache itself: CircleCI's save_cache does not expand
+## the glob make/.deps.mk.* names, so it was never saved and every run rebuilt
+## deps/ (about five minutes) after restoring it. This is only sound because
+## the cache key hashes make/deps.mk and make/repos.mk, the files the stamp
+## hashes, and has no fallback key: a deps/ restored under any other key would
+## be stale, and this would bless it.
+.PHONY: deps-restored
+deps-restored:
+	@if [ -f $(DEPS_DIR)/Makefile ] && [ -f $(ERLANG_MK) ]; then \
+	    touch $(DEPS_HASH_FILE); \
+	    echo "deps/ restored, marked current ($(notdir $(DEPS_HASH_FILE)))"; \
+	 else \
+	    echo "no restored deps/, make deps builds it"; \
+	 fi
+
 $(DEPS_DIR)/Makefile: $(DOT_ERLANG_MK) $(DEPS_DIR) clean-plt
 	@cp $(ROOT)/make/Makefile.deps $(DEPS_DIR)/Makefile
 	@$(MAKE) -f $(ERLANG_MK) deps

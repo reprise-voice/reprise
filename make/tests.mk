@@ -45,6 +45,43 @@ eunit-core: deps compile-test-core compile-test-apps
 eunit-apps: deps compile-test-core compile-test-apps
 	@ROOT=$(ROOT) $(MAKE) -j$(JOBS) -C $(APPS_DIR) eunit
 
+## eunit-parallel: what CI runs. The same suites as `eunit`, in less time:
+## the tree is test-compiled once, as above and still one application at a
+## time (JOBS), and then only each application's eunit-run is entered, up to
+## EUNIT_JOBS of them at once. `eunit` instead goes back through each
+## application's compile-test, which regenerates .test.deps, reformats the
+## JSON and re-enters its dependencies one after another; across the tree
+## that cost more than the tests. Each suite runs in its own VM, so they
+## share nothing but the file system and ports (tests listen on port 0).
+##
+## Output is grouped by application (--output-sync), so a log reads as it
+## did serially, in completion order. The Gleam applications have no eunit
+## suite and are left out. The test-only dependencies some applications name
+## (TEST_DEPS in their deps.mk) are fetched first, as their compile-test
+## would. EUNIT_JOBS is set rather than read from nproc: in a container
+## nproc counts the host's CPUs, not the container's.
+EUNIT_JOBS ?= 4
+
+EUNIT_DIRS = $(filter-out $(addprefix $(ROOT)/,$(GLEAM_DIRS)),$(patsubst %/Makefile,%,$(sort $(wildcard $(CORE_DIR)/*/Makefile)) $(sort $(wildcard $(APPS_DIR)/*/Makefile))))
+EUNIT_RUNS = $(patsubst $(ROOT)/%,eunit-run/%,$(EUNIT_DIRS))
+EUNIT_TEST_DEPS_DIRS = $(patsubst %/deps.mk,%,$(shell grep -l '^TEST_DEPS' $(addsuffix /deps.mk,$(EUNIT_DIRS)) 2>/dev/null))
+
+.PHONY: eunit-parallel eunit-test-deps eunit-parallel-run
+eunit-parallel: deps compile-test-core compile-test-apps
+	@$(MAKE) eunit-test-deps
+	@$(MAKE) -k -j$(EUNIT_JOBS) --output-sync=target eunit-parallel-run
+
+eunit-test-deps:
+	@for dir in $(EUNIT_TEST_DEPS_DIRS); do \
+	    ROOT=$(ROOT) $(MAKE) -C $$dir test-deps || exit 1; \
+	 done
+
+eunit-parallel-run: $(EUNIT_RUNS)
+
+.PHONY: $(EUNIT_RUNS)
+$(EUNIT_RUNS): eunit-run/%:
+	@ROOT=$(ROOT) $(MAKE) -C $(ROOT)/$* eunit-run
+
 .PHONY: proper
 proper: ERLC_OPTS += -DPROPER
 proper: proper-core proper-apps

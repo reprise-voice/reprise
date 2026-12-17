@@ -4,7 +4,7 @@
 
 | Workflow | When | Jobs |
 |---|---|---|
-| `checks` | pushes and pull requests on every branch but `main`, unless the run sets the `images` parameter | `lint` (shellcheck, the compose files, sipp scenarios, VERSION/tag agreement, docs checks that need no build), `gleam` (`make gleam-check`), `erlang-build` (`make prerequisites deps core apps xref`, warnings are errors; elvis on the changed files. `make fmt` is not checked: it needs Emacs, so format locally), then `eunit` (`make eunit`, JUnit results in the Tests tab) and `schemas` (`make apis` leaves the tree clean) |
+| `checks` | pushes and pull requests on every branch but `main`, unless the run sets the `images` parameter | `lint` (shellcheck, the compose files, sipp scenarios, VERSION/tag agreement, docs checks that need no build), `gleam` (`make gleam-check`), `erlang-build` (`make prerequisites deps core apps xref`, warnings are errors; elvis on the changed files. `make fmt` is not checked: it needs Emacs, so format locally), then `schemas` (`make apis` leaves the tree clean); `eunit` (`make eunit-parallel`, JUnit results in the Tests tab) runs alongside `erlang-build` rather than after it, from its own checkout and cached `deps/` |
 | `images` | pushes to `main`, `v*` tags, or a run with the `images` pipeline parameter | every job of `checks`, then the four images for linux/amd64, pushed as `sha-<short>-amd64` candidates; `mod-reprise-tests` (the module's `make test-call-paths` in the freeswitch build stage); `smoke` (the candidates through `deploy/compose`: `docker/test-security.sh`, `docker compose up`, `bootstrap.sh`, then `deploy/compose/smoke/smoke.sh`: two devices register and one calls the other; the services' logs as artifacts, pass or fail); `publish` (main and tags only), which requires `lint`, `gleam`, `eunit`, `schemas`, `mod-reprise-tests` and `smoke` of the same pipeline, so nothing is published from a commit with a failing check |
 
 ## Why the jobs run where they do
@@ -17,7 +17,15 @@
   tarball with the checksum the Dockerfile pins. Building that Dockerfile's
   stage instead would cost the whole dependency build on every run; the image
   starts in seconds and `deps/` is cached on a hash of `make/deps.mk`,
-  `make/repos.mk` and `make/erlang_version`.
+  `make/repos.mk` and `make/erlang_version`. `make deps-restored` marks a
+  restored `deps/` as current: the stamp `make deps` checks
+  (`make/.deps.mk.<hash>`) cannot be cached, since `save_cache` does not
+  expand globs, and without it `make deps` deletes `deps/` and builds it
+  again.
+- `eunit` compiles the tree with `-DTEST` one application at a time
+  (`JOBS: "1"`, as the build does), then runs the suites four at a time
+  (`EUNIT_JOBS`), one VM per application, with the output grouped per
+  application. `make eunit` still runs them one by one.
 - Image jobs use the machine executor (a real Docker daemon, needed for
   buildx and for the compose smoke test). Layer caching goes through the
   registry (`<image>:buildcache-<arch>` tags, `mode=max`), so it works without
