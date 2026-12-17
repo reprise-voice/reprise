@@ -31,7 +31,7 @@ serve 5063 good.test.crt good.test.key   # by name, wrong name (bad.test)
 serve 5065 good.test.crt good.test.key   # carrier by address, name learned
 serve 5067 self.crt self.key             # not a carrier (a phone): default profile
 serve 5069 self.crt self.key             # carrier by address, nothing learned, untrusted
-serve 5071 good.test.crt good.test.key   # keepalive OPTIONS by name
+serve 5071 self.crt self.key             # by name, from Kamailio itself, untrusted
 
 # Trusted list: 127.0.0.1 is a global carrier (group 3) on 5065 and 5069 only.
 cat > db/version <<'X'
@@ -51,15 +51,13 @@ sed -i "s#/etc/kazoo/kamailio/certs/#$W/certs/#" tls.cfg
 
 cat > k.cfg <<X
 #!KAMAILIO
-#!define WITH_CARRIER_KEEPALIVE
 #!substdef "!MY_HOSTNAME!sbc.test!g"
-#!define KZ_CARRIER_KEEPALIVE_INTERVAL 3
-#!define KZ_CARRIER_KEEPALIVE_DESTINATIONS "sip:good.test:5071;transport=tls"
 debug=3
 use_dns_cache=no
 log_stderror=yes
-# About as many processes as the SBC runs, in the shared memory it gets
-# (the entrypoint's -m 64): every process has its own TLS contexts.
+# About as many processes as the SBC runs, started with the entrypoint's
+# options (-m 64 -M 16 -x tlsf): every process has its own TLS contexts, and
+# the TLSF allocator does not zero what it hands out.
 children=64
 tcp_children=64
 enable_tls=yes
@@ -78,6 +76,7 @@ loadmodule "rr.so"
 loadmodule "db_text.so"
 loadmodule "permissions.so"
 loadmodule "evrexec.so"
+loadmodule "uac.so"
 loadmodule "tls.so"
 modparam("tls", "config", "$W/tls.cfg")
 modparam("tls", "xavp_cfg", "tls")
@@ -99,12 +98,18 @@ request_route {
 }
 failure_route[FAIL] { xlog("L_INFO", "TEST failed \$ru: \$T_reply_code\n"); }
 event_route[tm:local-request] { route(TLS_CARRIER_PROFILE_LOCAL); }
-event_route[evrexec:init] { route(KZ_DEFERRED_INIT_CARRIER_KEEPALIVE); }
+event_route[evrexec:init] {
+    \$uac_req(method) = "OPTIONS";
+    \$uac_req(ruri) = "sip:good.test:5071;transport=tls";
+    \$uac_req(turi) = "sip:good.test:5071;transport=tls";
+    \$uac_req(furi) = "sip:test@sbc.test";
+    uac_req_send();
+}
 onsend_route { route(TLS_CARRIER_LEARN); }
 X
 kamailio -c -f k.cfg > check.log 2>&1; echo "config check exit $?"; grep -E "ERROR|CRITICAL|WARNING" check.log | head -10
 
-kamailio -DD -E -m 64 -M 16 -f k.cfg > kam.log 2>&1 &
+kamailio -DD -E -m 64 -M 16 -x tlsf -w /tmp -f k.cfg > kam.log 2>&1 &
 sleep 8
 grep -q "processes (at least)" kam.log && grep -o "processes (at least): [0-9]*" kam.log
 if ! kill -0 $(pgrep -o kamailio) 2>/dev/null; then
@@ -145,11 +150,12 @@ expect 5063 -eq 0 "carrier by a name its certificate does not hold"
 expect 5065 -eq 1 "carrier by address, name learned"
 expect 5067 -eq 1 "no carrier: default profile"
 expect 5069 -eq 0 "carrier by address, untrusted certificate"
-expect 5071 -ge 2 "keepalive OPTIONS by name"
+expect 5071 -eq 0 "carrier by name, from Kamailio itself, untrusted certificate"
 grep -q "certificate verify failed (sni: bad.test)" kam.log || { echo "FAIL  5063 refused for another reason"; fail=1; }
+grep -q "certificate verify failed (sni: good.test)" kam.log || { echo "FAIL  5071 refused for another reason"; fail=1; }
 grep -q "profile carrier name 'good.test'" kam.log || { echo "FAIL  no request used the carrier profile with a name"; fail=1; }
 if [ $fail = 1 ]; then
   echo "== kamailio"
-  grep -E "TEST|tls to carrier|carrier keepalive|certificate verify|ERROR" kam.log | grep -v -E "tcp_read_req|src addr|dst addr" | cut -c1-200 | head -40
+  grep -E "TEST|tls to carrier|certificate verify|ERROR" kam.log | grep -v -E "tcp_read_req|src addr|dst addr" | cut -c1-200 | head -40
 fi
 exit $fail
