@@ -104,12 +104,19 @@ commands:
   # only on a miss. One key and no fallback: `make deps-restored` marks what
   # was restored as current, which is right only for an exact match (see the
   # Makefile). erlang-build saves the cache; eunit restores it alone, so the
-  # two can start together.
+  # two can start together. The key covers vendor/ too: make/deps.mk copies
+  # vendor/amqp_dist into deps/ (`cp` fetch method), so a change there alone
+  # must miss the cache, or the restored copy would be the old one.
   restore-deps:
     steps:
+      - run:
+          name: Hash the vendored dependencies (part of the deps cache key)
+          command: |
+            find vendor -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > /tmp/vendor.sha256
+            wc -l < /tmp/vendor.sha256
       - restore_cache:
           keys:
-            - deps-v2-{{ arch }}-{{ checksum "make/deps.mk" }}-{{ checksum "make/repos.mk" }}-{{ checksum "make/erlang_version" }}
+            - deps-v2-{{ arch }}-{{ checksum "make/deps.mk" }}-{{ checksum "make/repos.mk" }}-{{ checksum "make/erlang_version" }}-{{ checksum "/tmp/vendor.sha256" }}
       - run:
           name: Mark the restored deps/ as current (make deps-restored)
           command: make deps-restored
@@ -191,7 +198,7 @@ jobs:
       - restore-deps
       - save_cache:
           # before core/apps: the Gleam applications install into deps/
-          key: deps-v2-{{ arch }}-{{ checksum "make/deps.mk" }}-{{ checksum "make/repos.mk" }}-{{ checksum "make/erlang_version" }}
+          key: deps-v2-{{ arch }}-{{ checksum "make/deps.mk" }}-{{ checksum "make/repos.mk" }}-{{ checksum "make/erlang_version" }}-{{ checksum "/tmp/vendor.sha256" }}
           paths:
             - deps
             - erlang.mk

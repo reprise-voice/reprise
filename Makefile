@@ -217,8 +217,9 @@ $(DEPS_HASH_FILE):
 ## the glob make/.deps.mk.* names, so it was never saved and every run rebuilt
 ## deps/ (about five minutes) after restoring it. This is only sound because
 ## the cache key hashes make/deps.mk and make/repos.mk, the files the stamp
-## hashes, and has no fallback key: a deps/ restored under any other key would
-## be stale, and this would bless it.
+## hashes, and vendor/, which make/deps.mk copies into deps/; and it has no
+## fallback key: a deps/ restored under any other key would be stale, and
+## this would bless it.
 .PHONY: deps-restored
 deps-restored:
 	@if [ -f $(DEPS_DIR)/Makefile ] && [ -f $(ERLANG_MK) ]; then \
