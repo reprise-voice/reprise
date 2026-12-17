@@ -2,7 +2,10 @@
 # Tests for tls-carrier.cfg, the client TLS profiles toward carriers: the file
 # runs in the Kamailio image with the tls.cfg profiles and a minimal script
 # (tls-carrier-harness.sh), against openssl s_server stand-ins for carriers,
-# with no network. The system CA bundle is replaced by a throwaway CA.
+# with no network. A throwaway CA joins the system ones. Kamailio runs with
+# about the SBC's number of processes and its shared memory, since every
+# process has its own TLS contexts: a profile that loads too much at startup
+# fails here as it would on an SBC.
 #
 #   docker/kamailio/test/tls-carrier.sh [config-dir]
 #

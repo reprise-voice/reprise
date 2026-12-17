@@ -15,8 +15,11 @@ mk() { # name, san
 mk good.test DNS:good.test
 openssl req -x509 -newkey rsa:2048 -nodes -keyout self.key -out self.crt -days 2 -subj /CN=phone 2>/dev/null
 cp good.test.crt certs/cert.pem; cp good.test.key certs/key.pem
-# The system CA bundle is the test CA alone, so "trusted" means signed by it.
-cp ca.crt /etc/ssl/certs/ca-certificates.crt
+# The test CA joins the system ones, in the hashed directory and in the
+# bundle file, so the profiles load as many CAs as on a real SBC.
+cp ca.crt /etc/ssl/certs/test-ca.pem
+openssl rehash /etc/ssl/certs 2>/dev/null
+cat ca.crt >> /etc/ssl/certs/ca-certificates.crt
 echo "127.0.0.1 good.test bad.test" >> /etc/hosts
 
 # Stand-in carriers: each port records what reached it.
@@ -55,8 +58,10 @@ cat > k.cfg <<X
 debug=3
 use_dns_cache=no
 log_stderror=yes
-children=2
-tcp_children=2
+# About as many processes as the SBC runs, in the shared memory it gets
+# (the entrypoint's -m 64): every process has its own TLS contexts.
+children=64
+tcp_children=64
 enable_tls=yes
 listen=udp:127.0.0.1:5060
 listen=tls:127.0.0.1:5062
@@ -76,6 +81,9 @@ loadmodule "evrexec.so"
 loadmodule "tls.so"
 modparam("tls", "config", "$W/tls.cfg")
 modparam("tls", "xavp_cfg", "tls")
+# as tls-role.cfg sets them
+modparam("tls", "low_mem_threshold1", 1)
+modparam("tls", "low_mem_threshold2", 1)
 modparam("permissions", "db_url", "text://$W/db")
 modparam("permissions", "db_mode", 1)
 modparam("permissions", "load_backends", 1)
@@ -96,8 +104,14 @@ onsend_route { route(TLS_CARRIER_LEARN); }
 X
 kamailio -c -f k.cfg > check.log 2>&1; echo "config check exit $?"; grep -E "ERROR|CRITICAL|WARNING" check.log | head -10
 
-kamailio -DD -E -f k.cfg > kam.log 2>&1 &
-sleep 4
+kamailio -DD -E -m 64 -M 16 -f k.cfg > kam.log 2>&1 &
+sleep 8
+grep -q "processes (at least)" kam.log && grep -o "processes (at least): [0-9]*" kam.log
+if ! kill -0 $(pgrep -o kamailio) 2>/dev/null; then
+  echo "FAIL  kamailio did not start"
+  grep -E "ERROR|CRITICAL" kam.log | head -10
+  exit 1
+fi
 send() { # ruri
   local cid=$RANDOM$RANDOM
   local msg
