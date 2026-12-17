@@ -14,9 +14,16 @@
 
 -export([receive_fax/3]).
 
+%% Fax modems need G.711. With inbound late negotiation FreeSWITCH picks the
+%% audio codec at answer, so limiting the codecs just before the answer keeps
+%% a fax off wideband codecs such as G.722, which fax tones survive poorly.
+%% This limits audio only: the T.38 variables set first still decide T.38.
+-define(FAX_CODECS, <<"absolute_codec_string=PCMU,PCMA">>).
+
 -spec receive_fax(atom(), kz_term:ne_binary(), kz_json:object()) -> kz_term:proplist().
 receive_fax(_Node, UUID, JObj) ->
     [{<<"kz_multiset_encoded">>, t38_variables(UUID, JObj)}
+    ,{<<"set">>, ?FAX_CODECS}
     ,{<<"answer">>, <<>>}
     ,{<<"playback">>, <<"silence_stream://2000">>, [{<<"event-lock">>, <<"true">>}]}
     ,{<<"rxfax">>, fax_filename(UUID, JObj)}
