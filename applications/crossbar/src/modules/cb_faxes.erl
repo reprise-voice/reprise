@@ -27,6 +27,7 @@
 -export([get_view_and_filter/3
         ,read_state_updates/4
         ,is_fax_in_scope/2
+        ,set_read_state/2
         ]).
 -endif.
 
@@ -78,6 +79,7 @@
 
 -define(READ_AT, <<"read_at">>).
 -define(READ_BY, <<"read_by">>).
+-define(READ_STATE_RETRIES, 3).
 
 %%%=============================================================================
 %%% API
@@ -869,25 +871,46 @@ do_put_action(Context, ?INBOX, ?INBOX_ACTION_MARK_UNREAD=Action, _Id) ->
 
 %%------------------------------------------------------------------------------
 %% @doc Mark a received fax read or unread. The decision is made against the
-%% doc as stored, not the cached copy validation loaded, so a repeat request
-%% changes nothing and does not publish another `doc_edited'.
+%% doc as stored, not the cached copy validation loaded, and is made again
+%% after a conflict, so a repeat request changes nothing, publishes no other
+%% `doc_edited', and a concurrent mark read keeps the first reader.
 %% @end
 %%------------------------------------------------------------------------------
 -spec set_read_state(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
 set_read_state(Context, Action) ->
-    Db = cb_context:db_name(Context),
-    DocId = kz_doc:id(cb_context:doc(Context)),
-    case kz_datamgr:open_doc(Db, DocId) of
+    set_read_state(Context, Action, kz_doc:id(cb_context:doc(Context)), ?READ_STATE_RETRIES).
+
+-spec set_read_state(cb_context:context(), kz_term:ne_binary(), kz_term:ne_binary(), non_neg_integer()) ->
+          cb_context:context().
+set_read_state(Context, Action, DocId, Retries) ->
+    case kz_datamgr:open_doc(cb_context:db_name(Context), DocId) of
         {'ok', Doc} ->
             Updates = read_state_updates(Action, Doc, cb_context:auth_user_id(Context), kz_time:now_s()),
-            Context1 = crossbar_doc:update(Context, DocId, Updates, [], [{'should_create', 'false'}]),
-            case cb_context:resp_status(Context1) of
-                'success' -> crossbar_util:apply_response_map(Context1, ?OUTBOX_FAX_DOC_MAP);
-                _Status -> Context1
-            end;
+            save_read_state(Context, Action, Doc, Updates, Retries);
         {'error', Error} ->
             crossbar_doc:handle_datamgr_errors(Error, DocId, Context)
     end.
+
+-spec save_read_state(cb_context:context(), kz_term:ne_binary(), kz_json:object(), kz_json:flat_proplist(), non_neg_integer()) ->
+          cb_context:context().
+save_read_state(Context, _Action, Doc, [], _Retries) ->
+    read_state_saved(Context, Doc);
+save_read_state(Context, Action, Doc, Updates, Retries) ->
+    DocId = kz_doc:id(Doc),
+    case kz_datamgr:save_doc(cb_context:db_name(Context), kz_json:set_values(Updates, Doc)) of
+        {'ok', Saved} ->
+            read_state_saved(Context, Saved);
+        {'error', 'conflict'} when Retries > 0 ->
+            lager:debug("conflict saving read state of ~s, deciding again", [DocId]),
+            set_read_state(Context, Action, DocId, Retries - 1);
+        {'error', Error} ->
+            crossbar_doc:handle_datamgr_errors(Error, DocId, Context)
+    end.
+
+-spec read_state_saved(cb_context:context(), kz_json:object()) -> cb_context:context().
+read_state_saved(Context, Doc) ->
+    Context1 = crossbar_doc:handle_datamgr_success(Doc, Context),
+    crossbar_util:apply_response_map(Context1, ?OUTBOX_FAX_DOC_MAP).
 
 %%------------------------------------------------------------------------------
 %% @doc The updates that bring a fax doc to the requested read state; empty
