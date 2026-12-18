@@ -23,6 +23,10 @@
         ,acceptable_content_types/0
         ]).
 
+-ifdef(TEST).
+-export([get_view_and_filter/3]).
+-endif.
+
 -include("crossbar.hrl").
 
 -define(OUTGOING, <<"outgoing">>).
@@ -623,8 +627,8 @@ get_view_and_filter(_, {_, _}, ?NE_BINARY=Folder) ->
     };
 get_view_and_filter(_, {?NE_BINARY=Id, <<"faxbox">>}, 'undefined') ->
     {?CB_LIST_BY_FAXBOX
-    ,[{'startkey', Id}
-     ,{'endkey', Id}
+    ,[{'startkey', [Id]}
+     ,{'endkey', [Id, kz_json:new()]}
      ]
     };
 get_view_and_filter(Context, {_, _}, 'undefined') ->
