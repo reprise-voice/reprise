@@ -41,8 +41,8 @@ All notable changes to Reprise are recorded here. The format follows
 - A blackhole subscription to an object kept in the monthly databases, such
   as `object.doc_edited.fax`, heard only of changes in the month it was made
   in, so an edit to last month's fax reached no one and a subscription went
-  quiet after the month turned. It now covers the last 12 months and the
-  next one.
+  quiet after the month turned. It now covers the two months before the
+  current one, the current one and the next.
 
 - Inbox fax actions under `faxboxes/{FAXBOX_ID}/` or `users/{USER_ID}/`,
   `forward` among them, act only on a fax that box received or that user

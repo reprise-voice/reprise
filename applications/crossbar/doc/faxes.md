@@ -354,7 +354,7 @@ Faxes listed from the inbox carry `read_at` and `read_by` when they are set. To 
 
 The same requests work under a fax box, as `/v2/accounts/{ACCOUNT_ID}/faxboxes/{FAXBOX_ID}/faxes/inbox/{FAX_ID}`. Under a fax box or a user, these actions and `forward` find only a fax that box received or that user owns; any other is not found (404).
 
-A blackhole subscription to `object.doc_edited.fax` hears of the change for faxes received in the last 12 months, the current month and the next.
+A blackhole subscription to `object.doc_edited.fax` hears of the change for faxes received this month or in the two months before it.
 
 > PUT /v2/accounts/{ACCOUNT_ID}/faxes/inbox/{FAX_ID}
 

@@ -18,18 +18,14 @@ modb(Year, Month) ->
 
 account_modbs_test_() ->
     MODBs = bh_object:account_modbs(?ACCOUNT_ID, {2026, 12, 2}),
-    [?_assertEqual(14, length(MODBs))
-    ,?_assert(lists:member(modb(2025, 12), MODBs))
-    ,?_assert(lists:member(modb(2026, 11), MODBs))
-    ,?_assert(lists:member(modb(2026, 12), MODBs))
-    ,?_assert(lists:member(modb(2027, 1), MODBs))
-    ,?_assertNot(lists:member(modb(2025, 11), MODBs))
-    ,?_assertNot(lists:member(modb(2027, 2), MODBs))
+    [?_assertEqual(lists:sort([modb(2026, 10), modb(2026, 11), modb(2026, 12), modb(2027, 1)])
+                  ,lists:sort(MODBs)
+                  )
     ].
 
 account_modbs_january_test_() ->
     MODBs = bh_object:account_modbs(?ACCOUNT_ID, {2027, 1, 15}),
-    [?_assert(lists:member(modb(2026, 1), MODBs))
-    ,?_assert(lists:member(modb(2027, 2), MODBs))
-    ,?_assertEqual(14, length(lists:usort(MODBs)))
+    [?_assertEqual(lists:sort([modb(2026, 11), modb(2026, 12), modb(2027, 1), modb(2027, 2)])
+                  ,lists:sort(MODBs)
+                  )
     ].

@@ -37,9 +37,9 @@
        ).
 
 %% A doc in a MODB is published on its own month's database, so a
-%% subscription is bound to the past months a console still shows, and to
-%% next month so it lasts over a rollover.
--define(MODB_MONTHS_BACK, 12).
+%% subscription is bound to the two months before this one, which a console
+%% still lists, and to next month so it lasts over a rollover.
+-define(MODB_MONTHS_BACK, 2).
 
 -spec init() -> any().
 init() ->
