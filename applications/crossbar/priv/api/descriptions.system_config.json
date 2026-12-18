@@ -267,6 +267,8 @@
     "ecallmgr.restrict_channel_state_publisher": "ecallmgr restrict channel state publisher",
     "ecallmgr.should_detect_inband_dtmf": "ecallmgr should detect inband dtmf",
     "ecallmgr.sofia_conf": "ecallmgr sofia conf",
+    "ecallmgr.sync_channels_concurrency": "ecallmgr how many channels a channel sync with a FreeSWITCH node renews at once",
+    "ecallmgr.sync_channels_recheck_ms": "ecallmgr how long a channel sync waits before it asks a FreeSWITCH node again about channels the node did not answer for",
     "ecallmgr.tcp_packet_type": "ecallmgr tcp packet type",
     "ecallmgr.text_routing_bindings": "ecallmgr text routing bindings",
     "ecallmgr.use_bypass_media_after_bridge": "ecallmgr use bypass media after bridge",
