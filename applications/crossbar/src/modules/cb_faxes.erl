@@ -24,7 +24,11 @@
         ]).
 
 -ifdef(TEST).
--export([get_view_and_filter/3]).
+-export([get_view_and_filter/3
+        ,read_state_updates/4
+        ,is_fax_in_scope/2
+        ,set_read_state/2
+        ]).
 -endif.
 
 -include("crossbar.hrl").
@@ -66,7 +70,16 @@
 -define(OUTBOX_ACTIONS, [?OUTBOX_ACTION_RESUBMIT]).
 
 -define(INBOX_ACTION_FORWARD, <<"forward">>).
--define(INBOX_ACTIONS, [?INBOX_ACTION_FORWARD]).
+-define(INBOX_ACTION_MARK_READ, <<"mark_read">>).
+-define(INBOX_ACTION_MARK_UNREAD, <<"mark_unread">>).
+-define(INBOX_ACTIONS, [?INBOX_ACTION_FORWARD
+                       ,?INBOX_ACTION_MARK_READ
+                       ,?INBOX_ACTION_MARK_UNREAD
+                       ]).
+
+-define(READ_AT, <<"read_at">>).
+-define(READ_BY, <<"read_by">>).
+-define(READ_STATE_RETRIES, 3).
 
 %%%=============================================================================
 %%% API
@@ -309,9 +322,35 @@ validate_inbox_fax_action('undefined', _Id, Context) ->
     cb_context:add_system_error(<<"action required">>, Context);
 validate_inbox_fax_action(Action, Id, Context) ->
     case lists:member(Action, ?INBOX_ACTIONS) of
-        'true' -> load_modb_fax_doc(Id, ?INBOX, Context);
+        'true' -> validate_fax_doc_scope(Id, load_modb_fax_doc(Id, ?INBOX, Context));
         'false' -> cb_context:add_system_error(<<"invalid action">>, Context)
     end.
+
+%%------------------------------------------------------------------------------
+%% @doc Under `faxboxes/{id}' or `users/{id}', a fax that the listing there
+%% would not show is not found.
+%% @end
+%%------------------------------------------------------------------------------
+-spec validate_fax_doc_scope(kz_term:ne_binary(), cb_context:context()) -> cb_context:context().
+validate_fax_doc_scope(Id, Context) ->
+    case cb_context:resp_status(Context) of
+        'success' ->
+            InScope = is_fax_in_scope(get_filter_doc(Context), cb_context:doc(Context)),
+            validate_fax_doc_scope(Id, Context, InScope);
+        _Status -> Context
+    end.
+
+-spec validate_fax_doc_scope(kz_term:ne_binary(), cb_context:context(), boolean()) -> cb_context:context().
+validate_fax_doc_scope(_Id, Context, 'true') -> Context;
+validate_fax_doc_scope(Id, Context, 'false') ->
+    cb_context:add_system_error('bad_identifier', kz_json:from_list([{<<"cause">>, Id}]), Context).
+
+-spec is_fax_in_scope({kz_term:api_ne_binary(), kz_term:api_ne_binary()}, kz_json:object()) -> boolean().
+is_fax_in_scope({?NE_BINARY=FaxboxId, <<"faxbox">>}, Doc) ->
+    FaxboxId =:= kz_json:get_ne_binary_value(<<"faxbox_id">>, Doc);
+is_fax_in_scope({?NE_BINARY=UserId, <<"user">>}, Doc) ->
+    UserId =:= kz_json:get_ne_binary_value(<<"owner_id">>, Doc);
+is_fax_in_scope(_FilterDoc, _Doc) -> 'true'.
 
 %%------------------------------------------------------------------------------
 %% @doc If the HTTP verb is PUT, execute the actual action, usually a db save.
@@ -824,6 +863,82 @@ do_put_action(Context, ?INBOX, ?INBOX_ACTION_FORWARD, Id) ->
         {'error', Error} ->
             lager:error("error resubmitting fax : ~p", [Error]),
             cb_context:add_system_error(<<"error when forwarding fax">>, Context)
+    end;
+do_put_action(Context, ?INBOX, ?INBOX_ACTION_MARK_READ=Action, _Id) ->
+    set_read_state(Context, Action);
+do_put_action(Context, ?INBOX, ?INBOX_ACTION_MARK_UNREAD=Action, _Id) ->
+    set_read_state(Context, Action).
+
+%%------------------------------------------------------------------------------
+%% @doc Mark a received fax read or unread. The decision is made against the
+%% doc as stored, not the cached copy validation loaded, and is made again
+%% after a conflict, so a repeat request changes nothing, publishes no other
+%% `doc_edited', and a concurrent mark read keeps the first reader.
+%% @end
+%%------------------------------------------------------------------------------
+-spec set_read_state(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
+set_read_state(Context, Action) ->
+    set_read_state(Context, Action, kz_doc:id(cb_context:doc(Context)), ?READ_STATE_RETRIES).
+
+-spec set_read_state(cb_context:context(), kz_term:ne_binary(), kz_term:ne_binary(), non_neg_integer()) ->
+          cb_context:context().
+set_read_state(Context, Action, DocId, Retries) ->
+    case kz_datamgr:open_doc(cb_context:db_name(Context), DocId) of
+        {'ok', Doc} ->
+            Updates = read_state_updates(Action, Doc, cb_context:auth_user_id(Context), kz_time:now_s()),
+            save_read_state(Context, Action, Doc, Updates, Retries);
+        {'error', Error} ->
+            crossbar_doc:handle_datamgr_errors(Error, DocId, Context)
+    end.
+
+-spec save_read_state(cb_context:context(), kz_term:ne_binary(), kz_json:object(), kz_json:flat_proplist(), non_neg_integer()) ->
+          cb_context:context().
+save_read_state(Context, _Action, Doc, [], _Retries) ->
+    read_state_saved(Context, Doc);
+save_read_state(Context, Action, Doc, Updates, Retries) ->
+    DocId = kz_doc:id(Doc),
+    case kz_datamgr:save_doc(cb_context:db_name(Context), kz_json:set_values(Updates, Doc)) of
+        {'ok', Saved} ->
+            read_state_saved(Context, Saved);
+        {'error', 'conflict'} when Retries > 0 ->
+            lager:debug("conflict saving read state of ~s, deciding again", [DocId]),
+            set_read_state(Context, Action, DocId, Retries - 1);
+        {'error', Error} ->
+            crossbar_doc:handle_datamgr_errors(Error, DocId, Context)
+    end.
+
+-spec read_state_saved(cb_context:context(), kz_json:object()) -> cb_context:context().
+read_state_saved(Context, Doc) ->
+    Context1 = crossbar_doc:handle_datamgr_success(Doc, Context),
+    crossbar_util:apply_response_map(Context1, ?OUTBOX_FAX_DOC_MAP).
+
+%%------------------------------------------------------------------------------
+%% @doc The updates that bring a fax doc to the requested read state; empty
+%% when it is already there. Marking read again keeps the first reader and
+%% time. A `null' value removes the key.
+%% @end
+%%------------------------------------------------------------------------------
+-spec read_state_updates(kz_term:ne_binary(), kz_json:object(), kz_term:api_ne_binary(), kz_time:gregorian_seconds()) ->
+          kz_json:flat_proplist().
+read_state_updates(?INBOX_ACTION_MARK_READ, Doc, ReaderId, Now) ->
+    case kz_json:get_value(?READ_AT, Doc) of
+        'undefined' ->
+            props:filter_undefined([{[?READ_AT], Now}
+                                   ,{[?READ_BY], ReaderId}
+                                   ,{[<<"pvt_modified">>], Now}
+                                   ]);
+        _ReadAt -> []
+    end;
+read_state_updates(?INBOX_ACTION_MARK_UNREAD, Doc, _ReaderId, Now) ->
+    case kz_json:get_value(?READ_AT, Doc) =:= 'undefined'
+        andalso kz_json:get_value(?READ_BY, Doc) =:= 'undefined'
+    of
+        'true' -> [];
+        'false' ->
+            [{[?READ_AT], 'null'}
+            ,{[?READ_BY], 'null'}
+            ,{[<<"pvt_modified">>], Now}
+            ]
     end.
 
 -spec set_resubmit_data(kz_json:object()) -> kz_json:object().

@@ -8,6 +8,14 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Added
 
+- Received faxes can be marked read and unread, as in an inbox. `PUT
+  faxes/inbox/{FAX_ID}` (also under `faxboxes/{FAXBOX_ID}/`) takes the
+  actions `mark_read`, which sets `read_at` and `read_by` on the fax, and
+  `mark_unread`, which removes them. Both can be repeated safely; marking
+  read again keeps the first reader. Inbox listings carry the two fields, and
+  `key_missing=read_at` lists only the unread faxes. See "Mark A Fax Read Or
+  Unread" in `applications/crossbar/doc/faxes.md`.
+
 - Every node answers HTTP on port 8090 (`KAZOO_HEALTH_PORT`) for an
   orchestrator's probes. `/live` answers whenever the node does and checks
   nothing it depends on. `/ready` answers 200 once the broker is connected
@@ -29,6 +37,16 @@ All notable changes to Reprise are recorded here. The format follows
   `applications/crossbar/doc/resources.md`.
 
 ### Fixed
+
+- A blackhole subscription to an object kept in the monthly databases, such
+  as `object.doc_edited.fax`, heard only of changes in the month it was made
+  in, so an edit to last month's fax reached no one and a subscription went
+  quiet after the month turned. It now covers the two months before the
+  current one, the current one and the next.
+
+- Inbox fax actions under `faxboxes/{FAXBOX_ID}/` or `users/{USER_ID}/`,
+  `forward` among them, act only on a fax that box received or that user
+  owns, as the listing there shows. Any other fax is not found.
 
 - Kamailio's memory no longer grows with every presence NOTIFY. db_kazoo,
   the SQLite driver for Kamailio's local database, left each query's
