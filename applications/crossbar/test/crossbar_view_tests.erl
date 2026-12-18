@@ -100,3 +100,33 @@ get_valid_databases({'no_db', Context}) ->
     {'no_db', cb_context:resp_data(Context)};
 get_valid_databases({'ok', {Context, Options}}) ->
     {'ok', {cb_context:db_name(Context), props:get_value('databases', Options)}}.
+
+-spec bookmark_startkey_test_() -> list().
+bookmark_startkey_test_() ->
+    Box = <<"c0ba1fa3a4d8b0ff29a2c35ed7aba0b6">>,
+    Start = [Box],
+    End = [Box, kz_json:new()],
+    Bookmark = fun(Next) -> [{'bookmark', [{'next_startkey', Next}]}] end,
+    [?_assertEqual('undefined', crossbar_view:bookmark_startkey([], Start, End))
+    ,?_assertEqual([Box, 63900000000]
+                  ,crossbar_view:bookmark_startkey(Bookmark([Box, 63900000000]), Start, End)
+                  )
+    ,?_assertEqual('undefined'
+                  ,crossbar_view:bookmark_startkey(Bookmark([<<"zzzz">>]), Start, End)
+                  )
+    ,?_assertEqual('undefined'
+                  ,crossbar_view:bookmark_startkey(Bookmark([]), Start, End)
+                  )
+    ,?_assertEqual('undefined'
+                  ,crossbar_view:bookmark_startkey(Bookmark(<<"zzzz">>), Start, End)
+                  )
+    ,?_assertEqual([<<"other">>, 1]
+                  ,crossbar_view:bookmark_startkey(Bookmark([<<"other">>, 1]), [1], [2])
+                  )
+    ,?_assertEqual(<<"b">>
+                  ,crossbar_view:bookmark_startkey(Bookmark(<<"b">>), 'undefined', 'undefined')
+                  )
+    ,?_assertEqual('undefined'
+                  ,crossbar_view:bookmark_startkey(Bookmark(<<"b">>), <<"a">>, <<"a">>)
+                  )
+    ].

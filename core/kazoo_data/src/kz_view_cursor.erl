@@ -271,15 +271,20 @@ decode_bookmark('undefined') ->
 decode_bookmark(<<>>) ->
     [];
 decode_bookmark(<<Bookmark/binary>>) ->
+    %% The bookmark comes from the client: `safe' refuses terms that would
+    %% create atoms or external funs, and only the shapes that
+    %% `encode_bookmark/1' writes are kept.
     case erlang:binary_to_term(
            zlib:uncompress(
              base64url:decode(Bookmark)
             )
+          ,['safe']
           )
     of
         Book when is_list(Book) -> Book;
         #{}=Book -> maps:to_list(Book);
-        Book -> Book
+        <<Book/binary>> -> Book;
+        _ -> []
     end.
 
 -spec encode_bookmark(Bookmark::kz_term:proplist() | map()) -> kz_term:api_ne_binary().

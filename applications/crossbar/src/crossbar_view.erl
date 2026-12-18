@@ -37,6 +37,7 @@
 
 -ifdef(TEST).
 -export([has_valid_dbs/1
+        ,bookmark_startkey/3
         ]).
 -endif.
 
@@ -1138,7 +1139,7 @@ time_range(Context, MaxRange, Key, RangeFrom, RangeTo) ->
 -spec build_start_end_keys(cb_context:context(), kz_view:options(), kz_view:direction()) -> range_keys().
 build_start_end_keys(Context, Options, Direction) ->
     {StartKey, EndKey} = build_start_end_keys(Context, Options),
-    case props:get_value(['bookmark', 'next_startkey'], Options) of
+    case bookmark_startkey(Options, StartKey, EndKey) of
         'undefined' when Direction =:= 'ascending' ->
             {StartKey, EndKey};
         'undefined' when Direction =:= 'descending' ->
@@ -1148,6 +1149,42 @@ build_start_end_keys(Context, Options, Direction) ->
         NextStartKey when Direction =:= 'descending' ->
             {NextStartKey, StartKey}
     end.
+
+%%------------------------------------------------------------------------------
+%% @doc Returns the bookmark's `next_startkey' if it stays inside the
+%% module's range, `undefined' otherwise.
+%%
+%% The bookmark comes from the client, so a forged `next_startkey' could
+%% move the read outside the range the module scoped it to (another fax
+%% box or account in a shared database, say). Every row between the start
+%% and end keys starts with the elements the two keys have in common, so a
+%% `next_startkey' that does not is dropped and the listing starts over.
+%% @end
+%%------------------------------------------------------------------------------
+-spec bookmark_startkey(kz_view:options(), api_range_key(), api_range_key()) -> api_range_key().
+bookmark_startkey(Options, StartKey, EndKey) ->
+    NextStartKey = props:get_value(['bookmark', 'next_startkey'], Options),
+    case is_key_in_range(NextStartKey, StartKey, EndKey) of
+        'true' -> NextStartKey;
+        'false' ->
+            lager:info("ignoring bookmark start key ~p outside ~p .. ~p", [NextStartKey, StartKey, EndKey]),
+            'undefined'
+    end.
+
+-spec is_key_in_range(api_range_key(), api_range_key(), api_range_key()) -> boolean().
+is_key_in_range('undefined', _, _) -> 'true';
+is_key_in_range(_, 'undefined', _) -> 'true';
+is_key_in_range(_, _, 'undefined') -> 'true';
+is_key_in_range(NextStartKey, StartKey, EndKey) when is_list(StartKey), is_list(EndKey) ->
+    Prefix = common_key_prefix(StartKey, EndKey),
+    is_list(NextStartKey)
+        andalso lists:prefix(Prefix, NextStartKey);
+is_key_in_range(NextStartKey, Key, Key) -> NextStartKey =:= Key;
+is_key_in_range(_, _, _) -> 'true'.
+
+-spec common_key_prefix(list(), list()) -> list().
+common_key_prefix([H | T1], [H | T2]) -> [H | common_key_prefix(T1, T2)];
+common_key_prefix(_, _) -> [].
 
 %%------------------------------------------------------------------------------
 %% @doc Build customized start/end key mapper.
@@ -1213,7 +1250,7 @@ build_time_start_end_keys(CursorOptions) ->
     EndTime = props:get_value('end_time', UserParams),
 
     {StartKeyMap, EndKeyMap} = build_time_range_keymaps_fun(CursorOptions),
-    case props:get_value(['bookmark', 'next_startkey'], CursorOptions) of
+    case bookmark_startkey(CursorOptions, StartKeyMap(StartTime), EndKeyMap(EndTime)) of
         'undefined' when Direction =:= 'ascending' ->
             {StartKeyMap(StartTime), EndKeyMap(EndTime)};
         'undefined' when Direction =:= 'descending' ->
