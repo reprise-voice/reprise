@@ -26,6 +26,7 @@
 -ifdef(TEST).
 -export([get_view_and_filter/3
         ,read_state_updates/4
+        ,is_fax_in_scope/2
         ]).
 -endif.
 
@@ -319,9 +320,35 @@ validate_inbox_fax_action('undefined', _Id, Context) ->
     cb_context:add_system_error(<<"action required">>, Context);
 validate_inbox_fax_action(Action, Id, Context) ->
     case lists:member(Action, ?INBOX_ACTIONS) of
-        'true' -> load_modb_fax_doc(Id, ?INBOX, Context);
+        'true' -> validate_fax_doc_scope(Id, load_modb_fax_doc(Id, ?INBOX, Context));
         'false' -> cb_context:add_system_error(<<"invalid action">>, Context)
     end.
+
+%%------------------------------------------------------------------------------
+%% @doc Under `faxboxes/{id}' or `users/{id}', a fax that the listing there
+%% would not show is not found.
+%% @end
+%%------------------------------------------------------------------------------
+-spec validate_fax_doc_scope(kz_term:ne_binary(), cb_context:context()) -> cb_context:context().
+validate_fax_doc_scope(Id, Context) ->
+    case cb_context:resp_status(Context) of
+        'success' ->
+            InScope = is_fax_in_scope(get_filter_doc(Context), cb_context:doc(Context)),
+            validate_fax_doc_scope(Id, Context, InScope);
+        _Status -> Context
+    end.
+
+-spec validate_fax_doc_scope(kz_term:ne_binary(), cb_context:context(), boolean()) -> cb_context:context().
+validate_fax_doc_scope(_Id, Context, 'true') -> Context;
+validate_fax_doc_scope(Id, Context, 'false') ->
+    cb_context:add_system_error('bad_identifier', kz_json:from_list([{<<"cause">>, Id}]), Context).
+
+-spec is_fax_in_scope({kz_term:api_ne_binary(), kz_term:api_ne_binary()}, kz_json:object()) -> boolean().
+is_fax_in_scope({?NE_BINARY=FaxboxId, <<"faxbox">>}, Doc) ->
+    FaxboxId =:= kz_json:get_ne_binary_value(<<"faxbox_id">>, Doc);
+is_fax_in_scope({?NE_BINARY=UserId, <<"user">>}, Doc) ->
+    UserId =:= kz_json:get_ne_binary_value(<<"owner_id">>, Doc);
+is_fax_in_scope(_FilterDoc, _Doc) -> 'true'.
 
 %%------------------------------------------------------------------------------
 %% @doc If the HTTP verb is PUT, execute the actual action, usually a db save.

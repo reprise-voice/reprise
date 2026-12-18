@@ -92,3 +92,14 @@ mark_unread_stray_read_by_test_() ->
     Stray = kz_json:set_value(<<"read_by">>, ?USER, unread()),
     Doc = apply_updates(cb_faxes:read_state_updates(<<"mark_unread">>, Stray, ?USER, ?NOW), Stray),
     [?_assertNot(kz_json:is_defined(<<"read_by">>, Doc))].
+
+fax_in_scope_test_() ->
+    Doc = kz_json:from_list([{<<"faxbox_id">>, <<"box_a">>}, {<<"owner_id">>, ?USER}]),
+    InScope = fun cb_faxes:is_fax_in_scope/2,
+    [?_assert(InScope({<<"box_a">>, <<"faxbox">>}, Doc))
+    ,?_assertNot(InScope({<<"box_b">>, <<"faxbox">>}, Doc))
+    ,?_assertNot(InScope({<<"box_a">>, <<"faxbox">>}, unread()))
+    ,?_assert(InScope({?USER, <<"user">>}, Doc))
+    ,?_assertNot(InScope({?OTHER, <<"user">>}, Doc))
+    ,?_assert(InScope({'undefined', 'undefined'}, Doc))
+    ].

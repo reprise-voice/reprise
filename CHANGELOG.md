@@ -38,6 +38,16 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Fixed
 
+- A blackhole subscription to an object kept in the monthly databases, such
+  as `object.doc_edited.fax`, heard only of changes in the month it was made
+  in, so an edit to last month's fax reached no one and a subscription went
+  quiet after the month turned. It now covers the last 12 months and the
+  next one.
+
+- Inbox fax actions under `faxboxes/{FAXBOX_ID}/` or `users/{USER_ID}/`,
+  `forward` among them, act only on a fax that box received or that user
+  owns, as the listing there shows. Any other fax is not found.
+
 - Kamailio's memory no longer grows with every presence NOTIFY. db_kazoo,
   the SQLite driver for Kamailio's local database, left each query's
   statement on the connection until its result was freed, and the presence
