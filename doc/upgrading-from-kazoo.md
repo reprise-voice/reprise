@@ -141,7 +141,7 @@ stored value.
 ### Added
 
 - `ecallmgr_extension` and `mod_reprise` (above).
-- `konami` (in-call metaflows), not started by default.
+- `konami` (in-call metaflows), started by default.
 - `callcenter`, started by default.
 - `stir`, not started by default.
 

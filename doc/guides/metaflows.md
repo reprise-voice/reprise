@@ -10,16 +10,16 @@ and each action has a page under
 
 ## Enabling it
 
-1. **Run `konami`.** It is not in the default application list. Start it on
-   a kazoo_apps node:
+1. **Run `konami`.** It is in the default application list since 5.4.1.
+   A cluster created before that has the older list stored; start `konami`
+   there and add it to the stored list with:
 
    ```console
-   $ sup kapps_controller start_app konami
+   $ sup kazoo_apps_maintenance start konami
    $ sup konami_maintenance is_running
    ```
 
-   To start it at every boot, add it to the node's `KAZOO_APPS` or to
-   `kapps` in `system_config/kapps_controller`
+   A node that sets `KAZOO_APPS` needs `konami` in it
    ([configuration](../configuration.md#which-applications-a-node-runs)).
 
 2. **Run `ecallmgr_extension`** on the ecallmgr node, as every Reprise
