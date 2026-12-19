@@ -17,12 +17,18 @@ PLATFORM="${PLATFORM:-linux/amd64}"
 BUILD_ARGS=()
 [ -n "${REPRISE_GIT_BASE:-}" ] && BUILD_ARGS+=(--build-arg "REPRISE_GIT_BASE=$REPRISE_GIT_BASE")
 
+# What the Erlang release calls itself: the VERSION file, as in the CircleCI
+# build, unless KZ_VERSION is set.
+KZ_VERSION="${KZ_VERSION:-$(tr -d '[:space:]' < "$ROOT/VERSION")}"
+
 IMAGES=("$@")
 [ ${#IMAGES[@]} -eq 0 ] && IMAGES=(reprise freeswitch kamailio monster-ui)
 
 for img in "${IMAGES[@]}"; do
+  IMAGE_ARGS=()
   case "$img" in
-    reprise|kazoo) name=reprise;                        file=docker/reprise/Dockerfile;    target="" ;;
+    reprise|kazoo) name=reprise;                        file=docker/reprise/Dockerfile;    target=""
+                           IMAGE_ARGS+=(--build-arg "KZ_VERSION=$KZ_VERSION") ;;
     freeswitch)            name=reprise-freeswitch;     file=docker/freeswitch/Dockerfile; target="" ;;
     freeswitch-dev)        name=reprise-freeswitch-dev; file=docker/freeswitch/Dockerfile; target="--target build" ;;
     kamailio)              name=reprise-kamailio;       file=docker/kamailio/Dockerfile;   target="" ;;
@@ -31,5 +37,5 @@ for img in "${IMAGES[@]}"; do
   esac
   echo "=== $name:$TAG"
   # shellcheck disable=SC2086
-  docker build --platform "$PLATFORM" $target ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} -f "$ROOT/$file" -t "$REGISTRY/$name:$TAG" "$ROOT"
+  docker build --platform "$PLATFORM" $target ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} ${IMAGE_ARGS[@]+"${IMAGE_ARGS[@]}"} -f "$ROOT/$file" -t "$REGISTRY/$name:$TAG" "$ROOT"
 done
