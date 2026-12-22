@@ -34,6 +34,7 @@ pub fn new(script: List(Step), now: Int) -> cf_callcenter.Runtime {
     answer: call.answer_now,
     destroyed: destroyed,
     publish: publish,
+    external_control: fn(_, _) { Nil },
     reply: fn(reply_to, payload) {
       note("member_continuing", reply_to)
       replied(payload)
@@ -48,7 +49,7 @@ pub fn new(script: List(Step), now: Int) -> cf_callcenter.Runtime {
 }
 
 @external(erlang, "kazoo_gleam_call_ffi", "note")
-fn note(name: String, argument: String) -> Nil
+pub fn note(name: String, argument: String) -> Nil
 
 @external(erlang, "queue_runtime_ffi", "init")
 fn init(script: List(Step), now: Int) -> Nil

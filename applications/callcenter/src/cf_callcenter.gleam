@@ -38,6 +38,7 @@ import callcenter/call/media
 import callcenter/call/recovery
 import callcenter/fields
 import callcenter/member as member_message
+import callcenter/metrics
 import callcenter/shards
 import callcenter/status_query
 import callcenter/system
@@ -101,11 +102,18 @@ pub fn handle(data: Dynamic, call: Call) -> Nil {
 }
 
 fn arrive(kz: Kazoo, data: Value, call: Call, queue_id: String) -> Nil {
+  metrics.inc(metrics.admission_total)
+  let started = metrics.monotonic_us()
   let account_id = option.unwrap(call.account_id(call), "")
   case
     usable(kz.datamgr.open_cache_doc(kazoo.account_db(account_id), queue_id))
   {
     Error(why) -> {
+      metrics.inc(metrics.admission_no_agents)
+      metrics.observe(
+        metrics.hist_admission_decision_us,
+        metrics.monotonic_us() - started,
+      )
       system.log_error(
         "queue "
         <> queue_id
@@ -119,17 +127,30 @@ fn arrive(kz: Kazoo, data: Value, call: Call, queue_id: String) -> Nil {
       callflow.continue_branch(call, branch_of(NoAgents))
     }
     Ok(queue) -> {
-      let status = status(account_id, queue_id)
-      case entry(queue, status) {
+      let policy = policy(queue)
+      let decision =
+        check_entry(policy, fn(policy) {
+          status(kz, account_id, queue_id, policy)
+        })
+      metrics.observe(
+        metrics.hist_admission_decision_us,
+        metrics.monotonic_us() - started,
+      )
+      case decision {
         Full -> {
+          metrics.inc(metrics.admission_queue_full)
           system.log("queue " <> queue_id <> " is full")
           callflow.continue_branch(call, branch_of(Full))
         }
         NoAgents -> {
+          metrics.inc(metrics.admission_no_agents)
           system.log("queue " <> queue_id <> " has nobody to take a caller")
           callflow.continue_branch(call, branch_of(NoAgents))
         }
-        Enter -> join(kz, data, call, account_id, queue_id, queue)
+        Enter -> {
+          metrics.inc(metrics.admission_admitted)
+          join(kz, data, call, account_id, queue_id, queue)
+        }
       }
     }
   }
@@ -212,6 +233,9 @@ pub type Runtime {
     destroyed: fn(Call) -> Bool,
     /// Put a message on a shard's member queue, and say whether it went.
     publish: fn(Int, String, Value) -> Result(Nil, Nil),
+    /// Keep the executor for handback without hanging up a queue-owned call
+    /// when the callflow application stops.
+    external_control: fn(Call, Bool) -> Nil,
     /// Answer a `member_continue` at its `Reply-To`.
     reply: fn(String, Value) -> Nil,
     /// Set channel variables on the caller.
@@ -238,6 +262,10 @@ fn live() -> Runtime {
     answer: call.answer_now,
     destroyed: callflow.is_channel_destroyed,
     publish: publish_on_shard,
+    external_control: fn(call, active) {
+      let _ = set_external_control(call, active)
+      Nil
+    },
     reply: fn(reply_to, payload) {
       case
         amqp.publish_to(
@@ -471,6 +499,9 @@ fn admit(joining: Joining, member: Value) -> Nil {
       case joining.runtime.publish(joining.shard, "member_call", member) {
         Error(Nil) -> unjoined(joining)
         Ok(Nil) -> {
+          // A lost confirm also reaches here. The member may already be
+          // on another holder. Never publish it again on that account.
+          joining.runtime.external_control(joining.call, True)
           system.log(
             "call " <> joining.call_id <> " joined queue " <> joining.queue_id,
           )
@@ -615,6 +646,7 @@ fn continued(
   reply_to: Option(String),
 ) -> Nil {
   let runtime = joining.runtime
+  runtime.external_control(joining.call, False)
   case reply_to {
     Some(reply_to) ->
       runtime.reply(
@@ -667,6 +699,70 @@ pub fn branch_of(entry: Entry) -> String {
   }
 }
 
+/// The queue settings that govern admission before a caller joins.
+///
+/// Extracted once so the request decision (`needs_status`) and the entry
+/// decision (`entry_with`) always agree on missing, malformed, negative, zero
+/// and positive values.
+pub type Policy {
+  Policy(max_queue_size: Int, enter_when_empty: Bool)
+}
+
+/// Read the admission policy out of a queue document, keeping `0` as the
+/// fallback for `max_queue_size` and `True` as the fallback for
+/// `enter_when_empty`.
+pub fn policy(queue: Value) -> Policy {
+  Policy(
+    max_queue_size: doc.get_int(queue, ["max_queue_size"]) |> result.unwrap(0),
+    enter_when_empty: doc.get_bool(queue, ["enter_when_empty"])
+      |> result.unwrap(True),
+  )
+}
+
+/// Whether admission needs a live status check from the account's shard
+/// holder: only when a positive size limit is set or entry when empty is off.
+pub fn needs_status(policy: Policy) -> Bool {
+  policy.max_queue_size > 0 || !policy.enter_when_empty
+}
+
+/// Which detail level an admission `status_req` asks for when compact
+/// admission requests are enabled (`system_config/callcenter.compact_admission_status`).
+///
+/// - Size-limited only (`enter_when_empty = True`): `WaitingOnly` (no activity
+///   or agent availability read on the holder).
+/// - Agent-gated (with or without a size limit): `Counts` (`Waiting-Count` and
+///   `Agents-Available`, no waiting/agent lists or `On-Queue-Call`).
+pub fn admission_detail(policy: Policy, compact: Bool) -> status_query.Detail {
+  case compact, policy.enter_when_empty {
+    False, _ -> status_query.Full
+    True, True -> status_query.WaitingOnly
+    True, False -> status_query.Counts
+  }
+}
+
+/// Evaluate admission for a usable queue, asking `ask_status` only when the
+/// queue's policy actually restricts entry.
+pub fn check_entry(
+  policy: Policy,
+  ask_status: fn(Policy) -> Option(Status),
+) -> Entry {
+  case needs_status(policy) {
+    False -> Enter
+    True -> entry_with(policy, ask_status(policy))
+  }
+}
+
+/// Evaluate a queue document read end to end: unusable queues leave on
+/// `NoAgents` without asking for status, unrestricted queues enter without
+/// asking for status, and restricted queues ask once.
+pub fn admit_queue(
+  read: Result(Value, kazoo.Error),
+  ask_status: fn(Policy) -> Option(Status),
+) -> Result(Entry, String) {
+  use queue <- result.map(usable(read))
+  check_entry(policy(queue), ask_status)
+}
+
 /// Whether this caller joins, given what the queue says and what the cluster
 /// answered.
 ///
@@ -675,10 +771,15 @@ pub fn branch_of(entry: Entry) -> String {
 /// they join, the member message waits on the durable queue, and the node
 /// that takes the shard next finds them there.
 pub fn entry(queue: Value, status: Option(Status)) -> Entry {
+  entry_with(policy(queue), status)
+}
+
+/// Whether this caller joins under an already-parsed admission policy.
+pub fn entry_with(policy: Policy, status: Option(Status)) -> Entry {
   case status {
     None -> Enter
     Some(status) ->
-      case is_full(queue, status), has_agents(queue, status) {
+      case is_full(policy, status), has_agents(policy, status) {
         True, _ -> Full
         False, False -> NoAgents
         False, True -> Enter
@@ -686,21 +787,15 @@ pub fn entry(queue: Value, status: Option(Status)) -> Entry {
   }
 }
 
-fn is_full(queue: Value, status: Status) -> Bool {
-  case
-    doc.get_int(queue, ["max_queue_size"]) |> result.unwrap(0),
-    status.waiting
-  {
+fn is_full(policy: Policy, status: Status) -> Bool {
+  case policy.max_queue_size, status.waiting {
     limit, Some(waiting) if limit > 0 -> waiting >= limit
     _no_limit, _unknown -> False
   }
 }
 
-fn has_agents(queue: Value, status: Status) -> Bool {
-  case
-    doc.get_bool(queue, ["enter_when_empty"]) |> result.unwrap(True),
-    status.agents_available
-  {
+fn has_agents(policy: Policy, status: Status) -> Bool {
+  case policy.enter_when_empty, status.agents_available {
     True, _ -> True
     False, Some(available) -> available > 0
     // Nobody said how many agents there are, which is not the same as saying
@@ -709,18 +804,52 @@ fn has_agents(queue: Value, status: Status) -> Bool {
   }
 }
 
-fn status(account_id: String, queue_id: String) -> Option(Status) {
+/// Build the admission `status_req` payload for `policy`, reading
+/// `system_config/callcenter.compact_admission_status` (defaulting to `False`
+/// so reader rollout precedes enabling compact requests).
+pub fn admission_request(
+  kz: Kazoo,
+  account_id: String,
+  queue_id: String,
+  policy: Policy,
+) -> Value {
+  let compact = kz.config.get_bool("compact_admission_status", False)
+  let detail = admission_detail(policy, compact)
+  status_query.request_with(account_id, Some(queue_id), detail)
+}
+
+fn status(
+  kz: Kazoo,
+  account_id: String,
+  queue_id: String,
+  policy: Policy,
+) -> Option(Status) {
+  metrics.inc(metrics.admission_status_req)
   case
     amqp.call_collect(
       module: system.category,
       function: "status_req",
-      payload: status_query.request(account_id, Some(queue_id)),
+      payload: admission_request(kz, account_id, queue_id, policy),
       until: amqp.Count(1),
       timeout: status_timeout_ms,
     )
   {
-    Ok(answers) -> status_of(queue_id, answers)
-    Error(_reason) -> None
+    Ok(answers) ->
+      case status_of(queue_id, answers) {
+        Some(found) -> Some(found)
+        None -> {
+          metrics.inc(metrics.admission_status_unknown)
+          None
+        }
+      }
+    Error(amqp.NoAnswer) -> {
+      metrics.inc(metrics.admission_status_timeout)
+      None
+    }
+    Error(_reason) -> {
+      metrics.inc(metrics.admission_status_unknown)
+      None
+    }
   }
 }
 
@@ -783,7 +912,17 @@ pub fn member_call(
   branches branches: Value,
 ) -> Value {
   doc.merge(
-    amqp.default_headers(system.category, system.category, "member_call"),
+    // The platform can return no default headers during shutdown. Keep the
+    // required envelope even then. The normal version wins when available.
+    doc.merge(
+      doc.object([
+        #("App-Name", doc.String(system.category)),
+        #("App-Version", doc.String("unknown")),
+        #("Event-Category", doc.String(system.category)),
+        #("Event-Name", doc.String("member_call")),
+      ]),
+      amqp.default_headers(system.category, system.category, "member_call"),
+    ),
     doc.object_some([
       #("Account-ID", Some(doc.String(account_id))),
       #("Queue-ID", Some(doc.String(queue_id))),
@@ -887,21 +1026,27 @@ fn publish_on_shard(
   name: String,
   payload: Value,
 ) -> Result(Nil, Nil) {
-  case
-    amqp.publish_to_confirmed(
-      target: int.to_string(shard),
-      module: system.category,
-      function: name,
-      payload: payload,
-      timeout: confirm_timeout_ms,
-    )
-  {
-    Ok(Nil) -> Ok(Nil)
+  let result =
+    metrics.time(metrics.hist_admission_publish_us, fn() {
+      amqp.publish_to_confirmed(
+        target: int.to_string(shard),
+        module: system.category,
+        function: name,
+        payload: payload,
+        timeout: confirm_timeout_ms,
+      )
+    })
+  case result {
+    Ok(Nil) -> {
+      metrics.inc(metrics.admission_publish_ok)
+      Ok(Nil)
+    }
     // Sent, and the broker did not confirm it in time. It may well be on the
     // queue, and a caller turned away while their member waits there is a
     // caller rung for after they have gone; so they join, as they did before
     // anything was confirmed.
     Error(amqp.NoAnswer) -> {
+      metrics.inc(metrics.admission_publish_err)
       system.log_error(
         name
         <> " for call "
@@ -913,6 +1058,7 @@ fn publish_on_shard(
       Ok(Nil)
     }
     Error(reason) -> {
+      metrics.inc(metrics.admission_publish_err)
       system.log_error(
         name
         <> " for call "
@@ -1002,6 +1148,9 @@ fn callflow_queue() -> Option(String)
 
 @external(erlang, "callcenter_ffi", "monotonic_ms")
 fn monotonic_ms() -> Int
+
+@external(erlang, "cf_exe", "set_external_control")
+fn set_external_control(call: Call, active: Bool) -> Dynamic
 
 @external(erlang, "callcenter_ffi", "leg_prefix")
 fn unique(serial: Reference) -> String

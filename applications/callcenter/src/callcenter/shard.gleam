@@ -63,10 +63,14 @@
 import callcenter/ask
 import callcenter/call/actor as call_actor
 import callcenter/call/calls
+import callcenter/call/publishers
 import callcenter/dispatcher
 import callcenter/dispatcher/config as dispatcher_config
 import callcenter/fields
+import callcenter/held_ledger.{type Entry, type Key, type Ledger}
 import callcenter/member.{type Member}
+import callcenter/metrics
+import callcenter/ownership
 import callcenter/records
 import callcenter/shards
 import callcenter/stall
@@ -162,6 +166,12 @@ pub type Message {
   Report(done: Subject(Option(Held)))
   /// The member listener is consuming the queue: the shard is this node's.
   Consuming
+  /// The member listener `listener` confirmed exclusive consumption on the
+  /// shard queue, binding confirmation to both the tree and listener lifetimes.
+  ConsumingFrom(listener: Pid)
+  /// The member listener `listener` lost exclusive consumption; sent after
+  /// immediate ETS revocation to close any microsecond race with `ConsumingFrom`.
+  ConsumingLost(listener: Pid)
   /// Whether the shard is this node's yet.
   IsHeld(done: Subject(Bool))
   /// The dispatcher for an account, started if this shard has none and
@@ -171,6 +181,9 @@ pub type Message {
     start: Bool,
     done: Subject(Option(Subject(dispatcher.Message))),
   )
+  /// Look up the account's dispatcher if this node currently holds the shard.
+  /// Single atomic query for latency-bounded callers (`status`, `pickup`).
+  LookupDispatcher(account_id: String, done: Subject(Lookup))
   /// Every dispatcher this shard is running, for the sweep and for `sup`.
   Dispatchers(done: Subject(List(#(String, Subject(dispatcher.Message)))))
   /// Let the shard go on purpose: it is assigned to another node, which has
@@ -183,6 +196,9 @@ pub type Message {
   /// go back to the broker with the listener's channel whether or not
   /// whoever asked is still waiting for the answer.
   GiveUp(done: Subject(Bool))
+  /// Same as `GiveUp`, correlated with the expected supervisor tree pid so a
+  /// delayed handover request cannot stop or release a replacement tree.
+  GiveUpTree(expected: Pid, done: Subject(Bool))
   /// A linked process ended: the supervisor shutting this actor down, or a
   /// dispatcher going.
   Exited(pid: Pid, reason: process.ExitReason)
@@ -213,9 +229,9 @@ type State {
     /// caller handed over, and whatever arrives is held, to go back to the
     /// broker with the channel.
     releasing: Bool,
-    /// Every member delivered and not settled, newest first, under its
-    /// account and call id: the ledger, and the only one.
-    holding: List(Entry),
+    /// Every member delivered and not settled, indexed by `(account_id, call_id)`
+    /// with per-account ordered replay sequences: the ledger, and the only one.
+    holding: Ledger,
     /// Account id to its dispatcher, started on the account's first member
     /// and kept until the shard is let go.
     dispatchers: Dict(String, Subject(dispatcher.Message)),
@@ -250,24 +266,13 @@ type State {
     /// The Gregorian second this node last lost a member consumer, as it
     /// stood when this actor started; 0 when it never had (`held_before`).
     lost: Int,
-  )
-}
-
-/// What a member is held under: its account, then its call id.
-type Key =
-  #(String, String)
-
-/// One member held: its key, the delivery that settles it, which passage
-/// through which queue it is, and the caller as their dispatcher was handed
-/// them -- `None` for a member held here and not dispatched -- so that a
-/// dispatcher started again can be handed them again.
-type Entry {
-  Entry(
-    key: Key,
-    delivery: Delivery,
-    queue_id: String,
-    joined_at: Int,
-    member: Option(types.Member),
+    /// Metrics epoch and held count last contributed to `gauge_held_deliveries`.
+    reported_epoch: Int,
+    reported_held: Int,
+    /// Active confirmed consumer lifetime token, if any.
+    token: Option(ownership.Token),
+    /// Listener pid tied to `token`, if confirmed via `ConsumingFrom`.
+    listener: Option(Pid),
   )
 }
 
@@ -327,12 +332,23 @@ pub fn hooks(count: Int, start_offer: StartOffer) -> Hooks {
     start_offer: start_offer,
     start_dispatcher: fn(account_id, settle) {
       let config = dispatcher.config(system.live(), account_id)
-      let registry = calls.of_shard(shards.of_account(account_id, count))
+      let shard_id = shards.of_account(account_id, count)
+      let registry = calls.of_shard(shard_id)
+      let token =
+        ownership.current(shard_id) |> option.unwrap(ownership.Revoked)
+      let base_lamp = config.lamp
       dispatcher.start(
         dispatcher_config.Config(
           ..config,
           settle: settle,
           calls: dispatcher_config.calls_of(registry),
+          fresh: fn() { ownership.valid(token) },
+          lamp: fn(agent_id, state) {
+            case ownership.valid(token) {
+              True -> base_lamp(agent_id, state)
+              False -> Nil
+            }
+          },
         ),
         start_offer: start_offer,
       )
@@ -342,8 +358,9 @@ pub fn hooks(count: Int, start_offer: StartOffer) -> Hooks {
     calls: fn(shard, to) {
       Some(calls.supervised(
         shard,
-        call_actor.live(
+        call_actor.live_on_shard(
           system.live(),
+          shard,
           call_actor.Shard(
             left: fn(member, reason) {
               process.send(to, CallerLeft(member, reason))
@@ -456,16 +473,23 @@ pub fn tree(shard: Int) -> Result(Pid, Nil) {
 /// placement noticing starts clean.
 pub fn take_using(shard: Int, hooks: Hooks) -> Result(Pid, String) {
   case tree(shard) {
-    Ok(_pid) -> {
-      system.log(
-        "shard "
-        <> int.to_string(shard)
-        <> " was still held when it was taken again: releasing it first",
-      )
-      release(shard)
-    }
-    Error(Nil) -> Nil
+    Ok(pid) ->
+      case process.is_alive(pid) {
+        True -> {
+          system.log(
+            "shard "
+            <> int.to_string(shard)
+            <> " is already held on this node: refusing duplicate take",
+          )
+          Error("already_held")
+        }
+        False -> start_and_log(shard, hooks)
+      }
+    Error(Nil) -> start_and_log(shard, hooks)
   }
+}
+
+fn start_and_log(shard: Int, hooks: Hooks) -> Result(Pid, String) {
   case start_tree(shard, hooks) {
     Ok(pid) -> Ok(pid)
     Error(reason) -> {
@@ -528,10 +552,14 @@ fn start_tree(shard: Int, hooks: Hooks) -> Result(Pid, String) {
   }
   case supervisor.start(tree) {
     Error(error) -> Error(string.inspect(error))
-    Ok(started) -> {
-      let _ = process.register(started.pid, tree_name(shard))
-      Ok(started.pid)
-    }
+    Ok(started) ->
+      case process.register(started.pid, tree_name(shard)) {
+        Ok(Nil) -> Ok(started.pid)
+        Error(Nil) -> {
+          release_tree(shard, started.pid)
+          Error("already_held")
+        }
+      }
   }
 }
 
@@ -552,6 +580,19 @@ pub fn release(shard: Int) -> Nil {
   case process.named(tree_name(shard)) {
     Error(_) -> Nil
     Ok(pid) -> release_tree(shard, pid)
+  }
+}
+
+/// Release only `expected` for `shard`, leaving any replacement tree registered
+/// under `shard` untouched.
+pub fn release_tree_if(shard: Int, expected: Pid) -> Nil {
+  case process.named(tree_name(shard)) {
+    Ok(pid) if pid == expected -> release_tree(shard, pid)
+    _other ->
+      case process.is_alive(expected) {
+        True -> release_tree(shard, expected)
+        False -> Nil
+      }
   }
 }
 
@@ -624,6 +665,26 @@ pub fn give_up(shard: Int) -> Bool {
   }
 }
 
+/// Correlated handover for a specific supervisor tree `expected`. Never asks
+/// or releases a replacement tree if `expected` has already been replaced.
+pub fn give_up_tree(shard: Int, expected: Pid) -> Bool {
+  case tree(shard) {
+    Error(_) -> True
+    Ok(pid) if pid != expected -> False
+    Ok(_pid) ->
+      case
+        ask.call(subject(shard), give_up_timeout_ms, GiveUpTree(expected, _))
+      {
+        Ok(True) -> {
+          release_tree_if(shard, expected)
+          True
+        }
+        Ok(False) -> False
+        Error(_) -> False
+      }
+  }
+}
+
 const give_up_timeout_ms = 10_000
 
 /// How long a shard being handed over gives its callers' actors to be
@@ -651,6 +712,71 @@ pub fn dispatcher(
       case ask.call(subject(shard), 5000, Dispatcher(account_id, False, _)) {
         Ok(Some(to)) -> Ok(to)
         _none -> Error(Nil)
+      }
+  }
+}
+
+/// Outcome of a latency-bounded ownership + dispatcher lookup on one shard.
+pub type Lookup {
+  /// This node holds the shard and has a dispatcher running for the account.
+  Found(Subject(dispatcher.Message))
+  /// This node holds the shard and has no dispatcher running for the account.
+  NotDispatched
+  /// This node does not hold the shard (absent, not yet consuming, or releasing).
+  NotHeld
+  /// The shard actor did not answer within the caller's remaining budget.
+  TimedOut
+}
+
+/// Revoke confirmed consumption for a specific listener pid (called
+/// immediately on listener loss so lookups fail silent even if the shard actor
+/// is blocked).
+pub fn revoke_listener(shard: Int, listener: Pid) -> Nil {
+  ownership.revoke_listener(shard, listener)
+}
+
+/// Whether this node has confirmed active consumption on `shard` (wait-free).
+pub fn confirmed_consuming(shard: Int) -> Bool {
+  case process.named(name(shard)) {
+    Error(_) -> False
+    Ok(_pid) -> shard_is_consuming(shard)
+  }
+}
+
+/// Check shard ownership and look up an account's dispatcher in a single call
+/// bounded by `timeout_ms`.
+///
+/// If no shard process is registered locally, returns `NotHeld` immediately.
+/// If the call times out (or `timeout_ms <= 0`), returns `TimedOut` ONLY when
+/// ownership was already confirmed (`shard_is_consuming`); an acquiring or
+/// releasing tree stays silent (`NotHeld`) so a live holder on another node
+/// can answer without racing an unconfirmed local tree.
+pub fn lookup_dispatcher(
+  shard: Int,
+  account_id: String,
+  timeout_ms: Int,
+) -> Lookup {
+  case process.named(name(shard)) {
+    Error(_) -> NotHeld
+    Ok(_pid) ->
+      case timeout_ms <= 0 {
+        True ->
+          case shard_is_consuming(shard) {
+            True -> TimedOut
+            False -> NotHeld
+          }
+        False ->
+          case
+            ask.call(subject(shard), timeout_ms, LookupDispatcher(account_id, _))
+          {
+            Ok(answer) -> answer
+            Error(ask.Exited(_)) -> NotHeld
+            Error(ask.NoReply) ->
+              case shard_is_consuming(shard) {
+                True -> TimedOut
+                False -> NotHeld
+              }
+          }
       }
   }
 }
@@ -743,12 +869,20 @@ fn start_actor(
     // Trapped, so that the supervisor's shutdown and a dispatcher's end are
     // messages here rather than this process's own end.
     process.trap_exits(True)
+    let since = stall.now_ms()
+    let token = case held_at_once {
+      True -> ownership.confirm(shard, parent, process.self(), None, since)
+      False -> {
+        ownership.revoke_tree(shard, parent)
+        None
+      }
+    }
     actor.initialised(State(
       shard: shard,
       parent: parent,
-      consuming: held_at_once,
+      consuming: held_at_once && option.is_some(token),
       releasing: False,
-      holding: [],
+      holding: held_ledger.new(),
       dispatchers: dict.new(),
       digesting: dict.new(),
       strikes: dict.new(),
@@ -756,8 +890,12 @@ fn start_actor(
       orphaned: set.new(),
       tombstones: tombstones.new(),
       hooks: hooks,
-      since: stall.now_ms(),
+      since: since,
       lost: hooks.lost(),
+      reported_epoch: 0,
+      reported_held: 0,
+      token: token,
+      listener: None,
     ))
     |> actor.selecting(
       process.new_selector()
@@ -770,6 +908,38 @@ fn start_actor(
   |> actor.on_message(handle)
   |> actor.named(name(shard))
   |> actor.start
+}
+
+fn sync_held_gauge(_before: State, after: State) -> actor.Next(State, Message) {
+  case metrics.is_enabled() {
+    False -> actor.continue(after)
+    True -> {
+      let ep = metrics.epoch()
+      let prev = case after.reported_epoch == ep {
+        True -> after.reported_held
+        False -> 0
+      }
+      let next = held_ledger.size(after.holding)
+      let delta = next - prev
+      case delta != 0 {
+        True -> metrics.add_gauge(metrics.gauge_held_deliveries, delta)
+        False -> Nil
+      }
+      actor.continue(State(..after, reported_epoch: ep, reported_held: next))
+    }
+  }
+}
+
+fn drop_held_gauge(state: State) -> Nil {
+  case metrics.is_enabled() {
+    False -> Nil
+    True ->
+      case state.reported_epoch == metrics.epoch() && state.reported_held > 0 {
+        True ->
+          metrics.add_gauge(metrics.gauge_held_deliveries, -state.reported_held)
+        False -> Nil
+      }
+  }
 }
 
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
@@ -786,6 +956,8 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
         // the shard is either taken back fresh or found to be somebody
         // else's (`callcenter/stall`).
         False -> {
+          revoke_state_token(state)
+          drop_held_gauge(state)
           system.log(
             "shard "
             <> int.to_string(state.shard)
@@ -818,7 +990,7 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
         <> int.to_string(state.shard),
       )
       process.send(done, Nil)
-      actor.continue(arrived(state, message, delivery))
+      sync_held_gauge(state, arrived(state, message, delivery))
     }
 
     // Answered here and not by whoever asked: the asker may have checked a
@@ -847,6 +1019,19 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
       actor.continue(state)
     }
 
+    LookupDispatcher(account_id, done) -> {
+      let answer = case state.consuming && !state.releasing {
+        False -> NotHeld
+        True ->
+          case dict.get(state.dispatchers, account_id) {
+            Ok(to) -> Found(to)
+            Error(Nil) -> NotDispatched
+          }
+      }
+      process.send(done, answer)
+      actor.continue(state)
+    }
+
     Dispatchers(done) -> {
       process.send(done, case state.consuming && !state.releasing {
         True -> dict.to_list(state.dispatchers)
@@ -855,9 +1040,74 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
       actor.continue(state)
     }
 
-    Consuming -> {
-      system.log("shard " <> int.to_string(state.shard) <> " is held here")
-      actor.continue(State(..state, consuming: True))
+    Consuming ->
+      case state.releasing {
+        True -> actor.continue(state)
+        False -> {
+          let token =
+            ownership.confirm(
+              state.shard,
+              state.parent,
+              process.self(),
+              None,
+              state.since,
+            )
+          metrics.transition("consuming", state.shard, 0)
+          system.log("shard " <> int.to_string(state.shard) <> " is held here")
+          actor.continue(
+            State(
+              ..state,
+              consuming: option.is_some(token),
+              token: token,
+              listener: None,
+            ),
+          )
+        }
+      }
+
+    ConsumingFrom(listener) ->
+      case state.releasing || !process.is_alive(listener) {
+        True -> actor.continue(state)
+        False -> {
+          let token =
+            ownership.confirm(
+              state.shard,
+              state.parent,
+              process.self(),
+              Some(listener),
+              state.since,
+            )
+          case token {
+            Some(_) -> {
+              metrics.transition("consuming", state.shard, 0)
+              system.log(
+                "shard " <> int.to_string(state.shard) <> " is held here",
+              )
+              actor.continue(
+                State(
+                  ..state,
+                  consuming: True,
+                  token: token,
+                  listener: Some(listener),
+                ),
+              )
+            }
+            None -> actor.continue(state)
+          }
+        }
+      }
+
+    ConsumingLost(listener) -> {
+      ownership.revoke_listener(state.shard, listener)
+      case state.listener == Some(listener) {
+        True -> {
+          revoke_state_token(state)
+          actor.continue(
+            State(..state, consuming: False, token: None, listener: None),
+          )
+        }
+        False -> actor.continue(state)
+      }
     }
 
     IsHeld(done) -> {
@@ -875,7 +1125,7 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
       delivery,
       done,
     ) -> {
-      let #(settled, state) =
+      let #(settled, next) =
         cancelled(
           state,
           account_id,
@@ -888,16 +1138,16 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
       // After the member it names, and after the note of it when it named
       // nothing held: acked, the cancel is gone from the broker, and what it
       // did has to have been done.
-      state.hooks.settle(delivery)
+      next.hooks.settle(delivery)
       process.send(done, settled)
-      actor.continue(state)
+      sync_held_gauge(state, next)
     }
 
     CallerDeparting(caller, reason) ->
-      actor.continue(departing(state, caller, reason))
+      sync_held_gauge(state, departing(state, caller, reason))
 
     CallerLeft(caller, reason) ->
-      actor.continue(caller_left(state, caller, reason))
+      sync_held_gauge(state, caller_left(state, caller, reason))
 
     Settle(account_id, call_id, delivery) -> {
       // Only the delivery the dispatcher was handed. The call may since
@@ -911,7 +1161,7 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
         }
         _other_or_none -> state.holding
       }
-      actor.continue(State(..state, holding: holding))
+      sync_held_gauge(state, State(..state, holding: holding))
     }
 
     // Only from the account's dispatcher of the moment: one stopped and
@@ -960,7 +1210,7 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
         False -> Nil
       }
       process.send(done, settled)
-      actor.continue(State(..state, holding: holding))
+      sync_held_gauge(state, State(..state, holding: holding))
     }
 
     Report(done) -> {
@@ -970,50 +1220,26 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
           Some(Held(
             shard: state.shard,
             queue: shards.member_queue(state.shard),
-            call_ids: list.map(state.holding, fn(entry) { entry.key.1 }),
+            call_ids: held_ledger.call_ids(state.holding),
           ))
       })
       actor.continue(state)
     }
 
-    // Already going.
-    GiveUp(done) if state.releasing -> {
-      process.send(done, True)
-      actor.continue(state)
-    }
+    GiveUp(done) -> perform_give_up(state, done)
 
-    GiveUp(done) -> {
-      // Nobody is rung from here any more once the dispatchers are stopped;
-      // then the callers' actors finish what the next holder could not see.
-      // Everything this shard is holding goes back to the broker when the
-      // member listener's channel closes with the supervisor. The shard
-      // ends its tree itself rather than leave it to whoever asked, who may
-      // have stopped waiting for this answer: a tree that has stopped every
-      // dispatcher it had must not be left running for a caller arriving in
-      // between to start them again.
-      let state = stop_dispatchers(state)
-      case calls.quiesce(state.shard, quiesce_ms) {
-        0 -> Nil
-        unsteady ->
-          system.log(
-            "shard "
-            <> int.to_string(state.shard)
-            <> " handed over with "
-            <> int.to_string(unsteady)
-            <> " call(s) not steady after "
-            <> int.to_string(quiesce_ms)
-            <> " ms",
-          )
+    GiveUpTree(expected, done) ->
+      case state.parent == expected {
+        True -> perform_give_up(state, done)
+        False -> {
+          process.send(done, False)
+          actor.continue(state)
+        }
       }
-      process.send(done, True)
-      system.log(
-        "shard " <> int.to_string(state.shard) <> " given up: releasing",
-      )
-      end_tree(state.shard, state.parent)
-      actor.continue(State(..state, releasing: True))
-    }
 
     Exited(pid, _reason) if pid == state.parent -> {
+      revoke_state_token(state)
+      drop_held_gauge(state)
       // The supervisor is shutting this actor down: this node is letting
       // the shard go, or the listener beside it went and both are being
       // started again.
@@ -1036,14 +1262,71 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
         // Nothing else is linked here, and a process linked here that
         // crashed is nothing this actor knows what to do about: it ends
         // with it, and the tree starts again.
-        None, _crashed ->
+        None, _crashed -> {
+          revoke_state_token(state)
+          drop_held_gauge(state)
           actor.stop_abnormal(
             "a process linked to shard "
             <> int.to_string(state.shard)
             <> " that is none of its dispatchers crashed: "
             <> string.inspect(reason),
           )
+        }
       }
+  }
+}
+
+fn perform_give_up(
+  state: State,
+  done: Subject(Bool),
+) -> actor.Next(State, Message) {
+  case state.releasing {
+    // Already going.
+    True -> {
+      process.send(done, True)
+      actor.continue(state)
+    }
+    False -> {
+      // Planned handover:
+      // 1. Mark handing over so status/pickup lookups immediately fail silent,
+      //    while keeping the captured generation valid through bounded
+      //    quiescence and publisher barriers.
+      case state.token {
+        Some(token) -> ownership.begin_handover(token)
+        None -> ownership.revoke_tree(state.shard, state.parent)
+      }
+      // 2. Stop dispatchers first so no new offers can start from this node.
+      let state = stop_dispatchers(state)
+      // 3. Let bounded call quiescence and ordered publisher barriers finish.
+      case calls.quiesce_result(state.shard, quiesce_ms) {
+        Ok(0) -> Nil
+        Ok(unsteady) ->
+          system.log(
+            "shard "
+            <> int.to_string(state.shard)
+            <> " handed over with "
+            <> int.to_string(unsteady)
+            <> " call(s) not steady after "
+            <> int.to_string(quiesce_ms)
+            <> " ms",
+          )
+        Error(reason) ->
+          system.log_error(
+            "shard "
+            <> int.to_string(state.shard)
+            <> " quiescence discovery failed: "
+            <> reason,
+          )
+      }
+      // 4. Revoke the matching generation before releasing the tree/consumer.
+      revoke_state_token(state)
+      process.send(done, True)
+      system.log(
+        "shard " <> int.to_string(state.shard) <> " given up: releasing",
+      )
+      end_tree(state.shard, state.parent)
+      actor.continue(State(..state, releasing: True, token: None))
+    }
   }
 }
 
@@ -1328,15 +1611,7 @@ fn departing(
         <> records.reason_to_string(reason)
         <> ": held until it is handed back",
       )
-      State(
-        ..state,
-        holding: list.map(state.holding, fn(entry) {
-          case entry.key == key {
-            True -> Entry(..entry, member: None)
-            False -> entry
-          }
-        }),
-      )
+      State(..state, holding: held_ledger.clear_member(state.holding, key))
     }
     _other_or_none -> state
   }
@@ -1429,19 +1704,20 @@ fn again(
 /// dispatch, and hold their delivery.
 fn hold(state: State, caller: types.Member, key: Key, dispatch: Bool) -> State {
   let state =
-    State(..state, holding: [
-      Entry(
-        key: key,
-        delivery: caller.delivery,
-        queue_id: caller.queue_id,
-        joined_at: caller.joined,
-        member: case dispatch {
+    State(
+      ..state,
+      holding: held_ledger.put(
+        state.holding,
+        key,
+        caller.delivery,
+        caller.queue_id,
+        caller.joined,
+        case dispatch {
           True -> Some(caller)
           False -> None
         },
       ),
-      ..state.holding
-    ])
+    )
   case dispatch {
     True -> hand_over(state, caller)
     False -> state
@@ -1450,7 +1726,7 @@ fn hold(state: State, caller: types.Member, key: Key, dispatch: Bool) -> State {
 
 /// Settle the delivery held for an account's call, if there is one, and say
 /// whether there was. The whole of settlement: once, here, whoever asked.
-fn drop(state: State, key: Key) -> #(Bool, List(Entry)) {
+fn drop(state: State, key: Key) -> #(Bool, Ledger) {
   case find(state.holding, key) {
     Error(_) -> #(False, state.holding)
     Ok(held) -> {
@@ -1460,13 +1736,13 @@ fn drop(state: State, key: Key) -> #(Bool, List(Entry)) {
   }
 }
 
-fn find(holding: List(Entry), key: Key) -> Result(Entry, Nil) {
-  list.find(holding, fn(entry) { entry.key == key })
+fn find(holding: Ledger, key: Key) -> Result(Entry, Nil) {
+  held_ledger.find(holding, key)
 }
 
 /// Stop holding an account's call without settling it.
-fn forget(holding: List(Entry), key: Key) -> List(Entry) {
-  list.filter(holding, fn(entry) { entry.key != key })
+fn forget(holding: Ledger, key: Key) -> Ledger {
+  held_ledger.forget(holding, key)
 }
 
 /// An account's dispatcher ended without being asked to: it crashed, or
@@ -1523,7 +1799,9 @@ fn ended(
       ends: dict.insert(state.ends, account_id, ends),
     )
   case list.length(ends) > storm_limit {
-    True ->
+    True -> {
+      revoke_state_token(state)
+      drop_held_gauge(state)
       actor.stop_abnormal(
         "the dispatcher for account "
         <> account_id
@@ -1537,14 +1815,15 @@ fn ended(
         <> string.inspect(reason)
         <> ": restarting the shard",
       )
+    }
     False -> {
-      let state = case reason {
+      let next = case reason {
         process.Normal -> state
         _crashed -> blame(state, account_id, digesting, now, reason)
       }
-      let state = case dispatchable(state, account_id) {
-        [] -> state
-        _held -> start_for(state, account_id)
+      let next = case dispatchable(next, account_id) {
+        [] -> next
+        _held -> start_for(next, account_id)
       }
       case reason {
         process.Normal -> Nil
@@ -1553,7 +1832,7 @@ fn ended(
             "the dispatcher for account "
             <> account_id
             <> " on shard "
-            <> int.to_string(state.shard)
+            <> int.to_string(next.shard)
             <> " crashed ("
             <> int.to_string(list.length(ends))
             <> " in the last "
@@ -1565,11 +1844,11 @@ fn ended(
               None -> " with no caller being taken in"
             }
             <> "; started again with "
-            <> int.to_string(list.length(dispatchable(state, account_id)))
+            <> int.to_string(list.length(dispatchable(next, account_id)))
             <> " caller(s)",
           )
       }
-      actor.continue(state)
+      sync_held_gauge(state, next)
     }
   }
 }
@@ -1808,13 +2087,7 @@ fn start_for(state: State, account_id: String) -> State {
 
 /// Every caller of an account held for dispatching, oldest first.
 fn dispatchable(state: State, account_id: String) -> List(types.Member) {
-  list.reverse(state.holding)
-  |> list.filter_map(fn(entry) {
-    case entry.key.0 == account_id, entry.member {
-      True, Some(member) -> Ok(member)
-      _, _ -> Error(Nil)
-    }
-  })
+  held_ledger.dispatchable(state.holding, account_id)
 }
 
 /// Hand one caller over. The dispatcher says here when it starts on them
@@ -1907,7 +2180,7 @@ pub fn member_listener(shard: Int, to: Subject(Message)) -> listener.Listener {
       // node's from here, and not before.
       listener.Consuming(True) -> {
         consumer_held()
-        process.send(to, Consuming)
+        process.send(to, ConsumingFrom(process.self()))
       }
       // The channel went, the broker cancelled the consumer, or it refused
       // it because another node holds it. Every delivery the actor is
@@ -1916,6 +2189,11 @@ pub fn member_listener(shard: Int, to: Subject(Message)) -> listener.Listener {
       // under the actor and consume again as if nothing had happened;
       // instead this ends, and the tree with it (`start_tree`).
       listener.Consuming(False) -> {
+        // Unexpected loss: revoke confirmed ownership immediately before
+        // stopping so lookups fail silent and in-flight work sees revocation
+        // even if the shard actor is blocked.
+        ownership.revoke_listener(shard, process.self())
+        process.send(to, ConsumingLost(process.self()))
         system.log(
           "member queue "
           <> shards.member_queue(shard)
@@ -1930,7 +2208,11 @@ pub fn member_listener(shard: Int, to: Subject(Message)) -> listener.Listener {
         // knew where they stood: a new caller kept from the agents who
         // were free for them.
         case consumer_was_held() {
-          True -> consumer_lost()
+          True -> {
+            metrics.inc(metrics.shard_consumer_lost)
+            metrics.transition("consumer_lost", shard, 0)
+            consumer_lost()
+          }
           False -> Nil
         }
         stop_normally()
@@ -2072,8 +2354,22 @@ fn records_reason(reason: String) -> types.CancelReason {
 
 /// End this process with reason `shutdown`, from inside the callback it is
 /// running in: what the supervisor is waiting for.
+fn revoke_state_token(state: State) -> Nil {
+  case state.token {
+    Some(token) -> {
+      ownership.revoke(token)
+      publishers.retire_node_token(token)
+    }
+    None -> Nil
+  }
+  ownership.revoke_tree(state.shard, state.parent)
+}
+
 @external(erlang, "callcenter_ffi", "stop_shutdown")
 fn stop_shutdown() -> Nil
+
+@external(erlang, "callcenter_ffi", "shard_is_consuming")
+fn shard_is_consuming(shard: Int) -> Bool
 
 @external(erlang, "callcenter_ffi", "monotonic_ms")
 fn monotonic_ms() -> Int

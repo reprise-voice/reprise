@@ -5,6 +5,7 @@ import callcenter/call/core
 import callcenter/dispatcher
 import callcenter/dispatcher/arrival
 import callcenter/dispatcher/offers
+import callcenter/records
 import callcenter/status_query
 import callcenter/types.{
   Answered, Busy, CallerHangup, Completed, Ended, ExitKey, Failed, Hangup,
@@ -881,6 +882,18 @@ pub fn an_offer_that_crashes_after_an_answer_is_ended_test() {
   cluster.tick(c)
   cluster.arrive(c, "call-two", "support", 0, 71)
   assert cluster.ringing(c, "call-two") != []
+}
+
+pub fn a_killed_actor_is_left_for_takeover_only_during_node_shutdown_test() {
+  let stopping = fn() {
+    #(atom.create("stopping"), to_dynamic(atom.create("started")))
+  }
+  let live = fn() {
+    #(atom.create("started"), to_dynamic(atom.create("stopping")))
+  }
+  assert dispatcher.shut_down(process.Killed, stopping)
+  assert !dispatcher.shut_down(process.Killed, live)
+  assert !dispatcher.shut_down(process.Normal, stopping)
 }
 
 /// An actor its supervisor shut down went with its shard's calls, which end
@@ -2260,7 +2273,7 @@ pub fn a_ring_found_holds_its_agent_test() {
   cluster.presents(
     c,
     "call-one",
-    types.PresentRinging(["ann"], cluster.start_of_time + 25, False),
+    types.PresentRinging(["ann"], cluster.start_of_time + 25, False, None),
   )
   cluster.redelivered(c, "call-one", "support", 0, 0)
 
@@ -2280,7 +2293,7 @@ pub fn a_ring_found_ends_as_any_ring_test() {
   cluster.presents(
     c,
     "call-one",
-    types.PresentRinging(["ann"], cluster.start_of_time + 25, False),
+    types.PresentRinging(["ann"], cluster.start_of_time + 25, False, None),
   )
   cluster.redelivered(c, "call-one", "support", 0, 0)
   cluster.present_reply(c, "call-one", OfferNoAnswer(["ann"]))
@@ -2296,7 +2309,7 @@ pub fn a_caller_found_ringing_who_hangs_up_test() {
   cluster.presents(
     c,
     "call-one",
-    types.PresentRinging(["ann"], cluster.start_of_time + 25, False),
+    types.PresentRinging(["ann"], cluster.start_of_time + 25, False, None),
   )
   cluster.redelivered(c, "call-one", "support", 0, 0)
   assert cluster.cancel(c, "call-one", Hangup)
@@ -2351,7 +2364,7 @@ pub fn a_word_about_a_caller_already_known_test() {
   cluster.presents(
     c,
     "call-one",
-    types.PresentRinging(["bob"], cluster.start_of_time + 25, False),
+    types.PresentRinging(["bob"], cluster.start_of_time + 25, False, None),
   )
   cluster.redelivered(c, "call-one", "support", 0, 0)
 
@@ -3247,3 +3260,30 @@ pub fn a_waiting_callers_lost_actor_is_replaced_test() {
 
 @external(erlang, "gleam_stdlib", "identity")
 fn to_dynamic(value: a) -> Dynamic
+
+pub fn full_status_reads_ready_agent_once_for_detail_and_count_test() {
+  let reads = process.new_subject()
+  let c =
+    cluster.new_with(
+      [#("support", queue("longest_idle", [#("ann", 1, 1)]))],
+      [#("ann", user([]))],
+      fn(kz) {
+        kazoo.Kazoo(
+          ..kz,
+          datamgr: kazoo.Datamgr(..kz.datamgr, open_cache_doc: fn(db, id) {
+            case id == records.agent_document_id("ann") {
+              True -> process.send(reads, Nil)
+              False -> Nil
+            }
+            kz.datamgr.open_cache_doc(db, id)
+          }),
+        )
+      },
+    )
+  cluster.agent_is(c, "ann", "available")
+  let assert [entry] = cluster.status(c, Some("support"))
+  assert doc.get_int(entry, ["Agents-Available"]) == Ok(1)
+  let assert Ok([_]) = doc.get_list(entry, ["Agents"])
+  assert process.receive(reads, 0) == Ok(Nil)
+  assert process.receive(reads, 0) == Error(Nil)
+}

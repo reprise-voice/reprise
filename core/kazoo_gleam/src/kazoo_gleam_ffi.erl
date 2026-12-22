@@ -20,6 +20,8 @@
 -export([mark_kazoo_app/2
         ,classify_db/1
         ,config_get_integer/3
+        ,config_get_bool/3
+        ,parse_config_bool/2
         ,config_get_string/3
         ,config_get_json/2
         ,config_set_default/3
@@ -138,6 +140,29 @@ config_get_integer(Category, Key, Default) ->
             end;
         {'error', _Reason} -> Default
     end.
+
+%% @doc `system_config/<Category>.<Key>' as a boolean, or `Default' when
+%% missing or malformed. Read with `kapps_config:get/2' so absent keys are
+%% never written back into the document.
+-spec config_get_bool(binary(), binary(), boolean()) -> boolean().
+config_get_bool(Category, Key, Default) ->
+    case kapps_config_loaded() of
+        'false' -> Default;
+        'true' ->
+            try kapps_config:get(Category, Key) of
+                'undefined' -> Default;
+                Value -> parse_config_bool(Value, Default)
+            catch
+                _E:_R -> Default
+            end
+    end.
+
+-spec parse_config_bool(term(), boolean()) -> boolean().
+parse_config_bool('true', _Default) -> 'true';
+parse_config_bool('false', _Default) -> 'false';
+parse_config_bool(<<"true">>, _Default) -> 'true';
+parse_config_bool(<<"false">>, _Default) -> 'false';
+parse_config_bool(_Other, Default) -> Default.
 
 %% @doc The name of the Erlang node serving the request.
 -spec node_name() -> binary().

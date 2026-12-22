@@ -60,10 +60,12 @@
 import callcenter/activity
 import callcenter/ask
 import callcenter/breaks
+import callcenter/call/snapshots
 import callcenter/closed
 import callcenter/dispatcher
 import callcenter/dnd
 import callcenter/member
+import callcenter/metrics
 import callcenter/records
 import callcenter/shard
 import callcenter/shards
@@ -417,6 +419,7 @@ fn ask_about_everybody(state: State) -> Nil {
         let _ =
           process.spawn_unlinked(fn() {
             list.each(call_ids, fn(call_id) {
+              metrics.inc(metrics.reconcile_channel_queries)
               case
                 whereabouts(events.channel_status(system.category, call_id))
               {
@@ -531,37 +534,51 @@ fn scan(
       }
       let pid =
         process.spawn_unlinked(fn() {
-          let account_ids = case cached {
-            Some(account_ids) -> account_ids
-            None -> {
-              let listed = case kz.cluster.account_ids() {
-                Ok(account_ids) -> account_ids
-                Error(_unreachable) -> []
-              }
-              process.send(self, Listed(listed, modb.now()))
-              listed
-            }
+          metrics.inc(metrics.reconcile_scans)
+          case cached {
+            Some(_) -> metrics.inc(metrics.reconcile_warm_scans)
+            None -> metrics.inc(metrics.reconcile_cold_scans)
           }
-          let accounts =
-            accounts_of(account_ids, shards_scanned, count)
-            |> list.filter(fn(account_id) {
-              with_queues(kz, self, queued, account_id)
-            })
-          announce(accounts, shards_scanned, backstop)
-          list.each(accounts, fn(account_id) {
-            // The breaks of an account nobody dispatches have no sweep of
-            // their own: this is where they end when the node that started
-            // them is gone (`callcenter/breaks`).
-            let _ended = breaks.sweep(kz, account_id)
-            case read_open_calls(kz, account_id, at: None) {
-              // The datastore did not answer: nothing is known about this
-              // account's records, and nothing is forgotten either.
-              Error(Nil) -> Nil
-              Ok(calls) -> {
-                ask_about_open(self, account_id, calls)
-                process.send(self, Named(account_id, list.map(calls, passage)))
+          metrics.time(metrics.hist_reconcile_scan_us, fn() {
+            let account_ids = case cached {
+              Some(account_ids) -> account_ids
+              None -> {
+                let listed = case kz.cluster.account_ids() {
+                  Ok(account_ids) -> account_ids
+                  Error(_unreachable) -> []
+                }
+                process.send(self, Listed(listed, modb.now()))
+                listed
               }
             }
+            let accounts =
+              accounts_of(account_ids, shards_scanned, count)
+              |> list.filter(fn(account_id) {
+                with_queues(kz, self, queued, account_id)
+              })
+            metrics.inc_by(
+              metrics.reconcile_accounts_scanned,
+              list.length(accounts),
+            )
+            announce(accounts, shards_scanned, backstop)
+            list.each(accounts, fn(account_id) {
+              // The breaks of an account nobody dispatches have no sweep of
+              // their own: this is where they end when the node that started
+              // them is gone (`callcenter/breaks`).
+              let _ended = breaks.sweep(kz, account_id)
+              case read_open_calls(kz, account_id, at: None) {
+                // The datastore did not answer: nothing is known about this
+                // account's records, and nothing is forgotten either.
+                Error(Nil) -> Nil
+                Ok(calls) -> {
+                  ask_about_open(self, account_id, calls)
+                  process.send(
+                    self,
+                    Named(account_id, list.map(calls, passage)),
+                  )
+                }
+              }
+            })
           })
         })
       Some(pid)
@@ -611,40 +628,71 @@ pub fn has_queues(kz: Kazoo, account_id: String) -> Result(Bool, Nil) {
 /// The view `has_queues` reads: `cb_queues`' own listing.
 pub const queues_view = "queues/crossbar_listing"
 
-/// One account's open records, asked about at the switches: one question
-/// for the account's channels, and one more for each record that answer
-/// does not carry, before it is closed.
+/// One account's open records, asked about at the switches: shares the node's
+/// `call/snapshots` account channel cache when fresh (coalescing overlapping
+/// queries with call recovery), and always confirms any apparently absent call
+/// with its own direct per-call channel query before closing it.
 fn ask_about_open(
   self: Subject(Message),
   account_id: String,
   calls: List(OpenCall),
 ) -> Nil {
+  let decisions =
+    check_open_calls(
+      account_id,
+      calls,
+      fn(acct) {
+        snapshots.channels_or(acct, fn(id) {
+          events.query_account_channels(app: system.category, account_id: id)
+          |> option.from_result
+        })
+      },
+      fn(call_id) { events.channel_status(system.category, call_id) },
+      modb.now,
+    )
+  list.each(decisions, fn(decision) {
+    let #(call, ended) = decision
+    process.send(self, Unclosed(call, ended))
+  })
+}
+
+/// Evaluate one account's open records using `account_channels` (typically
+/// `call/snapshots` when fresh) and confirm any apparently absent call with
+/// `channel_status` before producing a close timestamp.
+///
+/// Preserves complete, partial (`complete: False`), and missing (`None`)
+/// responses: partial and missing responses never close an open call, and a
+/// call missing from a complete snapshot is always confirmed directly via
+/// `channel_status` before closing.
+pub fn check_open_calls(
+  account_id: String,
+  calls: List(OpenCall),
+  account_channels: fn(String) -> Option(events.Channels),
+  channel_status: fn(String) -> Result(List(events.Channel), amqp.Error),
+  now: fn() -> Int,
+) -> List(#(OpenCall, Option(Int))) {
   case calls {
-    [] -> Nil
+    [] -> []
     calls -> {
-      let channels =
-        events.query_account_channels(
-          app: system.category,
-          account_id: account_id,
-        )
-      list.each(calls, fn(call) {
-        case located(channels, call.call_id) {
-          Carried -> process.send(self, Unclosed(call, None))
+      metrics.inc(metrics.reconcile_account_queries)
+      let channels = account_channels(account_id)
+      list.filter_map(calls, fn(call) {
+        case located_snapshot(channels, call.call_id) {
+          Carried -> Ok(#(call, None))
           // Gone by the account's channels. The call's own status is asked
-          // before it is closed, as a second look: nobody counted to ask is
-          // already no answer (`events.account_channels`), and the call's
-          // own question is the one every switch answers about it.
-          Nowhere ->
-            case
-              whereabouts(events.channel_status(system.category, call.call_id))
-            {
-              Nowhere -> process.send(self, Unclosed(call, Some(modb.now())))
-              Carried -> process.send(self, Unclosed(call, None))
-              Unanswered -> Nil
+          // directly before closing as an independent confirmation (never
+          // closing purely from a cached snapshot).
+          Nowhere -> {
+            metrics.inc(metrics.reconcile_channel_queries)
+            case whereabouts(channel_status(call.call_id)) {
+              Nowhere -> Ok(#(call, Some(now())))
+              Carried -> Ok(#(call, None))
+              Unanswered -> Error(Nil)
             }
+          }
           // Not every switch answered, and none that did carries the call:
           // nothing is known. The backstop asks again.
-          Unanswered -> Nil
+          Unanswered -> Error(Nil)
         }
       })
     }
@@ -662,9 +710,18 @@ pub fn located(
   answer: Result(events.Channels, amqp.Error),
   call_id: String,
 ) -> Whereabouts {
+  located_snapshot(option.from_result(answer), call_id)
+}
+
+/// Same as `located`, operating on `Option(events.Channels)` as returned by
+/// `call/snapshots`.
+pub fn located_snapshot(
+  answer: Option(events.Channels),
+  call_id: String,
+) -> Whereabouts {
   case answer {
-    Error(_unanswered) -> Unanswered
-    Ok(events.Channels(channels, complete)) ->
+    None -> Unanswered
+    Some(events.Channels(channels, complete)) ->
       case
         list.any(channels, fn(channel) { channel.call_id == call_id }),
         complete

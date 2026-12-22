@@ -62,10 +62,14 @@ pub fn new() -> State {
     stats: dict.new(),
     lamps: presence.lamps(),
     ticking: False,
+    request_pass: fn() { Nil },
+    pass_pending: False,
     listening: None,
     activities: state.Read(dict.new()),
     sync: state.Synced,
     watch_activity: fn() { Nil },
+    gauges: state.empty_gauges(),
+    eligible_us: dict.new(),
   )
 }
 
@@ -107,6 +111,8 @@ pub fn offer(call_id: String, agents: List(String)) -> Offer {
     pid: None,
     rung: True,
     called_off: False,
+    leg_prefix: None,
+    logins: dict.new(),
   )
 }
 

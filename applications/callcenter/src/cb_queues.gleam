@@ -35,6 +35,7 @@ import kazoo/crossbar.{type Context}
 import kazoo/doc.{type Value}
 import kazoo/kazoo.{type Kazoo}
 
+import callcenter/metrics
 import callcenter/permission
 import callcenter/status_query
 import callcenter/supervisor_actions
@@ -113,7 +114,10 @@ fn validate_read(context: Context, tokens: List(String)) -> Context {
     [] ->
       summarised(crossbar.load_view(context, view: listing, options: paging()))
     [queue_id] -> load(context, queue_id)
-    [queue_id, "status"] -> status(context, queue_id)
+    [queue_id, "status"] ->
+      metrics.time(metrics.hist_queue_status_us, fn() {
+        status(context, queue_id)
+      })
     _ -> crossbar.add_system_error(context, "invalid_method")
   }
 }
@@ -313,12 +317,21 @@ fn status(context: Context, queue_id: String) -> Context {
     False, _ -> loaded
     _, None -> crossbar.add_system_error(loaded, "bad_identifier")
     True, Some(account_id) ->
-      case status_query.ask(account_id, Some(queue_id)) {
-        Error(amqp.Unavailable) ->
+      case
+        metrics.time(metrics.hist_queue_status_rpc_us, fn() {
+          status_query.ask(account_id, Some(queue_id))
+        })
+      {
+        Error(amqp.Unavailable) -> {
+          metrics.inc(metrics.queue_status_no_reply)
           crossbar.add_system_error(loaded, "datastore_unreachable")
-        // Nobody answered in time, and nobody answering is also the answer
-        // for an account no node is dispatching: an empty queue.
-        Error(_) -> crossbar.respond(loaded, status_query.empty(queue_id))
+        }
+        // Preserve the empty fallback on timeout but distinguish it from
+        // a holder answering with no active dispatcher in the metrics.
+        Error(_) | Ok([]) -> {
+          metrics.inc(metrics.queue_status_no_reply)
+          crossbar.respond(loaded, status_query.empty(queue_id))
+        }
         Ok(answers) ->
           case status_query.queue(answers, queue_id) {
             None -> crossbar.respond(loaded, status_query.empty(queue_id))

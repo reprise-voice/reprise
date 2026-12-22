@@ -213,6 +213,27 @@ pub fn declare_described(described: Listener) -> Result(#(Int, Int), String) {
 @external(erlang, "callcenter_ffi", "declare_queue")
 fn declare_queue(spec: Dynamic) -> Result(#(Int, Int), String)
 
+/// Passively inspect one queue on the broker without creating it.
+///
+/// `Ok(Some(#(waiting, consumers)))` when the queue exists, `Ok(None)` when
+/// the broker confirmed it is absent (`404 NOT_FOUND`, reopening the calling
+/// process's channel for subsequent probes), and `Error(reason)` on a timeout
+/// or transport error so a transient failure never looks like a missing peer.
+pub fn probe_passive(queue: String) -> Result(Option(#(Int, Int)), String) {
+  passive_declare_queue(queue)
+}
+
+/// Whether a broker refusal text is `404 NOT_FOUND`.
+pub fn is_not_found(text: String) -> Bool {
+  is_not_found_ffi(text)
+}
+
+@external(erlang, "callcenter_ffi", "passive_declare_queue")
+fn passive_declare_queue(queue: String) -> Result(Option(#(Int, Int)), String)
+
+@external(erlang, "callcenter_ffi", "is_not_found")
+fn is_not_found_ffi(text: String) -> Bool
+
 // --- The cluster's count ----------------------------------------------------
 
 /// The queue that carries the cluster's shard count.

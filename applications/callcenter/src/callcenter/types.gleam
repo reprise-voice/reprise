@@ -175,8 +175,14 @@ pub type Presence {
   /// Waiting, nobody being rung.
   PresentWaiting
   /// Phones ringing for them until the Gregorian second `ceiling`: a
-  /// supervisor's when `pickup`.
-  PresentRinging(agents: List(String), ceiling: Int, pickup: Bool)
+  /// supervisor's when `pickup`. `leg_prefix` carries the original offer's
+  /// leg prefix from `offered_to` / switch channels across recovery.
+  PresentRinging(
+    agents: List(String),
+    ceiling: Int,
+    pickup: Bool,
+    leg_prefix: Option(String),
+  )
   /// Through to `agent_id` on `leg` since `answered_at`: a supervisor who
   /// picked them up when `pickup`.
   PresentConnected(
@@ -238,6 +244,11 @@ pub type OfferRequest {
     /// owns: a supervisor's pickup rings the phones the supervisor named,
     /// marked with the one id in `agents`. `None` for an agent's offer.
     devices: Option(List(String)),
+    /// Monotonic millisecond cutoff past which this offer must not originate
+    /// (used by supervisor pickups to enforce the requester's deadline end to
+    /// end through registry lookup, endpoint build and publisher send). `None`
+    /// for ordinary agent offers.
+    deadline_ms: Option(Int),
   )
 }
 

@@ -48,6 +48,9 @@ pub fn account_ids() -> Result(List(String), String)
 @external(erlang, "kazoo_gleam_ffi", "config_get_integer")
 pub fn config_get_integer(category: String, key: String, default: Int) -> Int
 
+@external(erlang, "kazoo_gleam_ffi", "config_get_bool")
+pub fn config_get_bool(category: String, key: String, default: Bool) -> Bool
+
 @external(erlang, "kazoo_gleam_ffi", "config_get_string")
 pub fn config_get_string(
   category: String,

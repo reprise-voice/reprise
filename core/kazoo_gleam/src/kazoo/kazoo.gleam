@@ -154,6 +154,7 @@ pub type Datamgr {
 pub type Config {
   Config(
     get_int: fn(String, Int) -> Int,
+    get_bool: fn(String, Bool) -> Bool,
     get_string: fn(String, String) -> String,
     /// The same read against another category, for the handful of values
     /// Crossbar owns (`crossbar.devices.check_sync_event`).
@@ -243,6 +244,7 @@ pub fn live(app: String) -> Kazoo {
     ),
     config: Config(
       get_int: fn(key, default) { ffi.config_get_integer(app, key, default) },
+      get_bool: fn(key, default) { ffi.config_get_bool(app, key, default) },
       get_string: fn(key, default) { ffi.config_get_string(app, key, default) },
       get_string_in: ffi.config_get_string,
       get_json: fn(key) { ffi.config_get_json(app, key) |> decoded },

@@ -3,12 +3,21 @@
 //// clock and a fake offer.
 
 import callcenter/activity
+import callcenter/call/actor as call_actor
+import callcenter/call/calls
+import callcenter/call/core as call_core
+import callcenter/call/originate
+import callcenter/call/publishers
+import callcenter/call/recovery
 import callcenter/dispatcher
 import callcenter/dispatcher/pickup.{
   type Answer, BeingOffered, NotWaiting, Request, Ringing, SupervisorBusy,
   TooLate,
 }
+import callcenter/ownership
 import callcenter/pickup as wire
+import callcenter/records
+import callcenter/shard
 import callcenter/types.{
   Answered, Busy, Completed, Ended, ExitKey, Failed, Hangup, OfferNoAnswer,
   OfferRinging, Rejected, WrappingUp,
@@ -16,6 +25,7 @@ import callcenter/types.{
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
+import gleam/erlang/reference
 import gleam/list
 import gleam/option.{None, Some}
 import kazoo/doc
@@ -557,6 +567,7 @@ pub fn a_redelivered_caller_a_supervisor_is_ringing_for_test() {
       ["bob"],
       cluster.start_of_time + pickup.ring_timeout_s,
       True,
+      None,
     ),
   )
   cluster.redelivered(c, "call-one", "support", 0, 0)
@@ -836,6 +847,340 @@ pub fn the_pickup_queue_drops_what_nobody_waits_for_test() {
   let assert Ok(queue) = dict.get(spec, "queue")
   assert decode.run(queue, decode.at(["ttl"], decode.int))
     == Ok(wire.timeout_ms)
+}
+
+/// Delaying the shard ownership/dispatcher lookup past the pickup deadline
+/// returns `TooLate` and originates zero supervisor legs.
+pub fn delayed_lookup_past_pickup_deadline_rings_nothing_test() {
+  let c = quiet_queue()
+  cluster.arrive(c, "call-one", "support", 0, 0)
+  let request =
+    Request(
+      queue_id: "support",
+      call_id: "call-one",
+      supervisor_id: supervisor,
+      target_type: "user",
+      target_id: supervisor,
+      device_ids: [desk],
+    )
+
+  // Non-holder says nothing; quiet holder says NotWaiting; timed-out shard says TooLate.
+  let future = monotonic_ms() + 1000
+  assert wire.decide_with(
+      fn(_) { shard.NotHeld },
+      request,
+      future,
+      monotonic_ms,
+    )
+    == None
+  assert wire.decide_with(
+      fn(_) { shard.NotDispatched },
+      request,
+      future,
+      monotonic_ms,
+    )
+    == Some(NotWaiting)
+  assert wire.decide_with(
+      fn(_) { shard.TimedOut },
+      request,
+      future,
+      monotonic_ms,
+    )
+    == Some(TooLate)
+
+  // Lookup starts with 320 ms total budget (70 ms above reply_margin_ms=250),
+  // sleeps 100 ms so the remaining budget drops below reply_margin_ms, then
+  // returns the live dispatcher: no offer may be started.
+  let cutoff = monotonic_ms() + 320
+  let answer =
+    wire.decide_with(
+      fn(timeout_ms) {
+        assert timeout_ms > 0
+        assert timeout_ms <= 70
+        process.sleep(100)
+        shard.Found(c.dispatcher)
+      },
+      request,
+      cutoff,
+      monotonic_ms,
+    )
+  assert answer == Some(TooLate)
+  cluster.sync(c)
+  assert fake_offer.count(c.offers) == 0
+  assert cluster.ringing(c, "call-one") == []
+}
+
+/// Paused registry, paused endpoint build and paused publisher all honor the
+/// pickup cutoff with zero originates and zero stuck reservations.
+pub fn pickup_cutoff_enforced_across_registry_endpoints_and_publisher_test() {
+  // 1. Paused registry: calls.ring bounds its wait by deadline_ms and returns
+  //    Error("too_late") without blocking for 5s.
+  let owner = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let silent_registry: process.Subject(calls.Message) =
+        process.new_subject()
+      process.send(owner, silent_registry)
+      process.sleep_forever()
+    })
+  let assert Ok(silent_registry) = process.receive(owner, 1000)
+
+  let member = cluster.member("call-reg", "support", 0, cluster.start_of_time)
+  let reg_req =
+    types.OfferRequest(
+      member: member,
+      id: types.OfferId(call_id: "call-reg", serial: reference.new()),
+      agents: [supervisor],
+      settings: types.OfferSettings(
+        ring_timeout_s: 30,
+        cid_prefix: None,
+        record: False,
+        outbound_caller_id_name: None,
+        outbound_caller_id_number: None,
+        hold_media: None,
+      ),
+      reply_to: process.new_subject(),
+      devices: Some([desk]),
+      deadline_ms: Some(monotonic_ms() + 60),
+    )
+  let started = monotonic_ms()
+  assert calls.ring(silent_registry, reg_req) == Error("too_late")
+  assert monotonic_ms() - started < 500
+
+  // 2. Paused endpoint build: actor checks deadline after io.endpoints, sends
+  //    Failed("too_late") with zero originates and leaves the call waiting.
+  let originated = process.new_subject()
+  let ep_replies = process.new_subject()
+  let ep_io =
+    call_actor.Io(
+      now: fn() { cluster.start_of_time },
+      monotonic_ms: monotonic_ms,
+      queue: fn(_, _) { Ok(doc.object([])) },
+      endpoints: fn(req: types.OfferRequest, prefix) {
+        process.sleep(80)
+        req.agents
+        |> list.map(fn(a) {
+          doc.object([#("Invite-Format", doc.String("endpoint"))])
+          |> originate.decorate(a, req.settings)
+        })
+        |> originate.named_legs(prefix)
+      },
+      grace_s: 5,
+      bind: fn(_) { Nil },
+      channels: fn(_) { None },
+      record: fn(_) { recovery.nothing().record },
+      audit: fn(_) { [] },
+      address: fn() { Some("pid://<0.1.0>/replies") },
+      perform: fn(_ctx, eff) {
+        case eff {
+          call_core.Originate(..) -> process.send(originated, Nil)
+          _ -> Nil
+        }
+      },
+      once_sent: fn(_, _, then) { then(publishers.Delivered) },
+      fresh: fn(_) { True },
+      capture_token: ownership.Unbound,
+    )
+  let assert Ok(ep_started) =
+    call_actor.start(ep_io, cluster.account_id, "call-ep", 0)
+  let ep_member =
+    cluster.member("call-ep", "support", 0, cluster.start_of_time)
+    |> cluster.with_control_queue("callctl-1")
+  process.send(ep_started.data, call_actor.Join(ep_member, False, ep_replies))
+  let ep_offer_id = types.OfferId(call_id: "call-ep", serial: reference.new())
+  let ep_req =
+    types.OfferRequest(
+      ..reg_req,
+      member: ep_member,
+      id: ep_offer_id,
+      reply_to: ep_replies,
+      deadline_ms: Some(monotonic_ms() + 30),
+    )
+  process.send(ep_started.data, call_actor.Ring(ep_req))
+  assert process.receive(ep_replies, 1000)
+    == Ok(#(ep_offer_id, types.Failed("too_late")))
+  assert process.receive(originated, 50) == Error(Nil)
+
+  // 3. Paused publisher: perform's publisher closure sleeps past deadline_ms,
+  //    skips originate_legs, calls on_originate_expired -> actor resets
+  //    Offering -> Waiting and replies Failed("too_late"), zero originates.
+  let pub_replies = process.new_subject()
+  let pub_sent = process.new_subject()
+  let pub_shard =
+    call_actor.Shard(
+      left: fn(_, _) { Nil },
+      departing: fn(_, _) { Nil },
+      handed_back: fn(_) { Nil },
+    )
+  let pub_io =
+    call_actor.Io(
+      ..ep_io,
+      endpoints: fn(req: types.OfferRequest, prefix) {
+        req.agents
+        |> list.map(fn(a) {
+          doc.object([#("Invite-Format", doc.String("endpoint"))])
+          |> originate.decorate(a, req.settings)
+        })
+        |> originate.named_legs(prefix)
+      },
+      perform: fn(ctx, eff) {
+        let ctx =
+          call_actor.Context(
+            ..ctx,
+            publish_originate_bounded: fn(_payload, deadline, now_ms, fresh) {
+              case now_ms() > deadline {
+                True -> Error("too_late")
+                False ->
+                  case fresh() {
+                    False -> Error("stale")
+                    True -> Ok(Nil)
+                  }
+              }
+            },
+          )
+        call_actor.perform(ctx, eff, pub_shard, fn(run) {
+          let _ =
+            process.spawn_unlinked(fn() {
+              process.sleep(80)
+              let _ = run(fn() { True })
+              process.send(pub_sent, Nil)
+            })
+          Nil
+        })
+      },
+    )
+  let assert Ok(pub_started) =
+    call_actor.start(pub_io, cluster.account_id, "call-pub", 0)
+  let pub_member =
+    cluster.member("call-pub", "support", 0, cluster.start_of_time)
+    |> cluster.with_control_queue("callctl-1")
+  process.send(
+    pub_started.data,
+    call_actor.Join(pub_member, False, pub_replies),
+  )
+  let pub_offer_id = types.OfferId(call_id: "call-pub", serial: reference.new())
+  let pub_req =
+    types.OfferRequest(
+      ..reg_req,
+      member: pub_member,
+      id: pub_offer_id,
+      reply_to: pub_replies,
+      deadline_ms: Some(monotonic_ms() + 30),
+    )
+  process.send(pub_started.data, call_actor.Ring(pub_req))
+  // Must receive Failed("too_late"), never OfferRinging.
+  assert process.receive(pub_replies, 1000)
+    == Ok(#(pub_offer_id, types.Failed("too_late")))
+
+  // Verify the actor's Offering reservation cleared cleanly: a fresh pickup
+  // with plenty of deadline succeeds afterwards.
+  let fresh_id = types.OfferId(call_id: "call-pub", serial: reference.new())
+  let fresh_req =
+    types.OfferRequest(
+      ..pub_req,
+      id: fresh_id,
+      deadline_ms: Some(monotonic_ms() + 5000),
+    )
+  process.send(pub_started.data, call_actor.Ring(fresh_req))
+  assert process.receive(pub_replies, 1000)
+    == Ok(#(fresh_id, types.OfferRinging([supervisor])))
+
+  // Verify dispatcher clears its pickup reservation AND closes the recorded
+  // supervisor offer on Failed("too_late") (no open supervisor offer left in
+  // storage for same-second recovery, and zero missed-agent increments).
+  let c = quiet_queue()
+  cluster.writing_records(c, fn() {
+    cluster.arrive(c, "call-disp", "support", 0, 0)
+    let disp_answer = ask(c, "call-disp", "support", supervisor, later())
+    cluster.reply(c, "call-disp", types.Failed("too_late"))
+    assert process.receive(disp_answer, 1000) == Ok(TooLate)
+    assert cluster.ringing(c, "call-disp") == []
+    assert cluster.waiting(c) == ["call-disp"]
+    records.flush()
+    let disp_member =
+      cluster.member("call-disp", "support", 0, cluster.start_of_time)
+    let assert Ok(Some(passage)) = records.read(c.kz, disp_member)
+    assert passage.offer == None
+    assert !passage.picked_up
+  })
+}
+
+/// Rejected publish or channel loss during a bounded pickup originate never
+/// announces `OfferRinging`; it returns `Failed(reason)` and resets the actor
+/// to `Waiting` so a subsequent pickup can succeed.
+pub fn bounded_pickup_originate_channel_failure_never_announces_ringing_test() {
+  let replies = process.new_subject()
+  let pub_shard =
+    call_actor.Shard(
+      left: fn(_, _) { Nil },
+      departing: fn(_, _) { Nil },
+      handed_back: fn(_) { Nil },
+    )
+  let io =
+    call_actor.Io(
+      now: fn() { cluster.start_of_time },
+      monotonic_ms: monotonic_ms,
+      queue: fn(_, _) { Ok(doc.object([])) },
+      endpoints: fn(req: types.OfferRequest, prefix) {
+        req.agents
+        |> list.map(fn(a) {
+          doc.object([#("Invite-Format", doc.String("endpoint"))])
+          |> originate.decorate(a, req.settings)
+        })
+        |> originate.named_legs(prefix)
+      },
+      grace_s: 5,
+      bind: fn(_) { Nil },
+      channels: fn(_) { None },
+      record: fn(_) { recovery.nothing().record },
+      audit: fn(_) { [] },
+      address: fn() { Some("pid://<0.1.0>/replies") },
+      perform: fn(ctx, eff) {
+        let ctx =
+          call_actor.Context(
+            ..ctx,
+            publish_originate_bounded: fn(_payload, _deadline, _now_ms, _fresh) {
+              Error("channel_down")
+            },
+          )
+        call_actor.perform(ctx, eff, pub_shard, fn(run) {
+          let _ = run(fn() { True })
+          Nil
+        })
+      },
+      once_sent: fn(_, _, then) { then(publishers.Delivered) },
+      fresh: fn(_) { True },
+      capture_token: ownership.Unbound,
+    )
+  let assert Ok(started) =
+    call_actor.start(io, cluster.account_id, "call-ch-loss", 0)
+  let member =
+    cluster.member("call-ch-loss", "support", 0, cluster.start_of_time)
+    |> cluster.with_control_queue("callctl-1")
+  process.send(started.data, call_actor.Join(member, False, replies))
+  let offer_id = types.OfferId(call_id: "call-ch-loss", serial: reference.new())
+  let req =
+    types.OfferRequest(
+      member: member,
+      id: offer_id,
+      agents: [supervisor],
+      settings: types.OfferSettings(
+        ring_timeout_s: 30,
+        cid_prefix: None,
+        record: False,
+        outbound_caller_id_name: None,
+        outbound_caller_id_number: None,
+        hold_media: None,
+      ),
+      reply_to: replies,
+      devices: Some([desk]),
+      deadline_ms: Some(monotonic_ms() + 5000),
+    )
+  process.send(started.data, call_actor.Ring(req))
+  // Must receive Failed("channel_down"), NEVER OfferRinging.
+  assert process.receive(replies, 1000)
+    == Ok(#(offer_id, types.Failed("channel_down")))
+  assert process.receive(replies, 50) == Error(Nil)
 }
 
 // --- The fake broker -------------------------------------------------------

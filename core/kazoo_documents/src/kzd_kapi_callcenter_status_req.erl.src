@@ -7,6 +7,7 @@
 
 -export([new/0]).
 -export([account_id/1, account_id/2, set_account_id/2]).
+-export([detail/1, detail/2, set_detail/2]).
 -export([event_category/1, event_category/2, set_event_category/2]).
 -export([event_name/1, event_name/2, set_event_name/2]).
 -export([queue_id/1, queue_id/2, set_queue_id/2]).
@@ -34,6 +35,18 @@ account_id(Doc, Default) ->
 -spec set_account_id(doc(), binary()) -> doc().
 set_account_id(Doc, AccountId) ->
     kz_json:set_value([<<"Account_ID">>], AccountId, Doc).
+
+-spec detail(doc()) -> kz_term:api_binary().
+detail(Doc) ->
+    detail(Doc, 'undefined').
+
+-spec detail(doc(), Default) -> binary() | Default.
+detail(Doc, Default) ->
+    kz_json:get_binary_value([<<"Detail">>], Doc, Default).
+
+-spec set_detail(doc(), binary()) -> doc().
+set_detail(Doc, Detail) ->
+    kz_json:set_value([<<"Detail">>], Detail, Doc).
 
 -spec event_category(doc()) -> kz_term:api_binary().
 event_category(Doc) ->

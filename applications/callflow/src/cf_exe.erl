@@ -26,6 +26,7 @@
 -export([hard_stop/1]).
 -export([transfer/1]).
 -export([control_usurped/1]).
+-export([set_external_control/2]).
 -export([channel_destroyed/1, channel_destroyed/2]).
 -export([is_channel_destroyed/1]).
 -export([stop_on_destroy/1
@@ -59,6 +60,7 @@
 -export([init_cf_exe/2]).
 
 -ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
 -export([maybe_announce_call_is_being_recorded/1]).
 -endif.
 
@@ -66,6 +68,7 @@
 -include_lib("kazoo_stdlib/include/kazoo_json.hrl").
 -include_lib("kazoo_amqp/include/kz_api.hrl").
 
+-define(CALL_TIMEOUT, 5000).
 -define(MAX_BRANCH_COUNT, kapps_config:get_integer(?CF_CONFIG_CAT, <<"max_branch_count">>, 50)).
 
 -type callfow_status() :: 'init' | 'running' | 'not_running'.
@@ -89,6 +92,7 @@
                ,termination_handlers = [] :: termination_handlers()
                ,hard_stop = 'false' :: boolean()
                ,cause = 'undefined' :: kz_term:api_binary()
+               ,external_control :: kz_term:api_pid()
                }).
 -type state() :: #state{}.
 
@@ -122,15 +126,21 @@ set_call(Call) ->
     Srv = cf_exe_pid(Call),
     gen_server:cast(Srv, {'set_call', Call}).
 
+%% An action can wait for a handback while another process owns the channel.
+%% Scope the handoff to this action, never to a channel variable or a branch.
+-spec set_external_control(kapps_call:call(), boolean()) -> 'ok'.
+set_external_control(Call, Active) ->
+    gen_server:cast(cf_exe_pid(Call), {'external_control', self(), Active}).
+
 -spec update_call(kapps_call:call()) -> kapps_call:call().
 update_call(Call) ->
     Srv = cf_exe_pid(Call),
-    gen_server:call(Srv, {'set_call', Call}).
+    gen_server:call(Srv, {'set_call', Call}, ?CALL_TIMEOUT).
 
 -spec update_call(kapps_call:call(), list()) -> kapps_call:call().
 update_call(Call, Routines) ->
     Srv = cf_exe_pid(Call),
-    gen_server:call(Srv, {'update_call', Routines}).
+    gen_server:call(Srv, {'update_call', Routines}, ?CALL_TIMEOUT).
 
 -spec continue(kapps_call:call() | pid()) -> 'ok'.
 continue(Srv) -> continue(?DEFAULT_CHILD_KEY, Srv).
@@ -161,7 +171,7 @@ next(Srv) -> next(?DEFAULT_CHILD_KEY, Srv).
 
 -spec next(kz_term:ne_binary(), kapps_call:call() | pid()) -> kz_term:api_object().
 next(Key, Srv) when is_pid(Srv) ->
-    gen_server:call(Srv, {'next', Key});
+    gen_server:call(Srv, {'next', Key}, ?CALL_TIMEOUT);
 next(Key, Call) ->
     Srv = cf_exe_pid(Call),
     next(Key, Srv).
@@ -174,19 +184,19 @@ add_event_listener(Call, {_,_}=SpawnInfo) ->
 
 -spec add_call_binding(kapps_call:call() | pid(), kz_term:ne_binary()) -> 'ok'.
 add_call_binding(Srv, <<CallId/binary>>) when is_pid(Srv) ->
-    gen_server:call(Srv, {'add_call_binding', CallId});
+    gen_server:call(Srv, {'add_call_binding', CallId}, ?CALL_TIMEOUT);
 add_call_binding(Call, CallId) ->
     add_call_binding(cf_exe_pid(Call), CallId).
 
 -spec add_termination_handler(kapps_call:call() | pid(), termination_handler()) -> 'ok'.
 add_termination_handler(Srv, {_,_,_}=Handler) when is_pid(Srv) ->
-    gen_server:call(Srv, {'add_termination_handler', Handler});
+    gen_server:call(Srv, {'add_termination_handler', Handler}, ?CALL_TIMEOUT);
 add_termination_handler(Call, {_,_,_}=Handler) ->
     add_termination_handler(cf_exe_pid(Call), Handler).
 
 -spec remove_termination_handler(kapps_call:call() | pid(), termination_handler()) -> 'ok'.
 remove_termination_handler(Srv, {_,_,_}=Handler) when is_pid(Srv) ->
-    gen_server:call(Srv, {'remove_termination_handler', Handler});
+    gen_server:call(Srv, {'remove_termination_handler', Handler}, ?CALL_TIMEOUT);
 remove_termination_handler(Call, {_,_,_}=Handler) ->
     remove_termination_handler(cf_exe_pid(Call), Handler).
 
@@ -256,7 +266,7 @@ callid_update(CallId, Call) ->
 
 -spec is_channel_destroyed(kapps_call:call() | pid()) -> boolean().
 is_channel_destroyed(Srv) when is_pid(Srv) ->
-    gen_server:call(Srv, 'is_channel_destroyed');
+    gen_server:call(Srv, 'is_channel_destroyed', ?CALL_TIMEOUT);
 is_channel_destroyed(Call) ->
     Srv = cf_exe_pid(Call),
     is_channel_destroyed(Srv).
@@ -277,13 +287,13 @@ callid(_, Call) ->
 
 -spec queue_name(kapps_call:call() | pid()) -> kz_term:ne_binary().
 queue_name(Srv) when is_pid(Srv) ->
-    gen_server:call(Srv, 'queue_name');
+    gen_server:call(Srv, 'queue_name', ?CALL_TIMEOUT);
 queue_name(Call) ->
     Srv = cf_exe_pid(Call),
     queue_name(Srv).
 
 -spec control_queue(kapps_call:call() | pid()) -> kz_term:ne_binary().
-control_queue(Srv) when is_pid(Srv) -> gen_server:call(Srv, 'control_queue_name');
+control_queue(Srv) when is_pid(Srv) -> gen_server:call(Srv, 'control_queue_name', ?CALL_TIMEOUT);
 control_queue(Call) -> control_queue(cf_exe_pid(Call)).
 
 %% @doc callback helper for kapps_call
@@ -292,7 +302,7 @@ control_queue(_, Call) -> control_queue(Call).
 
 -spec get_branch_keys(kapps_call:call() | pid()) -> {'branch_keys', kz_json:keys()}.
 get_branch_keys(Srv) when is_pid(Srv) ->
-    gen_server:call(Srv, 'get_branch_keys');
+    gen_server:call(Srv, 'get_branch_keys', ?CALL_TIMEOUT);
 get_branch_keys(Call) ->
     Srv = cf_exe_pid(Call),
     get_branch_keys(Srv).
@@ -300,7 +310,7 @@ get_branch_keys(Call) ->
 -spec get_all_branch_keys(kapps_call:call() | pid()) ->
           {'branch_keys', kz_json:path()}.
 get_all_branch_keys(Srv) when is_pid(Srv) ->
-    gen_server:call(Srv, {'get_branch_keys', 'all'});
+    gen_server:call(Srv, {'get_branch_keys', 'all'}, ?CALL_TIMEOUT);
 get_all_branch_keys(Call) ->
     Srv = cf_exe_pid(Call),
     get_all_branch_keys(Srv).
@@ -314,14 +324,14 @@ attempt(Srv) -> attempt(?DEFAULT_CHILD_KEY, Srv).
           {'attempt_resp', 'ok'} |
           {'attempt_resp', {'error', any()}}.
 attempt(Key, Srv) when is_pid(Srv) ->
-    gen_server:call(Srv, {'attempt', Key});
+    gen_server:call(Srv, {'attempt', Key}, ?CALL_TIMEOUT);
 attempt(Key, Call) ->
     Srv = cf_exe_pid(Call),
     attempt(Key, Srv).
 
 -spec wildcard_is_empty(kapps_call:call() | pid()) -> boolean().
 wildcard_is_empty(Srv) when is_pid(Srv) ->
-    gen_server:call(Srv, 'wildcard_is_empty');
+    gen_server:call(Srv, 'wildcard_is_empty', ?CALL_TIMEOUT);
 wildcard_is_empty(Call) ->
     Srv = cf_exe_pid(Call),
     wildcard_is_empty(Srv).
@@ -340,7 +350,7 @@ amqp_send(Call, Target, API, PubFun) when is_function(PubFun, 2) ->
 
 -spec amqp_call(pid() | kapps_call:call(), kz_term:api_terms(), kz_amqp_worker:publish_fun(), kz_amqp_worker:validate_fun()) -> 'ok'.
 amqp_call(Srv, API, PubFun, VerifyFun) when is_pid(Srv), is_function(PubFun, 1) ->
-    gen_server:call(Srv, {'amqp_call', API, PubFun, VerifyFun});
+    gen_server:call(Srv, {'amqp_call', API, PubFun, VerifyFun}, ?CALL_TIMEOUT);
 amqp_call(Call, API, PubFun, VerifyFun) when is_function(PubFun, 1) ->
     amqp_call(cf_exe_pid(Call), API, PubFun, VerifyFun).
 
@@ -461,6 +471,12 @@ handle_call(_Request, _From, State) ->
 -spec handle_cast(any(), state()) -> kz_types:handle_cast_ret_state(state()).
 handle_cast({'set_call', Call}, State) ->
     {'noreply', State#state{call=Call}};
+handle_cast({'external_control', Pid, Active}, #state{cf_module_pid={Pid, _}}=State) ->
+    Owner = case Active of
+                'true' -> Pid;
+                'false' -> 'undefined'
+            end,
+    {'noreply', State#state{external_control=Owner}};
 handle_cast({'continue', _}, #state{stop_on_destroy='true'
                                    ,destroyed='true'
                                    }=State) ->
@@ -721,15 +737,38 @@ terminate(_Reason, #state{call=Call
     lager:info("callflow execution has been stopped: ~p", [_Reason]),
     maybe_hangup_call(State#state{call = kapps_call:clear_helpers(Call)}),
     run_destroy_handlers(kapps_call:clear_helpers(Call), HangupInfo, DestroyHandlers);
-terminate(_Reason, #state{call=Call
-                         ,cf_module_pid={Pid, _}
-                         ,hangup_info=HangupInfo
-                         ,termination_handlers=DestroyHandlers
-                         }=State) ->
-    lager:info("callflow execution has been stopped: ~p", [_Reason]),
+terminate(Reason, #state{call=Call
+                        ,cf_module_pid={Pid, _}
+                        ,hangup_info=HangupInfo
+                        ,termination_handlers=DestroyHandlers
+                        }=State) ->
+    lager:info("callflow execution has been stopped: ~p", [Reason]),
     exit(Pid, 'kill'),
-    maybe_hangup_call(State#state{call = kapps_call:clear_helpers(Call)}),
+    case leave_channel(Reason, State) of
+        'true' -> 'ok';
+        'false' -> maybe_hangup_call(State#state{call = kapps_call:clear_helpers(Call)})
+    end,
     run_destroy_handlers(kapps_call:clear_helpers(Call), HangupInfo, DestroyHandlers).
+
+-spec leave_channel(any(), state()) -> boolean().
+leave_channel({'shutdown', _}, State) -> leave_channel('shutdown', State);
+leave_channel('shutdown', #state{external_control=Pid, cf_module_pid={Pid, _}}) -> is_pid(Pid);
+leave_channel(_, _) -> 'false'.
+
+-ifdef(TEST).
+external_control_test() ->
+    Pid = self(),
+    State = #state{call='test_call', flow='test_flow', branch_count=1, cf_module_pid={Pid, make_ref()}},
+    ?assertNot(leave_channel('shutdown', State)),
+    {'noreply', Held} = handle_cast({'external_control', Pid, 'true'}, State),
+    ?assert(leave_channel('shutdown', Held)),
+    ?assert(leave_channel({'shutdown', 'restart'}, Held)),
+    ?assertNot(leave_channel('normal', Held)),
+    ?assertNot(leave_channel('crash', Held)),
+    ?assertNot(leave_channel('shutdown', Held#state{cf_module_pid={whereis('init'), make_ref()}})),
+    {'noreply', Returned} = handle_cast({'external_control', Pid, 'false'}, Held),
+    ?assertNot(leave_channel('shutdown', Returned)).
+-endif.
 
 %%------------------------------------------------------------------------------
 %% @doc Convert process state when code is changed.
@@ -1148,7 +1187,7 @@ stop_bad_destination(Call) ->
 -spec status(kapps_call:call() | pid() | 'undefined') -> callfow_status().
 status('undefined') -> 'not_running';
 status(Srv) when is_pid(Srv) ->
-    gen_server:call(Srv, 'status');
+    gen_server:call(Srv, 'status', ?CALL_TIMEOUT);
 status(Call) ->
     Srv = cf_exe_pid(Call),
     status(Srv).

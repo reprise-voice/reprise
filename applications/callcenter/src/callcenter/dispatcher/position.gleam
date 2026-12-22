@@ -67,7 +67,8 @@ pub fn announce(
             waiting,
             available,
           )
-          publish.position(
+          publish.position_for(
+            state.config.fresh,
             state.config.account_id,
             wait.member,
             position,
@@ -100,7 +101,13 @@ pub fn announce(
       case dict.get(state.stats, queue_id) == Ok(shape) {
         True -> state
         False -> {
-          publish.stats(state.config.account_id, queue_id, stats, now)
+          publish.stats_for(
+            state.config.fresh,
+            state.config.account_id,
+            queue_id,
+            stats,
+            now,
+          )
           State(..state, stats: dict.insert(state.stats, queue_id, shape))
         }
       }
@@ -132,7 +139,8 @@ pub fn emptied(state: State, announced: List(String), now: Int) -> State {
               // The queue or one of its agents could not be read.
               None -> state
               Some(available) -> {
-                publish.stats(
+                publish.stats_for(
+                  state.config.fresh,
                   state.config.account_id,
                   queue_id,
                   #(0, 0, available),

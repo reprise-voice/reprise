@@ -164,3 +164,157 @@ pub fn the_wait_grows_to_the_longest_test() {
     |> list.scan(backlog.first_retry_ms, fn(wait, _) { backlog.backoff(wait) })
   assert waits == [2000, 4000, 8000, 10_000, 10_000, 10_000]
 }
+
+/// Step 4.3: Provable stamp window tracks eviction floor across limits 8, 32,
+/// and 64, and detects stamps trimmed by an older 8-stamp writer during a
+/// mixed-version rollout.
+pub fn stamp_window_floor_and_mixed_version_trim_detection_test() {
+  list.each([8, 32, 64], fn(limit) {
+    let document =
+      int.range(from: 1, to: limit + 1, with: None, run: fn(existing, i) {
+        Some(backlog.stamp_with_limit(
+          doc.object([]),
+          existing,
+          "ans:p-" <> int.to_string(i),
+          Some(1000 + i),
+          limit,
+        ))
+      })
+    let assert Some(full) = document
+    // Just before eviction: ans:p-1 is still retained and AlreadyApplied.
+    assert backlog.check_stamp(document, "ans:p-1", Some(1001))
+      == backlog.AlreadyApplied
+    assert backlog.stamps_floor(full) == 0
+
+    // Next stamp evicts ans:p-1 and advances floor to 1001.
+    let evicted =
+      backlog.stamp_with_limit(
+        doc.object([]),
+        document,
+        "ans:p-next",
+        Some(2000),
+        limit,
+      )
+    assert backlog.stamps_floor(evicted) == 1001
+    assert backlog.check_stamp(Some(evicted), "ans:p-1", Some(1001))
+      == backlog.PastWindow(1001)
+    assert backlog.check_stamp(Some(evicted), "ans:p-fresh", Some(2001))
+      == backlog.WithinWindow
+  })
+
+  // Mixed-version rollout: an older writer trims `pvt_callcenter_writes` from
+  // 12 entries down to 8 without updating `pvt_callcenter_write_times`.
+  let doc12 =
+    int.range(from: 1, to: 13, with: None, run: fn(existing, i) {
+      Some(backlog.stamp_with_limit(
+        doc.object([]),
+        existing,
+        "ans:m-" <> int.to_string(i),
+        Some(5000 + i),
+        64,
+      ))
+    })
+  let assert Some(doc12_val) = doc12
+  let trimmed_by_old_writer =
+    doc.set(
+      doc12_val,
+      [backlog.stamps_field],
+      doc.List(
+        int.range(from: 5, to: 13, with: [], run: fn(acc, i) {
+          [doc.String("ans:m-" <> int.to_string(i)), ..acc]
+        })
+        |> list.reverse,
+      ),
+    )
+  // Entries 1..4 (timestamps 5001..5004) disappeared from `stamps_field`, so
+  // `check_stamp` detects the trim and advances the effective floor to 5004!
+  assert backlog.stamps_floor(trimmed_by_old_writer) == 5004
+  assert backlog.check_stamp(Some(trimmed_by_old_writer), "ans:m-2", Some(5002))
+    == backlog.PastWindow(5004)
+  assert backlog.check_stamp(
+      Some(trimmed_by_old_writer),
+      "ans:m-new",
+      Some(5020),
+    )
+    == backlog.WithinWindow
+}
+
+/// Follow-up Finding 6 regression test:
+/// - Out-of-order document ages (100, 300, 200 -> complete 100) report exact
+///   oldest 200, expire 200 at cutoff 250, and evict 200 (not 300) at capacity.
+/// - Equal timestamps and repeated keys preserve deterministic FIFO tie-break
+///   and per-document write order.
+/// - Bulk expiry clears all 20,000 entries at the configured limit.
+pub fn followup_finding_6_out_of_order_ages_tie_break_and_20k_bulk_expiry_test() {
+  // 1. Out-of-order ages: 100, 300, 200 -> complete 100 -> oldest is 200!
+  let b =
+    held([
+      #("d1", pending("p1", 100)),
+      #("d2", pending("p2", 300)),
+      #("d3", pending("p3", 200)),
+    ])
+  let b = backlog.done(b, "d1")
+  assert backlog.oldest_since_ms(b) == Some(200)
+
+  // Cutoff 250 must expire d3 (200) and leave d2 (300).
+  let #(b_exp, expired) = backlog.expire(b, 250, 0)
+  assert list.map(expired, fn(p) { p.id }) == ["p3"]
+  assert backlog.oldest_since_ms(b_exp) == Some(300)
+  assert drained(b_exp) == ["p2"]
+
+  // At capacity 2, inserting d4 (400) must evict d3 (200), leaving d2 & d4.
+  let #(b_cap, dropped) = backlog.add(b, "d4", pending("p4", 400), 2)
+  assert list.map(dropped, fn(p) { p.id }) == ["p3"]
+  assert backlog.oldest_since_ms(b_cap) == Some(300)
+  assert drained(b_cap) == ["p2", "p4"]
+
+  // 2. Equal timestamps + repeated key re-insertion preserves FIFO tie-breaking.
+  let eq =
+    held([
+      #("k1", pending("e1", 500)),
+      #("k2", pending("e2", 500)),
+      #("k1", pending("e1b", 500)),
+    ])
+  let eq = backlog.done(eq, "k1")
+  // k2 (seq 2) was inserted before k1's second entry e1b (seq 3), so at
+  // capacity 2 inserting k3 evicts k2 first!
+  let #(eq_ev, eq_drop) = backlog.add(eq, "k3", pending("e3", 600), 2)
+  assert list.map(eq_drop, fn(p) { p.id }) == ["e2"]
+  assert drained(eq_ev) == ["e1b", "e3"]
+
+  // 3. Bulk expiry through the full 20,000-entry limit (`backlog.most`).
+  let full =
+    int.range(
+      from: 1,
+      to: backlog.most + 1,
+      with: backlog.new(),
+      run: fn(acc, i) {
+        let key = "bulk-" <> int.to_string(i)
+        // Mix timestamps to stress the age index and bulk expiry together.
+        let ts = 1000 + { i * 7 } % 500
+        let #(next_b, d) = backlog.add(acc, key, pending(key, ts), backlog.most)
+        assert d == []
+        next_b
+      },
+    )
+  assert backlog.size(full) == backlog.most
+  let #(empty, all_expired) = backlog.expire(full, 10_000, 0)
+  assert list.length(all_expired) == backlog.most
+  assert backlog.size(empty) == 0
+  assert backlog.oldest_since_ms(empty) == None
+}
+
+/// Eviction follows age, but retry turns follow insertion. A key that
+/// returns after eviction must never inherit its original turn.
+pub fn evicted_document_rejoins_at_the_back_test() {
+  let b =
+    held([
+      #("a", pending("first", 10)),
+      #("b", pending("evicted", 1)),
+      #("c", pending("second", 20)),
+    ])
+  let assert #(b, [lost]) = backlog.add(b, "d", pending("third", 30), 3)
+  assert lost.id == "evicted"
+  let assert #(b, []) = backlog.add(b, "b", pending("last", 40), 4)
+  assert drained(b) == ["first", "second", "third", "last"]
+}

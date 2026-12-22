@@ -5,12 +5,16 @@
 //// message carries are empty here and the payloads are exactly the fields
 //// this module puts on them, which is what these check.
 
+import callcenter/status_query
 import cf_callcenter
+import gleam/erlang/process
+import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import kazoo/call
 import kazoo/doc
 import kazoo/kazoo
+import kazoo/testing/fake
 
 const account_id = "4b1f0c2d7e8a9b0c1d2e3f4051627384"
 
@@ -211,6 +215,11 @@ pub fn a_member_call_test() {
       handoff_id: "handoff-1",
       branches: doc.object([]),
     )
+  // The test runtime has no platform headers, as during application stop.
+  assert doc.get_string(message, ["App-Name"]) == Ok("callcenter")
+  assert doc.get_string(message, ["App-Version"]) == Ok("unknown")
+  assert doc.get_string(message, ["Event-Category"]) == Ok("callcenter")
+  assert doc.get_string(message, ["Event-Name"]) == Ok("member_call")
   assert doc.get_string(message, ["Account-ID"]) == Ok(account_id)
   assert doc.get_string(message, ["Queue-ID"]) == Ok(queue_id)
   assert doc.get_string(message, ["Call-ID"]) == Ok(call_id)
@@ -415,6 +424,227 @@ pub fn without_an_executor_or_a_listener_the_call_says_test() {
   assert cf_callcenter.reachable_at(stale, Some(executor), fn() { None })
     == stale
   assert cf_callcenter.reachable_at(None, None, never) == None
+}
+
+//
+// --- Admission policy matrix and status skip --------------------------------
+//
+
+/// Cross omitted, malformed, negative, zero and positive `max_queue_size`
+/// with omitted, malformed, true and false `enter_when_empty`.
+///
+/// Verifies that:
+/// - `check_entry` and `entry` always produce the exact same decision across
+///   full, compact, partial and absent status snapshots.
+/// - Zero status requests are made for every unrestricted combination (12).
+/// - Exactly one status request is made for every restricted combination (8).
+/// - `Full` takes precedence over `NoAgents`, and unknown status preserves
+///   `Enter`.
+pub fn admission_policy_matrix_and_status_skip_test() {
+  let limits = [
+    #("omitted", None, False),
+    #("malformed", Some(doc.String("ten")), False),
+    #("negative", Some(doc.Int(-3)), False),
+    #("zero", Some(doc.Int(0)), False),
+    #("positive", Some(doc.Int(2)), True),
+  ]
+  let empties = [
+    #("omitted", None, False),
+    #("malformed", Some(doc.String("false")), False),
+    #("true", Some(doc.Bool(True)), False),
+    #("false", Some(doc.Bool(False)), True),
+  ]
+  let snapshots = [
+    // Absent (timeout or quiet/busy holder)
+    None,
+    // Full status from an older holder (waiting + agents available)
+    Some(status(waiting: 0, agents_available: 0)),
+    Some(status(waiting: 2, agents_available: 0)),
+    Some(status(waiting: 2, agents_available: 3)),
+    Some(status(waiting: 1, agents_available: 2)),
+    // Compact waiting-only (no Agents-Available)
+    Some(cf_callcenter.Status(waiting: Some(2), agents_available: None)),
+    Some(cf_callcenter.Status(waiting: Some(1), agents_available: None)),
+    // Partial (waiting omitted, agents present or both omitted)
+    Some(cf_callcenter.Status(waiting: None, agents_available: Some(0))),
+    Some(cf_callcenter.Status(waiting: None, agents_available: Some(1))),
+    Some(cf_callcenter.Status(waiting: None, agents_available: None)),
+  ]
+
+  list.each(limits, fn(limit_case) {
+    let #(_lname, limit_val, restricted_by_size) = limit_case
+    list.each(empties, fn(empty_case) {
+      let #(_ename, empty_val, restricted_by_empty) = empty_case
+      let fields =
+        list.filter_map(
+          [#("max_queue_size", limit_val), #("enter_when_empty", empty_val)],
+          fn(pair) {
+            case pair.1 {
+              Some(v) -> Ok(#(pair.0, v))
+              None -> Error(Nil)
+            }
+          },
+        )
+      let q = queue(fields)
+      let p = cf_callcenter.policy(q)
+      let want_ask = restricted_by_size || restricted_by_empty
+      assert cf_callcenter.needs_status(p) == want_ask
+
+      list.each(snapshots, fn(snapshot) {
+        let asked = process.new_subject()
+        let decision =
+          cf_callcenter.check_entry(p, fn(_pol) {
+            process.send(asked, Nil)
+            snapshot
+          })
+        // Exact equivalence with entry/2 on every snapshot.
+        assert decision == cf_callcenter.entry(q, snapshot)
+        // Zero requests for unrestricted, exactly one for restricted.
+        case want_ask {
+          False -> {
+            assert process.receive(asked, 0) == Error(Nil)
+          }
+          True -> {
+            assert process.receive(asked, 0) == Ok(Nil)
+            assert process.receive(asked, 0) == Error(Nil)
+          }
+        }
+      })
+    })
+  })
+}
+
+/// Deleted, missing and unreadable queues never send a status request.
+pub fn unusable_queues_never_ask_for_status_test() {
+  let asked = process.new_subject()
+  let ask = fn(_pol) {
+    process.send(asked, Nil)
+    Some(status(waiting: 0, agents_available: 1))
+  }
+  let deleted =
+    queue([
+      #("pvt_deleted", doc.Bool(True)),
+      #("max_queue_size", doc.Int(1)),
+      #("enter_when_empty", doc.Bool(False)),
+    ])
+  assert result.is_error(cf_callcenter.admit_queue(Ok(deleted), ask))
+  assert result.is_error(cf_callcenter.admit_queue(Error(kazoo.NotFound), ask))
+  assert result.is_error(cf_callcenter.admit_queue(
+    Error(kazoo.Unavailable),
+    ask,
+  ))
+  assert process.receive(asked, 0) == Error(Nil)
+}
+
+/// Compact detail selection chooses `WaitingOnly` for size-only checks,
+/// `Counts` when agent availability is needed, and `Full` when compact mode
+/// is disabled for mixed-version rollout.
+pub fn admission_detail_and_mixed_version_status_of_test() {
+  let size_only =
+    cf_callcenter.Policy(max_queue_size: 5, enter_when_empty: True)
+  let agent_only =
+    cf_callcenter.Policy(max_queue_size: 0, enter_when_empty: False)
+  let both = cf_callcenter.Policy(max_queue_size: 5, enter_when_empty: False)
+
+  assert cf_callcenter.admission_detail(size_only, True)
+    == status_query.WaitingOnly
+  assert cf_callcenter.admission_detail(agent_only, True) == status_query.Counts
+  assert cf_callcenter.admission_detail(both, True) == status_query.Counts
+  assert cf_callcenter.admission_detail(size_only, False) == status_query.Full
+  assert cf_callcenter.admission_detail(both, False) == status_query.Full
+
+  // Compact waiting-only response (no Waiting/Agents/Agents-Available).
+  let compact_waiting =
+    answer([
+      doc.object([
+        #("Queue-ID", doc.String(queue_id)),
+        #("Waiting-Count", doc.Int(4)),
+      ]),
+    ])
+  assert cf_callcenter.status_of(queue_id, [compact_waiting])
+    == Some(cf_callcenter.Status(waiting: Some(4), agents_available: None))
+
+  // Compact counts response (Waiting-Count + Agents-Available, no lists).
+  let compact_counts =
+    answer([
+      doc.object([
+        #("Queue-ID", doc.String(queue_id)),
+        #("Waiting-Count", doc.Int(2)),
+        #("Agents-Available", doc.Int(1)),
+      ]),
+    ])
+  assert cf_callcenter.status_of(queue_id, [compact_counts])
+    == Some(cf_callcenter.Status(waiting: Some(2), agents_available: Some(1)))
+
+  // Full response from an older holder is accepted identically.
+  assert cf_callcenter.status_of(queue_id, [
+      answer([queue_status(queue_id, 2, 1)]),
+    ])
+    == Some(cf_callcenter.Status(waiting: Some(2), agents_available: Some(1)))
+}
+
+/// The `compact_admission_status` switch reads through `kz.config.get_bool`,
+/// defaults to full requests during reader rollout, and handles missing,
+/// false, true and malformed settings across size-only and agent-gated queues.
+pub fn compact_admission_config_switch_controls_request_detail_test() {
+  let size_only =
+    cf_callcenter.Policy(max_queue_size: 5, enter_when_empty: True)
+  let agent_gated =
+    cf_callcenter.Policy(max_queue_size: 0, enter_when_empty: False)
+
+  // Missing -> defaults to False (full request, no Detail field).
+  let f = fake.new()
+  let kz = fake.kazoo(f)
+  assert doc.get(
+      cf_callcenter.admission_request(kz, account_id, queue_id, size_only),
+      ["Detail"],
+    )
+    == Error(Nil)
+  assert doc.get(
+      cf_callcenter.admission_request(kz, account_id, queue_id, agent_gated),
+      ["Detail"],
+    )
+    == Error(Nil)
+
+  // Explicit false -> full request.
+  fake.put_config(f, "compact_admission_status", doc.Bool(False))
+  assert doc.get(
+      cf_callcenter.admission_request(kz, account_id, queue_id, size_only),
+      ["Detail"],
+    )
+    == Error(Nil)
+  assert doc.get(
+      cf_callcenter.admission_request(kz, account_id, queue_id, agent_gated),
+      ["Detail"],
+    )
+    == Error(Nil)
+
+  // Explicit true -> waiting for size-only, counts for agent-gated.
+  fake.put_config(f, "compact_admission_status", doc.Bool(True))
+  assert doc.get_string(
+      cf_callcenter.admission_request(kz, account_id, queue_id, size_only),
+      ["Detail"],
+    )
+    == Ok("waiting")
+  assert doc.get_string(
+      cf_callcenter.admission_request(kz, account_id, queue_id, agent_gated),
+      ["Detail"],
+    )
+    == Ok("counts")
+
+  // Malformed values fall back to default False (full request).
+  fake.put_config(f, "compact_admission_status", doc.String("yes"))
+  assert doc.get(
+      cf_callcenter.admission_request(kz, account_id, queue_id, size_only),
+      ["Detail"],
+    )
+    == Error(Nil)
+  fake.put_config(f, "compact_admission_status", doc.Int(1))
+  assert doc.get(
+      cf_callcenter.admission_request(kz, account_id, queue_id, agent_gated),
+      ["Detail"],
+    )
+    == Error(Nil)
 }
 //
 // --- The announcement ------------------------------------------------------

@@ -415,3 +415,164 @@ pub fn a_transfer_is_a_result_of_its_own_test() {
   assert records.result_to_string(Transferred) == "transferred"
   assert records.result_from_string("transferred") == Transferred
 }
+
+/// Step 4.2: First-answer rule shared by `answered` and `picked_up`, stale
+/// cancellation rejected after answer, late answer rejected after close,
+/// late recording preserved, and offer outcomes keyed by original leg_prefix
+/// so a delayed failure never closes a newer offer to the same agent.
+pub fn passage_transitions_are_replay_safe_and_keyed_by_leg_prefix_test() {
+  let member = cluster.member("call-race", "support", 0, joined_at)
+
+  // 1. Race two answers: first winner survives, second is Rejected.
+  let assert records.Committed(after_ann, [_]) =
+    records.apply_answer(
+      member,
+      record([]),
+      "ann",
+      "ann-leg-1",
+      joined_at + 10,
+      False,
+    )
+  let assert records.Rejected(still_ann, "already_answered") =
+    records.apply_answer(
+      member,
+      after_ann,
+      "bob",
+      "bob-leg-1",
+      joined_at + 11,
+      False,
+    )
+  assert doc.get_string(still_ann, ["agent_id"]) == Ok("ann")
+  assert doc.get_string(still_ann, ["agent_call_id"]) == Ok("ann-leg-1")
+  assert doc.get_int(still_ann, ["answered"]) == Ok(joined_at + 10)
+  assert doc.get_bool(still_ann, ["picked_up"]) == Error(Nil)
+
+  // Matching replay of ann returns MatchedReplay with persisted winner/time.
+  let assert records.MatchedReplay(_, [_]) =
+    records.apply_answer(
+      member,
+      after_ann,
+      "ann",
+      "ann-leg-1",
+      joined_at + 99,
+      False,
+    )
+
+  // 2. Pickup racing an existing agent answer is Rejected (leaves picked_up unset).
+  let assert records.Rejected(no_pickup, "already_answered") =
+    records.apply_answer(
+      member,
+      after_ann,
+      "sup-1",
+      "sup-leg-1",
+      joined_at + 12,
+      True,
+    )
+  assert doc.get_string(no_pickup, ["agent_id"]) == Ok("ann")
+  assert doc.get_bool(no_pickup, ["picked_up"]) == Error(Nil)
+
+  // Agent answer racing an existing pickup is Rejected (preserves pickup, zero agent follow-up).
+  let assert records.Committed(after_pickup, []) =
+    records.apply_answer(
+      member,
+      record([]),
+      "sup-1",
+      "sup-leg-1",
+      joined_at + 10,
+      True,
+    )
+  let assert records.Rejected(still_pickup, "already_answered") =
+    records.apply_answer(
+      member,
+      after_pickup,
+      "ann",
+      "ann-leg-1",
+      joined_at + 11,
+      False,
+    )
+  assert doc.get_string(still_pickup, ["agent_id"]) == Ok("sup-1")
+  assert doc.get_bool(still_pickup, ["picked_up"]) == Ok(True)
+
+  // 3. Stale cancellation after a valid answer is Rejected without writing cancelled.
+  let assert records.Rejected(still_answered, "already_answered") =
+    records.apply_cancel(after_ann, types.Hangup, joined_at + 20)
+  assert doc.get_int(still_answered, ["cancelled"]) == Error(Nil)
+  assert doc.get_string(still_answered, ["cancel_reason"]) == Error(Nil)
+
+  // 4. Late answer against an already cancelled or ended passage is Rejected.
+  let assert records.Committed(cancelled_doc, []) =
+    records.apply_cancel(record([]), types.Timeout, joined_at + 30)
+  let assert records.Rejected(still_cancelled, "already_cancelled") =
+    records.apply_answer(
+      member,
+      cancelled_doc,
+      "ann",
+      "ann-leg-1",
+      joined_at + 31,
+      False,
+    )
+  assert doc.get_int(still_cancelled, ["answered"]) == Error(Nil)
+  assert doc.get_int(still_cancelled, ["cancelled"]) == Ok(joined_at + 30)
+
+  // Late end against cancelled-unanswered passage is Rejected.
+  let assert records.Rejected(_, "already_cancelled") =
+    records.apply_end(member, cancelled_doc, Completed, joined_at + 35, None)
+
+  // 5. First valid close succeeds and late recording metadata is still allowed.
+  let assert records.Committed(ended_doc, [_]) =
+    records.apply_end(member, after_ann, Completed, joined_at + 60, None)
+  let with_recording =
+    records.recording_named(ended_doc, "rec-from-prev-holder")
+  assert doc.get_string(with_recording, ["recording"])
+    == Ok("rec-from-prev-holder")
+  assert doc.get_int(with_recording, ["ended"]) == Ok(joined_at + 60)
+
+  // 6. Offer appends deduplicate by (agent, leg_prefix); delayed failure on an
+  //    older leg_prefix never closes a newer open offer to the same agent.
+  let assert records.Committed(d1, []) =
+    records.apply_offer_append(
+      record([]),
+      "ann",
+      joined_at + 1,
+      "pref-1",
+      False,
+    )
+  let assert records.MatchedReplay(d1_dup, []) =
+    records.apply_offer_append(d1, "ann", joined_at + 1, "pref-1", False)
+  assert d1_dup == d1
+  let assert records.Committed(d2, []) =
+    records.apply_offer_append(d1, "ann", joined_at + 15, "pref-2", False)
+
+  // Close pref-1 cleanly, then deliver a delayed failure for pref-1: pref-2
+  // must stay open!
+  let assert records.Committed(d3, [_]) =
+    records.apply_offer_outcome(
+      member,
+      d2,
+      "ann",
+      Some("pref-1"),
+      "no_answer",
+      None,
+      True,
+      joined_at + 10,
+    )
+  let assert records.Rejected(d4, "offer_already_closed") =
+    records.apply_offer_outcome(
+      member,
+      d3,
+      "ann",
+      Some("pref-1"),
+      "failed",
+      Some("delayed"),
+      False,
+      joined_at + 20,
+    )
+  let p = records.passage(d4)
+  assert p.offer
+    == Some(records.Offered(
+      agents: ["ann"],
+      at: joined_at + 15,
+      leg_prefix: Some("pref-2"),
+      pickup: False,
+    ))
+}

@@ -35,13 +35,66 @@ pub fn ask(
   )
 }
 
-/// The request, as `kapi.callcenter.status_req` validates it.
+/// How much detail a `status_req` asks the shard holder to return.
+pub type Detail {
+  /// Full waiting and agent lists plus `On-Queue-Call` (UI, lamps, maintenance).
+  Full
+  /// Counts only (`Waiting-Count` and, when vouched, `Agents-Available`);
+  /// skips sorting/rendering waiting and agent lists and skips `On-Queue-Call`.
+  Counts
+  /// Waiting count only (`Waiting-Count`); also skips reading agent activity
+  /// and agent availability documents.
+  WaitingOnly
+}
+
+/// Wire spelling of `Detail` in `kapi.callcenter.status_req`.
+pub fn detail_to_string(detail: Detail) -> String {
+  case detail {
+    Full -> "full"
+    Counts -> "counts"
+    WaitingOnly -> "waiting"
+  }
+}
+
+/// Parse the wire spelling of `Detail`, defaulting unknown/omitted values to
+/// `Full` so older requesters keep receiving full responses.
+pub fn detail_from_string(value: String) -> Detail {
+  case value {
+    "counts" -> Counts
+    "waiting" -> WaitingOnly
+    _full -> Full
+  }
+}
+
+/// Read the requested detail out of a `status_req` payload.
+pub fn detail_of(request: Value) -> Detail {
+  doc.get_string(request, ["Detail"])
+  |> result.map(detail_from_string)
+  |> result.unwrap(Full)
+}
+
+/// The request, as `kapi.callcenter.status_req` validates it (full detail).
 pub fn request(account_id: String, queue_id: Option(String)) -> Value {
+  request_with(account_id, queue_id, Full)
+}
+
+/// The request with an explicit detail level. `Full` omits `Detail` so the
+/// wire shape stays identical to older releases.
+pub fn request_with(
+  account_id: String,
+  queue_id: Option(String),
+  detail: Detail,
+) -> Value {
+  let detail_field = case detail {
+    Full -> None
+    Counts | WaitingOnly -> Some(doc.String(detail_to_string(detail)))
+  }
   doc.merge(
     amqp.default_headers("callcenter", "callcenter", "status_req"),
     doc.object_some([
       #("Account-ID", Some(doc.String(account_id))),
       #("Queue-ID", option.map(queue_id, doc.String)),
+      #("Detail", detail_field),
     ]),
   )
 }

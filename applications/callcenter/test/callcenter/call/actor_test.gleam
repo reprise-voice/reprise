@@ -8,6 +8,8 @@ import callcenter/call/core
 import callcenter/call/originate
 import callcenter/call/publishers
 import callcenter/call/recovery
+import callcenter/ownership
+import callcenter/records
 import callcenter/types.{type OfferId, type OfferReply}
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/erlang/reference
@@ -54,12 +56,14 @@ fn io(did: Subject(Did)) -> actor.Io {
     },
     grace_s: 5,
     bind: fn(call) { process.send(did, Bound(call)) },
-    survey: fn(_member) { recovery.nothing() },
+    channels: fn(_) { None },
+    record: fn(_) { recovery.nothing().record },
     audit: fn(_call_ids) { [] },
     address: fn() { Some("pid://<0.1.0>/call_replies") },
     perform: fn(_context, effect) { process.send(did, Performed(effect)) },
-    once_sent: fn(_call_id, _since, then) { then() },
+    once_sent: fn(_call_id, _token, then) { then(publishers.Delivered) },
     fresh: fn(_since) { True },
+    capture_token: ownership.Unbound,
   )
 }
 
@@ -92,6 +96,7 @@ fn request(
     ),
     reply_to: replies,
     devices: None,
+    deadline_ms: None,
   )
 }
 
@@ -361,12 +366,11 @@ pub fn a_caller_handed_over_is_found_out_about_test() {
     ),
   ]
   let io =
-    actor.Io(..io(did), survey: fn(_member) {
-      recovery.Survey(
-        channels: Some(events.Channels(channels: rows, complete: True)),
-        record: recovery.RecordRead(None),
-      )
-    })
+    actor.Io(
+      ..io(did),
+      channels: fn(_) { Some(events.Channels(channels: rows, complete: True)) },
+      record: fn(_) { recovery.RecordRead(None) },
+    )
   let assert Ok(started) = actor.start(io, cluster.account_id, call_id, 0)
   process.send(started.data, actor.Join(member(), True, replies))
   assert done(did)
@@ -387,7 +391,12 @@ pub fn a_caller_handed_over_is_found_out_about_test() {
     Performed(core.Hold(Some("support-hold"))),
     Performed(core.Present(
       Some(_offer),
-      types.PresentRinging(["ann"], ceiling, False),
+      types.PresentRinging(
+        ["ann"],
+        ceiling,
+        False,
+        Some("0a1b2c3d4e5f6a7b8c9d0e1f"),
+      ),
     )),
   ] = done(did)
   assert ceiling == cluster.start_of_time + 20
@@ -428,17 +437,16 @@ pub fn a_caller_left_is_settled_with_the_passage_left_test() {
   let io =
     actor.Io(
       ..io(did),
-      survey: fn(_member) {
-        recovery.Survey(
-          channels: Some(events.Channels(channels: rows, complete: True)),
-          record: recovery.RecordRead(None),
-        )
-      },
+      channels: fn(_) { Some(events.Channels(channels: rows, complete: True)) },
+      record: fn(_) { recovery.RecordRead(None) },
       perform: fn(context, effect) {
         process.send(did, Performed(effect))
         case effect {
           core.Left(..) ->
-            actor.perform(context, effect, shard, fn(run) { run() })
+            actor.perform(context, effect, shard, fn(run) {
+              let _ = run(fn() { True })
+              Nil
+            })
           _ -> Nil
         }
       },
@@ -565,7 +573,10 @@ pub fn a_departing_callers_member_is_settled_once_they_are_handed_back_test() {
       process.send(did, Performed(effect))
       case effect {
         core.Left(..) | core.Departing(..) | core.HandedBack(_) ->
-          actor.perform(context, effect, shard, fn(run) { run() })
+          actor.perform(context, effect, shard, fn(run) {
+            let _ = run(fn() { True })
+            Nil
+          })
         _ -> Nil
       }
     })
@@ -610,7 +621,7 @@ pub fn an_actor_says_when_its_call_is_steady_test() {
   process.send(to, actor.Join(member(), False, replies))
   let steady = process.new_subject()
   process.send(to, actor.Steady(steady))
-  assert process.receive(steady, 1000) == Ok(Nil)
+  assert process.receive(steady, 1000) == Ok(publishers.Delivered)
 
   let ring = request(replies, ["ann"])
   let prefix = originate.leg_prefix(ring.id)
@@ -618,7 +629,7 @@ pub fn an_actor_says_when_its_call_is_steady_test() {
   process.send(to, actor.Steady(steady))
   assert process.receive(steady, 100) == Error(Nil)
   process.send(to, event(prefix <> "-1", "CHANNEL_CREATE", []))
-  assert process.receive(steady, 1000) == Ok(Nil)
+  assert process.receive(steady, 1000) == Ok(publishers.Delivered)
 }
 
 // --- Publishing ---------------------------------------------------------------
@@ -640,7 +651,7 @@ fn recording_pool(
   let assert Ok(_started) =
     publishers.start(
       pool,
-      publishers.Io(
+      publishers.simple_io(
         channel: fn() {
           channel.record()
           process.send(channels, process.self())
@@ -667,11 +678,17 @@ fn io_through(did: Subject(Did), pool: publishers.Pool) -> actor.Io {
           departing: fn(_member, _reason) { Nil },
           handed_back: fn(_member) { Nil },
         ),
-        publishers.send(pool, context.call_id, context.since, _),
+        publishers.send_token(
+          pool,
+          context.call_id,
+          context.token,
+          context.fresh,
+          _,
+        ),
       )
     },
-    once_sent: fn(call_id, since, then) {
-      publishers.send(pool, call_id, since, then)
+    once_sent: fn(call_id, token, then) {
+      publishers.send_barrier_token(pool, call_id, token, fn() { True }, then)
     },
   )
 }
@@ -726,7 +743,7 @@ pub fn an_actors_commands_go_out_from_its_calls_publisher_test() {
       // Answered through the publisher, behind the greeting.
       let steady = process.new_subject()
       process.send(started.data, actor.Steady(steady))
-      assert process.receive(steady, 1000) == Ok(Nil)
+      assert process.receive(steady, 1000) == Ok(publishers.Delivered)
       started.pid
     })
 
@@ -774,7 +791,7 @@ pub fn an_actor_is_steady_once_its_publisher_has_sent_everything_test() {
   assert process.receive(steady, 100) == Error(Nil)
 
   process.send(release, Nil)
-  assert process.receive(steady, 1000) == Ok(Nil)
+  assert process.receive(steady, 1000) == Ok(publishers.Delivered)
   let #(_pid, sent) = sent_by_publisher_of(pool, call_id)
   assert sent == [channel.Command("play", "welcome")]
 }
@@ -872,3 +889,91 @@ pub fn the_handoff_is_the_members_test() {
 
 @external(erlang, "callcenter_ffi", "monotonic_ms")
 fn monotonic_ms() -> Int
+
+/// There is deliberately no answer/destroy event sent to the actor. Both
+/// changes happened just before its leg subscription became effective.
+pub fn recovery_rechecks_legs_after_binding_test() {
+  let leg = "previous-1"
+  let row = fn(id, other, answered) {
+    events.channel(
+      doc.object([
+        #("uuid", doc.String(id)),
+        #("other_leg", doc.String(other)),
+        #("answered", doc.Bool(answered)),
+        #(
+          "custom_channel_vars",
+          doc.object([
+            #("Queue-Call-ID", doc.String(call_id)),
+            #("Queue-Offer-ID", doc.String("previous")),
+            #("Agent-ID", doc.String("ann")),
+            #("Queue-Offer-Deadline", doc.Int(cluster.start_of_time + 20)),
+          ]),
+        ),
+      ]),
+    )
+  }
+  list.each([True, False], fn(ended) {
+    let did = process.new_subject()
+    let bound = flag.new(False)
+    let bridge = [row(call_id, leg, True), row(leg, call_id, True)]
+    let alone = row(call_id, call_id, True)
+    let io =
+      actor.Io(
+        ..io(did),
+        bind: fn(id) {
+          case id == leg {
+            True -> flag.set(bound, True)
+            False -> Nil
+          }
+        },
+        channels: fn(_) {
+          let rows = case flag.get(bound), ended {
+            False, False -> [alone, row(leg, leg, False)]
+            True, True -> [alone]
+            _, _ -> bridge
+          }
+          Some(events.Channels(rows, True))
+        },
+        record: fn(_) {
+          recovery.RecordRead(
+            Some(
+              records.passage(
+                doc.object([
+                  #("answered", doc.Int(cluster.start_of_time - 3)),
+                  #("agent_id", doc.String("ann")),
+                  #("agent_call_id", doc.String(leg)),
+                ]),
+              ),
+            ),
+          )
+        },
+      )
+    let assert Ok(started) = actor.start(io, cluster.account_id, call_id, 0)
+    process.send(
+      started.data,
+      actor.Join(member(), True, process.new_subject()),
+    )
+    process.send(
+      started.data,
+      event(call_id, "CHANNEL_EXECUTE_COMPLETE", [
+        #("Application-Name", doc.String("noop")),
+        #("Application-Response", doc.String(recovery.probe_id("handoff-1", 1))),
+      ]),
+    )
+    let assert Ok(Performed(core.Probe(_))) = process.receive(did, 1000)
+    let assert Ok(first) = process.receive(did, 1000)
+    assert flag.get(bound)
+    case ended {
+      True -> {
+        assert first == Performed(core.HangUpCaller)
+      }
+      False -> {
+        let assert Performed(core.Present(
+          Some(_),
+          types.PresentConnected("ann", "previous-1", _, False),
+        )) = first
+        Nil
+      }
+    }
+  })
+}

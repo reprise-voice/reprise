@@ -7,10 +7,12 @@ import gleam/option.{None, Some}
 import kazoo/doc
 
 import callcenter/dispatcher
+import callcenter/shard
 import callcenter/status
 import callcenter/status_query
 import cf_callcenter
 import support/cluster
+import support/fake_activity
 
 const account = "4b1f0c2d7e8a9b0c1d2e3f4051627384"
 
@@ -252,6 +254,215 @@ pub fn a_dispatcher_that_answers_test() {
   let assert status.Dispatching(_queues, []) =
     status.ask_dispatcher(c.dispatcher, None, status.holder_timeout_ms)
 }
+
+// --- Compact counts-only mode and end-to-end budget ------------------------
+
+pub fn request_with_detail_modes_test() {
+  let full = status_query.request_with(account, Some(queue), status_query.Full)
+  assert doc.get(full, ["Detail"]) == Error(Nil)
+  assert status_query.detail_of(full) == status_query.Full
+
+  let counts =
+    status_query.request_with(account, Some(queue), status_query.Counts)
+  assert doc.get_string(counts, ["Detail"]) == Ok("counts")
+  assert status_query.detail_of(counts) == status_query.Counts
+
+  let waiting =
+    status_query.request_with(account, Some(queue), status_query.WaitingOnly)
+  assert doc.get_string(waiting, ["Detail"]) == Ok("waiting")
+  assert status_query.detail_of(waiting) == status_query.WaitingOnly
+
+  // Unknown Detail value safely defaults to Full.
+  let unknown = doc.set(full, ["Detail"], doc.String("bogus"))
+  assert status_query.detail_of(unknown) == status_query.Full
+}
+
+/// Counts-only and waiting-only responses return exact counts without sorting
+/// or rendering lists, skip `OnQueueCall`, and read activity only when needed.
+pub fn counts_and_waiting_only_skip_lists_activity_and_on_queue_call_test() {
+  let q_doc =
+    doc.object([
+      #("pvt_type", doc.String("queue")),
+      #("name", doc.String("Support")),
+      #("strategy", doc.String("longest_idle")),
+      #("agents", doc.List([doc.object([#("id", doc.String("ann"))])])),
+    ])
+  let u_doc =
+    doc.object([
+      #("pvt_type", doc.String("user")),
+      #("call_center", doc.object([])),
+    ])
+  let c = cluster.new([#(queue, q_doc)], [#("ann", u_doc)])
+  cluster.agent_is(c, "ann", "on_break")
+  cluster.arrive(c, "call-1", queue, 0, 1)
+  cluster.arrive(c, "call-2", queue, 0, 2)
+
+  // WaitingOnly: counts waiting callers without touching the activity actor.
+  let reads_before = fake_activity.reads(c.activity)
+  let assert status.Dispatching([waiting_only], []) =
+    status.ask_dispatcher_with(
+      c.dispatcher,
+      Some(queue),
+      status_query.WaitingOnly,
+      status.holder_timeout_ms,
+    )
+  assert fake_activity.reads(c.activity) == reads_before
+  assert doc.get_string(waiting_only, ["Queue-ID"]) == Ok(queue)
+  assert doc.get_int(waiting_only, ["Waiting-Count"]) == Ok(2)
+  assert doc.get(waiting_only, ["Agents-Available"]) == Error(Nil)
+  assert doc.get(waiting_only, ["Waiting"]) == Error(Nil)
+  assert doc.get(waiting_only, ["Agents"]) == Error(Nil)
+
+  // Counts: reads activity once, reuses availability rules, omits lists.
+  cluster.agent_is(c, "ann", "available")
+  let reads_before_counts = fake_activity.reads(c.activity)
+  let assert status.Dispatching([counts_entry], []) =
+    status.ask_dispatcher_with(
+      c.dispatcher,
+      Some(queue),
+      status_query.Counts,
+      status.holder_timeout_ms,
+    )
+  assert fake_activity.reads(c.activity) == reads_before_counts + 1
+  assert doc.get_int(counts_entry, ["Waiting-Count"]) == Ok(2)
+  assert doc.get_int(counts_entry, ["Agents-Available"]) == Ok(1)
+  assert doc.get(counts_entry, ["Waiting"]) == Error(Nil)
+  assert doc.get(counts_entry, ["Agents"]) == Error(Nil)
+
+  // When activity is unread, Counts omits Agents-Available instead of saying 0.
+  fake_activity.silent(c.activity, "timeout")
+  let assert status.Dispatching([unknown_counts], []) =
+    status.ask_dispatcher_with(
+      c.dispatcher,
+      Some(queue),
+      status_query.Counts,
+      status.holder_timeout_ms,
+    )
+  assert doc.get_int(unknown_counts, ["Waiting-Count"]) == Ok(2)
+  assert doc.get(unknown_counts, ["Agents-Available"]) == Error(Nil)
+
+  // Compact response omits On-Queue-Call while full response retains it.
+  let compact_req =
+    status_query.request_with(account, Some(queue), status_query.Counts)
+  let assert Some(compact_resp) =
+    status.response(
+      compact_req,
+      account,
+      3,
+      status.Dispatching([counts_entry], ["ann"]),
+    )
+  assert doc.get(compact_resp, ["On-Queue-Call"]) == Error(Nil)
+
+  let full_req = status_query.request(account, Some(queue))
+  let assert Some(full_resp) =
+    status.response(
+      full_req,
+      account,
+      3,
+      status.Dispatching([counts_entry], ["ann"]),
+    )
+  assert doc.get_list(full_resp, ["On-Queue-Call"]) == Ok([doc.String("ann")])
+}
+
+/// One end-to-end budget covers both the shard lookup and the dispatcher ask:
+/// a slow shard lookup that uses up the budget returns `Busy` immediately
+/// without calling the dispatcher.
+pub fn status_view_enforces_single_end_to_end_budget_test() {
+  let c = cluster.new([], [])
+
+  assert status.view_with(
+      fn(_t) { shard.NotHeld },
+      Some(queue),
+      status_query.Counts,
+      500,
+      monotonic_ms,
+    )
+    == status.Elsewhere
+  assert status.view_with(
+      fn(_t) { shard.NotDispatched },
+      Some(queue),
+      status_query.Counts,
+      500,
+      monotonic_ms,
+    )
+    == status.Quiet
+  assert status.view_with(
+      fn(_t) { shard.TimedOut },
+      Some(queue),
+      status_query.Counts,
+      500,
+      monotonic_ms,
+    )
+    == status.Busy
+
+  // Lookup burns more than the 50 ms budget before returning the dispatcher.
+  let got =
+    status.view_with(
+      fn(timeout_ms) {
+        assert timeout_ms == 50
+        process.sleep(70)
+        shard.Found(c.dispatcher)
+      },
+      Some(queue),
+      status_query.Counts,
+      50,
+      monotonic_ms,
+    )
+  assert got == status.Busy
+}
+
+/// An acquiring or releasing local shard tree that times out on lookup stays
+/// silent (`NotHeld`) so a live holder on another node answers; only a
+/// confirmed consumer answers `TimedOut` (`Busy`).
+pub fn unconfirmed_local_shard_timeout_stays_silent_test() {
+  let shard_id = 61
+  let shard_name = shard.name(shard_id)
+  let ready = process.new_subject()
+  let blocked =
+    process.spawn_unlinked(fn() {
+      let _ = process.register(process.self(), shard_name)
+      process.send(ready, Nil)
+      process.sleep_forever()
+    })
+  let assert Ok(Nil) = process.receive(ready, 1000)
+
+  // Unconfirmed tree timing out -> NotHeld (status stays silent / Elsewhere).
+  shard_revoke_consuming(shard_id, blocked)
+  assert shard.lookup_dispatcher(shard_id, account, 30) == shard.NotHeld
+  assert status.view_with(
+      fn(t) { shard.lookup_dispatcher(shard_id, account, t) },
+      Some(queue),
+      status_query.Counts,
+      30,
+      monotonic_ms,
+    )
+    == status.Elsewhere
+
+  // Confirmed holder timing out -> TimedOut (status answers Busy).
+  shard_confirm_consuming(shard_id, blocked, Some(blocked))
+  assert shard.lookup_dispatcher(shard_id, account, 30) == shard.TimedOut
+  assert status.view_with(
+      fn(t) { shard.lookup_dispatcher(shard_id, account, t) },
+      Some(queue),
+      status_query.Counts,
+      30,
+      monotonic_ms,
+    )
+    == status.Busy
+
+  shard_revoke_consuming(shard_id, blocked)
+  process.kill(blocked)
+}
+
+@external(erlang, "callcenter_ffi", "shard_confirm_consuming")
+fn shard_confirm_consuming(
+  shard: Int,
+  tree: process.Pid,
+  listener: option.Option(process.Pid),
+) -> Nil
+
+@external(erlang, "callcenter_ffi", "shard_revoke_consuming")
+fn shard_revoke_consuming(shard: Int, tree: process.Pid) -> Nil
 
 @external(erlang, "callcenter_ffi", "monotonic_ms")
 fn monotonic_ms() -> Int

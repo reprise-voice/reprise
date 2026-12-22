@@ -12,8 +12,11 @@
 -export([event_category/1, event_category/2, set_event_category/2]).
 -export([event_name/1, event_name/2, set_event_name/2]).
 -export([joined_timestamp/1, joined_timestamp/2, set_joined_timestamp/2]).
+-export([offer_id/1, offer_id/2, set_offer_id/2]).
 -export([offer_timeout/1, offer_timeout/2, set_offer_timeout/2]).
 -export([queue_id/1, queue_id/2, set_queue_id/2]).
+-export([timestamp/1, timestamp/2, set_timestamp/2]).
+-export([timestamp_ms/1, timestamp_ms/2, set_timestamp_ms/2]).
 
 
 -include("kz_documents.hrl").
@@ -99,6 +102,18 @@ joined_timestamp(Doc, Default) ->
 set_joined_timestamp(Doc, JoinedTimestamp) ->
     kz_json:set_value([<<"Joined_Timestamp">>], JoinedTimestamp, Doc).
 
+-spec offer_id(doc()) -> kz_term:api_binary().
+offer_id(Doc) ->
+    offer_id(Doc, 'undefined').
+
+-spec offer_id(doc(), Default) -> binary() | Default.
+offer_id(Doc, Default) ->
+    kz_json:get_binary_value([<<"Offer_ID">>], Doc, Default).
+
+-spec set_offer_id(doc(), binary()) -> doc().
+set_offer_id(Doc, OfferId) ->
+    kz_json:set_value([<<"Offer_ID">>], OfferId, Doc).
+
 -spec offer_timeout(doc()) -> kz_term:api_integer().
 offer_timeout(Doc) ->
     offer_timeout(Doc, 'undefined').
@@ -122,3 +137,27 @@ queue_id(Doc, Default) ->
 -spec set_queue_id(doc(), binary()) -> doc().
 set_queue_id(Doc, QueueId) ->
     kz_json:set_value([<<"Queue_ID">>], QueueId, Doc).
+
+-spec timestamp(doc()) -> kz_term:api_integer().
+timestamp(Doc) ->
+    timestamp(Doc, 'undefined').
+
+-spec timestamp(doc(), Default) -> integer() | Default.
+timestamp(Doc, Default) ->
+    kz_json:get_integer_value([<<"Timestamp">>], Doc, Default).
+
+-spec set_timestamp(doc(), integer()) -> doc().
+set_timestamp(Doc, Timestamp) ->
+    kz_json:set_value([<<"Timestamp">>], Timestamp, Doc).
+
+-spec timestamp_ms(doc()) -> kz_term:api_integer().
+timestamp_ms(Doc) ->
+    timestamp_ms(Doc, 'undefined').
+
+-spec timestamp_ms(doc(), Default) -> integer() | Default.
+timestamp_ms(Doc, Default) ->
+    kz_json:get_integer_value([<<"Timestamp_Ms">>], Doc, Default).
+
+-spec set_timestamp_ms(doc(), integer()) -> doc().
+set_timestamp_ms(Doc, TimestampMs) ->
+    kz_json:set_value([<<"Timestamp_Ms">>], TimestampMs, Doc).

@@ -141,6 +141,18 @@ agent_ids_test_() ->
               ?assertNot(valid(<<"member_offer">>, lists:keystore(<<"Agent-IDs">>, 1, Message, {<<"Agent-IDs">>, [1]})))
       end).
 
+status_req_detail_test_() ->
+    with_platform(
+      fun() ->
+              Base = lists:keydelete(<<"Detail">>, 1, full(<<"status_req">>)),
+              ?assert(valid(<<"status_req">>, Base)),
+              ?assert(valid(<<"status_req">>, [{<<"Detail">>, <<"full">>} | Base])),
+              ?assert(valid(<<"status_req">>, [{<<"Detail">>, <<"counts">>} | Base])),
+              ?assert(valid(<<"status_req">>, [{<<"Detail">>, <<"waiting">>} | Base])),
+              ?assertNot(valid(<<"status_req">>, [{<<"Detail">>, <<"unknown">>} | Base])),
+              ?assertNot(valid(<<"status_req">>, [{<<"Detail">>, 'true'} | Base]))
+      end).
+
 %% --- Where each publisher sends ---------------------------------------------
 
 publishers_test_() ->

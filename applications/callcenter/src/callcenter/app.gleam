@@ -8,6 +8,7 @@
 import callcenter
 import callcenter/api
 import callcenter/db
+import callcenter/metrics
 import callcenter/shards
 import callcenter/system
 import gleam/dynamic.{type Dynamic}
@@ -22,6 +23,7 @@ pub fn start(
   _start_args: Dynamic,
 ) -> Result(Pid, String) {
   system.mark_kazoo_app()
+  metrics.begin_application()
   api.start()
   let _ = start_edges()
   let kz = system.live()

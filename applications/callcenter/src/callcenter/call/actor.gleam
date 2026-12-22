@@ -49,7 +49,10 @@ import callcenter/call/originate
 import callcenter/call/publishers
 import callcenter/call/recovery
 import callcenter/call/snapshots
+import callcenter/call/survey_limiter
 import callcenter/member as member_message
+import callcenter/metrics
+import callcenter/ownership.{type Token}
 import callcenter/recording
 import callcenter/records
 import callcenter/stall
@@ -61,8 +64,8 @@ import callcenter/types.{
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/atom
-import gleam/erlang/process.{type Subject}
-import gleam/erlang/reference
+import gleam/erlang/process.{type Pid, type Subject}
+import gleam/erlang/reference.{type Reference}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -95,6 +98,12 @@ pub type Message {
   )
   /// The dispatcher: ring these agents for the caller.
   Ring(request: OfferRequest)
+  /// The call's publisher dropped a pickup originate whose cutoff expired
+  /// before the command went out.
+  OriginateExpired(offer: OfferId)
+  /// The call's publisher failed to send a bounded pickup originate (channel
+  /// loss, rejection, or stale fence).
+  OriginateFailed(offer: OfferId, reason: String)
   /// The dispatcher: call this offer off.
   CallOff(offer: OfferId)
   /// The dispatcher: the caller's queue has been deleted.
@@ -109,8 +118,15 @@ pub type Message {
   /// a leg, `ecallmgr`'s answer to an originate or a command, the callflow
   /// action's answer to a hand-back.
   Heard(Value)
-  /// What the survey of a caller being recovered found.
-  Surveyed(survey: recovery.Survey)
+  /// What the survey of a caller being recovered found, correlated with the
+  /// survey ticket and ownership token that started it.
+  Surveyed(ticket: Reference, token: Token, survey: recovery.Survey)
+  Subscribe(
+    ticket: Reference,
+    token: Token,
+    legs: List(String),
+    ready: Subject(Bool),
+  )
   /// The call ids an audit found on no switch.
   Audited(gone: List(String))
   /// The call's own deadline, of the generation that set it.
@@ -120,8 +136,18 @@ pub type Message {
   /// Stop now, without touching the call: the shard is going.
   Stop(done: Subject(Nil))
   /// The shard is being handed over: answer once the call is steady
-  /// (`core.steady`), which may be at once.
-  Steady(done: Subject(Nil))
+  /// (`core.steady`) and its publisher barrier has completed or been cancelled.
+  Steady(done: Subject(publishers.BarrierResult))
+  /// Identified form used by `calls.quiesce_of`: tags the reply with `ref` and
+  /// this actor's own PID so each actor transitions at most once.
+  SteadyTracked(ref: Reference, done: Subject(SteadyReply))
+}
+
+/// Identified quiesce reply carrying the caller's request reference, the
+/// responding call actor's own PID, and its barrier outcome so `calls.quiesce`
+/// can correlate each actor's terminal signal at most once.
+pub type SteadyReply {
+  SteadyReply(ref: Reference, pid: Pid, result: publishers.BarrierResult)
 }
 
 /// What the effects of one step are performed with: the call as the actor
@@ -147,10 +173,27 @@ pub type Context {
     /// call's publisher drops its work by once the node has stood still
     /// since (`callcenter/stall`).
     since: Int,
+    /// Captured shard ownership token for this call actor's lifetime.
+    token: Token,
     /// The member of every passage the actor has had, by the passage's
     /// handoff id: the one whose departure is over (`HandedBack`) may not be
     /// the one the caller is in now.
     members: Dict(String, Member),
+    /// Callback invoked by the publisher when a pickup originate expires before
+    /// sending, so the actor resets `Offering` -> `Waiting` and replies
+    /// `Failed("too_late")` without originating any leg.
+    on_originate_expired: fn(OfferId) -> Nil,
+    /// Callback invoked by the publisher when a bounded pickup originate fails
+    /// to publish (channel loss, broker rejection, or stale fence).
+    on_originate_failed: fn(OfferId, String) -> Nil,
+    /// Clock used for pre-send pickup cutoff checks inside the publisher.
+    monotonic_ms: fn() -> Int,
+    /// Whether this actor's shard ownership is still fresh (`stall.fresh`).
+    fresh: fn() -> Bool,
+    /// Bounded originate sender (acquires channel within deadline, rechecks
+    /// deadline + freshness, sends via `publish_on`, returns error on failure).
+    publish_originate_bounded: fn(Value, Int, fn() -> Int, fn() -> Bool) ->
+      Result(Nil, String),
   )
 }
 
@@ -186,7 +229,8 @@ pub type Io {
     bind: fn(String) -> Nil,
     /// A caller's record and the account's channels, for finding out where
     /// a caller handed over stands. Run in a process of its own.
-    survey: fn(Member) -> recovery.Survey,
+    channels: fn(String) -> Option(events.Channels),
+    record: fn(Member) -> recovery.Recorded,
     /// Which of these call ids every switch says it does not carry. Run in
     /// a process of its own.
     audit: fn(List(String)) -> List(String),
@@ -194,20 +238,26 @@ pub type Io {
     address: fn() -> Option(String),
     /// Carry out one effect.
     perform: fn(Context, core.Effect) -> Nil,
-    /// Run a function once everything already performed for a call id, by
-    /// an actor started at the monotonic millisecond given, has gone out:
-    /// behind it at the call's publisher on a node, at once in the tests.
-    once_sent: fn(String, Int, fn() -> Nil) -> Nil,
+    /// Run a function once everything already performed for a call id under
+    /// `token` has gone out, reporting `Delivered` or `Cancelled(reason)`.
+    once_sent: fn(String, Token, fn(publishers.BarrierResult) -> Nil) -> Nil,
     /// Whether an actor started at this monotonic millisecond may still act
     /// for its shard: `stall.fresh` on a node.
     fresh: fn(Int) -> Bool,
+    /// Capture the shard ownership token when this call actor starts.
+    capture_token: fn(Int) -> Token,
   )
 }
 
 /// How an effect's publishing is handed over: the function that publishes,
-/// run from the call's publisher (`callcenter/call/publishers.of_call`).
+/// given the final `is_valid` ownership predicate right before `publish_on/3`.
 pub type Publish =
-  fn(fn() -> Nil) -> Nil
+  fn(fn(fn() -> Bool) -> Result(Nil, String)) -> Nil
+
+/// Like `Publish`, plus an `on_dropped(reason)` callback invoked once when the
+/// publisher rejects the submission before running it.
+pub type PublishWithDrop =
+  fn(fn(fn() -> Bool) -> Result(Nil, String), fn(String) -> Nil) -> Nil
 
 type State {
   State(
@@ -229,15 +279,19 @@ type State {
     /// whatever the caller joins for, they are handed back.
     quarantined: Bool,
     /// Whoever is waiting for the call to be steady.
-    steadying: List(Subject(Nil)),
+    steadying: List(fn(publishers.BarrierResult) -> Nil),
     /// When the actor started, in the VM's monotonic milliseconds.
     since: Int,
+    /// Captured shard consumer lifetime token.
+    token: Token,
     /// The member of every passage the actor has had and not handed back,
     /// by the passage's handoff id.
     members: Dict(String, Member),
     /// Whether the node has stood still since then, and the actor stopped
     /// acting for the call (`callcenter/stall`).
     fenced: Bool,
+    /// Active survey limiter ticket, if a recovery survey is in flight or queued.
+    active_survey: Option(Reference),
   )
 }
 
@@ -256,6 +310,8 @@ pub fn start(
   strikes: Int,
 ) -> Result(actor.Started(Subject(Message)), actor.StartError) {
   actor.new_with_initialiser(5000, fn(self) {
+    let since = io.monotonic_ms()
+    let token = io.capture_token(since)
     let state =
       State(
         call: core.new(account_id, call_id),
@@ -270,9 +326,11 @@ pub fn start(
         timer: None,
         quarantined: strikes >= quarantine_after,
         steadying: [],
-        since: io.monotonic_ms(),
+        since: since,
+        token: token,
         fenced: False,
         members: dict.new(),
+        active_survey: None,
       )
       |> bind(call_id)
     actor.initialised(state)
@@ -296,41 +354,103 @@ pub fn start(
 // --- The loop --------------------------------------------------------------
 
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
-  case message, state.fenced || !state.io.fresh(state.since) {
-    Stop(_), _ | _, False -> act(state, message)
-    // The node stood still since the actor started, and the caller's shard
-    // may be another node's now, whose own actor has the caller: what it is
-    // handed is dropped, and the caller, the legs, the dispatcher and the
-    // record hear nothing more from here. The shard's tree is ending, and
-    // this actor with it (`callcenter/stall`).
+  let valid = ownership.valid_with(state.token, state.io.fresh)
+  case message, state.fenced || !valid {
+    Stop(_), _ -> {
+      cancel_active_survey(state)
+      cancel_steadying(state.steadying, "stopped")
+      act(State(..state, steadying: [], active_survey: None), message)
+    }
+    _, False -> act(state, message)
+    Steady(done), True -> {
+      cancel_active_survey(state)
+      process.send(done, publishers.Cancelled("fenced"))
+      cancel_steadying(state.steadying, "fenced")
+      actor.continue(
+        State(..state, fenced: True, steadying: [], active_survey: None),
+      )
+    }
+    SteadyTracked(ref, done), True -> {
+      cancel_active_survey(state)
+      process.send(
+        done,
+        SteadyReply(
+          ref: ref,
+          pid: process.self(),
+          result: publishers.Cancelled("fenced"),
+        ),
+      )
+      cancel_steadying(state.steadying, "fenced")
+      actor.continue(
+        State(..state, fenced: True, steadying: [], active_survey: None),
+      )
+    }
+    // The node stood still or lost the shard's consumer generation since this
+    // actor started: drop everything and cancel any pending steady barriers.
     _, True -> {
+      cancel_active_survey(state)
+      cancel_steadying(state.steadying, "fenced")
       case state.fenced {
         True -> Nil
         False ->
           system.log(
             "call "
             <> state.call.call_id
-            <> ": this node stood still since its actor started:"
+            <> ": ownership revoked or node stalled since its actor started:"
             <> " the actor does nothing more for it",
           )
       }
-      actor.continue(State(..state, fenced: True))
+      actor.continue(
+        State(..state, fenced: True, steadying: [], active_survey: None),
+      )
     }
   }
+}
+
+fn cancel_active_survey(state: State) -> Nil {
+  case state.active_survey {
+    Some(ticket) -> survey_limiter.cancel_if_started(ticket)
+    None -> Nil
+  }
+}
+
+fn cancel_steadying(
+  waiting: List(fn(publishers.BarrierResult) -> Nil),
+  reason: String,
+) -> Nil {
+  list.each(waiting, fn(reply) { reply(publishers.Cancelled(reason)) })
 }
 
 /// What the actor does with a message while it may still act for the call.
 fn act(state: State, message: Message) -> actor.Next(State, Message) {
   case message {
     Stop(done) -> {
+      cancel_active_survey(state)
       process.send(done, Nil)
       actor.stop()
     }
     Unreadable -> actor.continue(state)
     Steady(done) ->
       actor.continue(steadied(
-        State(..state, steadying: [done, ..state.steadying]),
+        State(..state, steadying: [
+          fn(result) { process.send(done, result) },
+          ..state.steadying
+        ]),
       ))
+    SteadyTracked(ref, done) -> {
+      let actor_pid = process.self()
+      actor.continue(steadied(
+        State(..state, steadying: [
+          fn(result) {
+            process.send(
+              done,
+              SteadyReply(ref: ref, pid: actor_pid, result: result),
+            )
+          },
+          ..state.steadying
+        ]),
+      ))
+    }
     Wake(generation) if generation != state.generation -> actor.continue(state)
     _ -> {
       let now = state.io.now()
@@ -342,7 +462,10 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
           let #(call, effects) = core.step(state.call, input, clock)
           let state = State(..state, call: call)
           let context = context(state, request, now)
-          list.each(effects, carry_out(state, context, _))
+          let state =
+            list.fold(effects, state, fn(acc, effect) {
+              carry_out(acc, context, clock, effect)
+            })
           // A passage handed back is settled, and its member forgotten.
           let state =
             State(
@@ -356,7 +479,11 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
             )
           let state = steadied(state)
           case core.finished(call) {
-            True -> actor.stop()
+            True -> {
+              publishers.retire_node_call(state.call.call_id, state.token)
+              cancel_active_survey(state)
+              actor.stop()
+            }
             False -> actor.continue(sleep(state, clock))
           }
         }
@@ -374,10 +501,8 @@ fn steadied(state: State) -> State {
   case state.steadying, core.steady(state.call) {
     [], _ | _, False -> state
     waiting, True -> {
-      list.each(waiting, fn(done) {
-        state.io.once_sent(state.call.call_id, state.since, fn() {
-          process.send(done, Nil)
-        })
+      list.each(waiting, fn(reply) {
+        state.io.once_sent(state.call.call_id, state.token, reply)
       })
       State(..state, steadying: [])
     }
@@ -435,32 +560,67 @@ fn input_of(
       )
     }
     Ring(request) -> {
-      let prefix = originate.leg_prefix(request.id)
-      let endpoints = state.io.endpoints(request, prefix)
-      let state =
-        list.fold(dict.keys(originate.legs_of(endpoints)), state, bind)
-      let state =
-        State(
-          ..state,
-          reply_to: Some(request.reply_to),
-          originates: dict.insert(state.originates, prefix, request.id),
-        )
-      #(
-        state,
-        Some(
-          core.Ring(core.RingRequest(
-            offer: request.id,
-            agents: request.agents,
-            endpoints: endpoints,
-            ring_timeout_s: request.settings.ring_timeout_s,
-            grace_s: state.io.grace_s,
-            record: request.settings.record,
-            pickup: option.is_some(request.devices),
-          )),
-        ),
-        Some(request),
-      )
+      case is_expired(request.deadline_ms, state.io.monotonic_ms()) {
+        True -> {
+          process.send(request.reply_to, #(
+            request.id,
+            types.Failed(core.too_late_reason),
+          ))
+          #(state, None, None)
+        }
+        False -> {
+          let prefix = originate.leg_prefix(request.id)
+          let endpoints = state.io.endpoints(request, prefix)
+          // Recheck immediately after endpoint construction: building
+          // endpoints reads device/user docs and may have pushed us past the
+          // pickup deadline.
+          case is_expired(request.deadline_ms, state.io.monotonic_ms()) {
+            True -> {
+              process.send(request.reply_to, #(
+                request.id,
+                types.Failed(core.too_late_reason),
+              ))
+              #(state, None, None)
+            }
+            False -> {
+              let state =
+                list.fold(dict.keys(originate.legs_of(endpoints)), state, bind)
+              let state =
+                State(
+                  ..state,
+                  reply_to: Some(request.reply_to),
+                  originates: dict.insert(state.originates, prefix, request.id),
+                )
+              #(
+                state,
+                Some(
+                  core.Ring(core.RingRequest(
+                    offer: request.id,
+                    agents: request.agents,
+                    endpoints: endpoints,
+                    ring_timeout_s: request.settings.ring_timeout_s,
+                    grace_s: state.io.grace_s,
+                    record: request.settings.record,
+                    pickup: option.is_some(request.devices),
+                  )),
+                ),
+                Some(request),
+              )
+            }
+          }
+        }
+      }
     }
+    OriginateExpired(offer) -> #(
+      state,
+      Some(core.OriginateExpired(offer)),
+      None,
+    )
+    OriginateFailed(offer, reason) -> #(
+      state,
+      Some(core.OriginateFailed(offer, reason)),
+      None,
+    )
     CallOff(offer) -> #(state, Some(core.CallOff(offer)), None)
     QueueGone -> #(state, Some(core.QueueGone), None)
     Positioned(position, waiting, available) -> #(
@@ -469,15 +629,42 @@ fn input_of(
       None,
     )
     Heard(value) -> heard(state, value)
-    Surveyed(survey) -> {
-      // Every leg found is heard from before the call looks at it.
-      let state =
-        list.fold(recovery.leg_ids(survey, state.call.call_id), state, bind)
-      #(state, Some(core.Surveyed(survey)), None)
+    Subscribe(ticket, token, legs, ready) -> {
+      let valid =
+        state.active_survey == Some(ticket)
+        && token == state.token
+        && ownership.valid_with(token, state.io.fresh)
+      let state = case valid {
+        True -> list.fold(legs, state, bind)
+        False -> state
+      }
+      process.send(ready, valid)
+      #(state, None, None)
     }
+    Surveyed(ticket, token, survey) ->
+      case
+        state.active_survey == Some(ticket)
+        && token == state.token
+        && ownership.valid_with(token, state.io.fresh)
+      {
+        False -> #(state, None, None)
+        True -> {
+          let state = State(..state, active_survey: None)
+          case survey.channels {
+            None | Some(events.Channels(_, False)) ->
+              metrics.inc(metrics.recovery_retries)
+            Some(events.Channels(_, True)) -> Nil
+          }
+          #(state, Some(core.Surveyed(survey)), None)
+        }
+      }
     Audited(gone) -> #(state, Some(core.Audited(gone)), None)
     Wake(_) -> #(state, Some(core.Tick), None)
-    Unreadable | Stop(_) | Steady(_) -> #(state, None, None)
+    Unreadable | Stop(_) | Steady(_) | SteadyTracked(_, _) -> #(
+      state,
+      None,
+      None,
+    )
   }
 }
 
@@ -601,21 +788,122 @@ pub fn handoff(member: Member) -> core.Handoff {
   )
 }
 
+/// Discover the legs, subscribe in the actor (never in this worker), then
+/// confirm their state. An answer or hangup between discovery and binding
+/// will be in the second sample. Later events are buffered by Recovering.
+/// A newly discovered leg requires another attempt under the same deadline.
+fn survey(
+  io: Io,
+  member: Member,
+  subscribe: fn(List(String)) -> Bool,
+) -> recovery.Survey {
+  let sample = fn() {
+    recovery.Survey(
+      ..recovery.nothing(),
+      channels: io.channels(member.account_id),
+    )
+  }
+  let first = sample()
+  let legs = recovery.leg_ids(first, member.call_id)
+  let current = case legs {
+    [] -> first
+    _ ->
+      case subscribe(legs) {
+        False -> recovery.nothing()
+        True -> {
+          let checked = sample()
+          case
+            list.all(recovery.leg_ids(checked, member.call_id), fn(id) {
+              list.contains(legs, id)
+            })
+          {
+            True -> checked
+            False -> recovery.nothing()
+          }
+        }
+      }
+  }
+  case current.channels, legs {
+    None, [_, ..] -> recovery.nothing()
+    _, _ -> recovery.Survey(..current, record: io.record(member))
+  }
+}
+
 /// Carry out one effect. The survey and the audit are this process's own
 /// to start: each runs beside the actor, which goes on hearing the caller
 /// meanwhile, and its answer comes back here as a message.
-fn carry_out(state: State, context: Context, effect: core.Effect) -> Nil {
+fn carry_out(
+  state: State,
+  context: Context,
+  clock: core.Clock,
+  effect: core.Effect,
+) -> State {
   case effect, state.member {
     core.Survey, Some(member) -> {
+      cancel_active_survey(state)
       let io = state.io
       let self = state.self
+      let owner = process.self()
+      let ticket = reference.new()
+      let token = state.token
+      let deadline_ms = clock.now_ms + core.recover_ms
       let _ =
         process.spawn_unlinked(fn() {
-          process.send(self, Surveyed(io.survey(member)))
+          let result =
+            survey_limiter.run_if_started(
+              ticket,
+              member.account_id,
+              owner,
+              deadline_ms,
+              io.monotonic_ms,
+              fn() {
+                metrics.inc(metrics.recovery_surveys)
+                metrics.add_gauge(metrics.gauge_surveys_in_flight, 1)
+                let surveyed =
+                  metrics.time(metrics.hist_recovery_survey_us, fn() {
+                    survey(io, member, fn(legs) {
+                      let ready = process.new_subject()
+                      process.send(self, Subscribe(ticket, token, legs, ready))
+                      process.receive(
+                        ready,
+                        int.max(0, deadline_ms - io.monotonic_ms()),
+                      )
+                      == Ok(True)
+                    })
+                  })
+                metrics.add_gauge(metrics.gauge_surveys_in_flight, -1)
+                surveyed
+              },
+            )
+          case result {
+            Ok(surveyed) ->
+              process.send(self, Surveyed(ticket, token, surveyed))
+            Error("cancelled") | Error("limiter_stopped") -> Nil
+            Error(reason) ->
+              process.send(
+                self,
+                Surveyed(
+                  ticket,
+                  token,
+                  recovery.Survey(
+                    channels: None,
+                    record: recovery.RecordUnreadable(reason),
+                  ),
+                ),
+              )
+          }
         })
-      Nil
+      State(..state, active_survey: Some(ticket))
     }
-    core.Survey, None -> process.send(state.self, Surveyed(recovery.nothing()))
+    core.Survey, None -> {
+      cancel_active_survey(state)
+      let ticket = reference.new()
+      process.send(
+        state.self,
+        Surveyed(ticket, state.token, recovery.nothing()),
+      )
+      State(..state, active_survey: Some(ticket))
+    }
     core.Audit(call_ids), _ -> {
       let io = state.io
       let self = state.self
@@ -623,9 +911,12 @@ fn carry_out(state: State, context: Context, effect: core.Effect) -> Nil {
         process.spawn_unlinked(fn() {
           process.send(self, Audited(io.audit(call_ids)))
         })
-      Nil
+      state
     }
-    _, _ -> state.io.perform(context, effect)
+    _, _ -> {
+      state.io.perform(context, effect)
+      state
+    }
   }
 }
 
@@ -639,7 +930,18 @@ fn bind(state: State, call_id: String) -> State {
   }
 }
 
+fn is_expired(deadline_ms: Option(Int), now_ms: Int) -> Bool {
+  case deadline_ms {
+    Some(deadline) -> now_ms > deadline
+    None -> False
+  }
+}
+
 fn context(state: State, request: Option(OfferRequest), now: Int) -> Context {
+  let self = state.self
+  let since = state.since
+  let token = state.token
+  let fresh_fn = state.io.fresh
   Context(
     account_id: state.call.account_id,
     call_id: state.call.call_id,
@@ -650,8 +952,25 @@ fn context(state: State, request: Option(OfferRequest), now: Int) -> Context {
     request: request,
     grace_s: state.io.grace_s,
     now: now,
-    since: state.since,
+    since: since,
+    token: token,
     members: state.members,
+    on_originate_expired: fn(offer) {
+      process.send(self, OriginateExpired(offer))
+    },
+    on_originate_failed: fn(offer, reason) {
+      process.send(self, OriginateFailed(offer, reason))
+    },
+    monotonic_ms: state.io.monotonic_ms,
+    fresh: fn() { ownership.valid_with(token, fresh_fn) },
+    publish_originate_bounded: fn(payload, deadline, now_ms, is_fresh) {
+      publishers.publish_originate_bounded(
+        payload:,
+        deadline_ms: deadline,
+        now_ms:,
+        fresh: is_fresh,
+      )
+    },
   )
 }
 
@@ -677,10 +996,25 @@ fn sleep(state: State, clock: core.Clock) -> State {
 
 // --- The node ----------------------------------------------------------------
 
-/// The actor's reach on a node. `shard` is the caller's shard's: a caller
-/// who left or is leaving a queue is told there, which tells the
-/// dispatcher, and their member settled there.
+/// The actor's reach on a node (unbound shard token; use `live_on_shard` for
+/// shard-owned call actors).
 pub fn live(kz: Kazoo, shard: Shard) -> Io {
+  live_with_token(kz, shard, ownership.Unbound)
+}
+
+/// The actor's reach on a specific shard: captures the shard's current
+/// confirmed consumer generation when each call actor starts.
+pub fn live_on_shard(kz: Kazoo, shard_id: Int, shard: Shard) -> Io {
+  live_with_token(kz, shard, fn(_since) {
+    ownership.current(shard_id) |> option.unwrap(ownership.Revoked)
+  })
+}
+
+fn live_with_token(
+  kz: Kazoo,
+  shard: Shard,
+  capture_token: fn(Int) -> Token,
+) -> Io {
   Io(
     now: modb.now,
     monotonic_ms: monotonic_ms,
@@ -700,12 +1034,8 @@ pub fn live(kz: Kazoo, shard: Shard) -> Io {
     },
     grace_s: kz.config.get_int("offer_grace_s", 5),
     bind: bind_call,
-    survey: fn(member: Member) {
-      recovery.Survey(
-        channels: snapshots.channels(member.account_id),
-        record: records.read(kz, member) |> recovery.record,
-      )
-    },
+    channels: snapshots.refresh,
+    record: fn(member) { records.read(kz, member) |> recovery.record },
     audit: fn(call_ids) {
       list.filter(call_ids, fn(call_id) {
         events.channel_status(app: system.category, call_id: call_id) == Ok([])
@@ -713,17 +1043,22 @@ pub fn live(kz: Kazoo, shard: Shard) -> Io {
     },
     address: fn() { reply_address() |> option.from_result },
     perform: fn(context: Context, effect) {
-      perform(
+      perform_with_drop(
         context,
         effect,
         shard,
-        publishers.of_call(context.call_id, context.since),
+        publishers.of_call_token_with_drop(
+          context.call_id,
+          context.token,
+          context.fresh,
+        ),
       )
     },
-    once_sent: fn(call_id, since, then) {
-      publishers.of_call(call_id, since)(then)
+    once_sent: fn(call_id, token, then) {
+      publishers.barrier_of_call_token(call_id, token, fn() { True })(then)
     },
     fresh: stall.fresh,
+    capture_token: capture_token,
   )
 }
 
@@ -736,24 +1071,52 @@ pub fn perform(
   shard: Shard,
   publish: Publish,
 ) -> Nil {
+  perform_with_drop(context, effect, shard, fn(run, _on_dropped) {
+    publish(run)
+  })
+}
+
+/// Carry out one effect on a node, invoking `on_dropped` if a deadline-bounded
+/// pickup submission is dropped before execution (unavailable channel, revoked,
+/// or missing publisher).
+pub fn perform_with_drop(
+  context: Context,
+  effect: core.Effect,
+  shard: Shard,
+  publish_with_drop: PublishWithDrop,
+) -> Nil {
+  let publish = fn(run) { publish_with_drop(run, fn(_) { Nil }) }
   case effect, context.caller {
-    core.Play(media), Some(caller) -> publish(fn() { call.play(caller, media) })
+    core.Play(media), Some(caller) ->
+      publish(fn(is_valid) {
+        run_guarded_call(caller, is_valid, fn(guarded) {
+          call.play(guarded, media)
+        })
+      })
+    core.Announce([]), Some(_caller) -> Nil
     core.Announce(items), Some(caller) ->
-      publish(fn() { announce.play(caller, items) })
+      publish(fn(is_valid) {
+        run_guarded_call(caller, is_valid, fn(guarded) {
+          announce.play(guarded, items)
+        })
+      })
     core.Hold(moh), Some(caller) ->
-      publish(fn() { announce.resume_hold(caller, moh) })
+      publish(fn(is_valid) {
+        run_guarded_call(caller, is_valid, fn(guarded) {
+          announce.resume_hold(guarded, moh)
+        })
+      })
     core.Bridge(leg), Some(caller) ->
-      publish(fn() { bridge(context, caller, leg) })
+      publish(fn(is_valid) { bridge(context, caller, leg, is_valid) })
     core.Mark(vars), Some(caller) ->
-      publish(fn() { command(context, caller, set_now(vars)) })
+      publish(fn(is_valid) { command(context, caller, set_now(vars), is_valid) })
     core.Confirm(msg_id), Some(caller) ->
-      publish(fn() { command(context, caller, noop(msg_id, "now")) })
+      publish(fn(is_valid) {
+        command(context, caller, noop(msg_id, "now"), is_valid)
+      })
     core.Record(agent_id, at), Some(caller) ->
       case context.member {
         Some(member) -> {
-          // The account's settings are read here, in the actor: the
-          // publisher runs every call's work in turn, and waits on as little
-          // as it can.
           let recorded =
             recording.of_answer(
               caller,
@@ -763,9 +1126,11 @@ pub fn perform(
               agent_id,
               at,
             )
-          publish(fn() { call.start_recording(caller, recorded) })
-          // The passage's record names the recording, which is what finds
-          // media_mgr's `call_recording` document of it again.
+          publish(fn(is_valid) {
+            run_guarded_call(caller, is_valid, fn(guarded) {
+              call.start_recording(guarded, recorded)
+            })
+          })
           records.recorded(
             member,
             recording.name(member.queue_id, member.call_id, at),
@@ -773,15 +1138,97 @@ pub fn perform(
         }
         None -> Nil
       }
-    core.HangUpCaller, Some(caller) -> publish(fn() { call.hangup(caller) })
+    core.HangUpCaller, Some(caller) ->
+      publish(fn(is_valid) {
+        run_guarded_call(caller, is_valid, fn(guarded) { call.hangup(guarded) })
+      })
     core.Barrier(msg_id), Some(caller) ->
-      publish(fn() { command(context, caller, noop(msg_id, "flush")) })
+      publish(fn(is_valid) {
+        command(context, caller, noop(msg_id, "flush"), is_valid)
+      })
     core.Probe(msg_id), Some(caller) ->
-      publish(fn() { command(context, caller, noop(msg_id, "now")) })
-    core.Originate(_offer, endpoints, _ring_timeout_s), _ ->
-      publish(fn() { originate_legs(context, endpoints) })
+      publish(fn(is_valid) {
+        command(context, caller, noop(msg_id, "now"), is_valid)
+      })
+    core.Originate(offer, endpoints, _ring_timeout_s), _ ->
+      case context.request {
+        Some(types.OfferRequest(deadline_ms: Some(deadline), agents: agents, ..)) ->
+          publish_with_drop(
+            fn(is_valid) {
+              case originate_payload(context, endpoints) {
+                None -> {
+                  context.on_originate_failed(offer, "missing_request")
+                  Error("missing_request")
+                }
+                Some(payload) ->
+                  case
+                    context.publish_originate_bounded(
+                      payload,
+                      deadline,
+                      context.monotonic_ms,
+                      fn() { context.fresh() && is_valid() },
+                    )
+                  {
+                    Ok(Nil) -> {
+                      case context.reply_to {
+                        Some(reply_to) ->
+                          process.send(reply_to, #(
+                            offer,
+                            types.OfferRinging(agents),
+                          ))
+                        None -> Nil
+                      }
+                      Ok(Nil)
+                    }
+                    Error(reason) if reason == core.too_late_reason -> {
+                      context.on_originate_expired(offer)
+                      Error(reason)
+                    }
+                    Error(reason) -> {
+                      system.log_error(
+                        "call "
+                        <> context.call_id
+                        <> ": bounded pickup originate failed ("
+                        <> int.to_string(list.length(endpoints))
+                        <> " endpoint(s)): "
+                        <> reason,
+                      )
+                      context.on_originate_failed(offer, reason)
+                      Error(reason)
+                    }
+                  }
+              }
+            },
+            fn(reason) {
+              case context.monotonic_ms() > deadline {
+                True -> context.on_originate_expired(offer)
+                False -> context.on_originate_failed(offer, reason)
+              }
+            },
+          )
+        _no_deadline ->
+          publish(fn(is_valid) { originate_legs(context, endpoints, is_valid) })
+      }
     core.HangUpLegs(legs), _ ->
-      publish(fn() { list.each(legs, hang_up_leg(context, _)) })
+      publish(fn(is_valid) {
+        list.fold(legs, Ok(Nil), fn(acc, leg) {
+          case hang_up_leg(context, leg, is_valid) {
+            Ok(Nil) -> acc
+            Error(reason) -> Error(reason)
+          }
+        })
+      })
+    core.Tell(offer, types.OfferRinging(_) as reply), _ ->
+      case context.request {
+        // For deadline-bounded pickups, `OfferRinging` is sent from the
+        // publisher closure only after the pre-send cutoff check passes.
+        Some(types.OfferRequest(deadline_ms: Some(_), ..)) -> Nil
+        _ ->
+          case context.reply_to {
+            Some(reply_to) -> process.send(reply_to, #(offer, reply))
+            None -> Nil
+          }
+      }
     core.Tell(offer, reply), _ ->
       case context.reply_to {
         Some(reply_to) -> process.send(reply_to, #(offer, reply))
@@ -850,9 +1297,9 @@ pub fn perform(
         Error(Nil) -> Nil
       }
     core.Continue(handoff, branch), _ ->
-      publish(fn() { continue(context, handoff, branch) })
+      publish(fn(is_valid) { continue(context, handoff, branch, is_valid) })
     core.Resume(handoff, branch), _ ->
-      publish(fn() { resume(context, handoff, branch) })
+      publish(fn(is_valid) { resume(context, handoff, branch, is_valid) })
     core.Log(message), _ -> system.log(message)
     core.LogError(message), _ -> system.log_error(message)
     // A command for a caller this actor never had the call of: nothing to
@@ -874,8 +1321,18 @@ pub fn perform(
 /// bridge runs none. The agent's
 /// leg parks too when the caller hangs up, and the actor hangs it up then,
 /// as it does at the end of every call.
-fn bridge(context: Context, caller: Call, leg: String) -> Nil {
-  command(context, caller, noop("callcenter-flush-" <> leg, "flush"))
+fn bridge(
+  context: Context,
+  caller: Call,
+  leg: String,
+  is_valid: fn() -> Bool,
+) -> Result(Nil, String) {
+  use Nil <- result.try(command(
+    context,
+    caller,
+    noop("callcenter-flush-" <> leg, "flush"),
+    is_valid,
+  ))
   command(
     context,
     caller,
@@ -889,6 +1346,7 @@ fn bridge(context: Context, caller: Call, leg: String) -> Nil {
       #("Hangup-After-Pickup", doc.Bool(False)),
       #("Publish-Usurp", doc.Bool(False)),
     ]),
+    is_valid,
   )
 }
 
@@ -916,10 +1374,15 @@ fn set_now(vars: List(#(String, Value))) -> Value {
   ])
 }
 
-fn command(context: Context, caller: Call, command: Value) -> Nil {
-  case send_command(caller, doc.to_string(command)) {
-    Ok(Nil) -> Nil
-    Error(reason) ->
+fn command(
+  context: Context,
+  caller: Call,
+  command: Value,
+  is_valid: fn() -> Bool,
+) -> Result(Nil, String) {
+  case send_command_guarded(caller, doc.to_string(command), is_valid) {
+    Ok(Nil) -> Ok(Nil)
+    Error(reason) -> {
       system.log_error(
         "call "
         <> context.call_id
@@ -928,13 +1391,17 @@ fn command(context: Context, caller: Call, command: Value) -> Nil {
         <> ": "
         <> reason,
       )
+      Error(reason)
+    }
   }
 }
 
-/// One `originate_req` for the offer being rung.
-fn originate_legs(context: Context, endpoints: List(Value)) -> Nil {
+fn originate_payload(
+  context: Context,
+  endpoints: List(Value),
+) -> Option(Value) {
   case context.request {
-    None -> Nil
+    None -> None
     Some(request) -> {
       let member = request.member
       let ring =
@@ -956,43 +1423,58 @@ fn originate_legs(context: Context, endpoints: List(Value)) -> Nil {
           cid_prefix: request.settings.cid_prefix,
           server_id: context.address,
         )
-      let payload =
-        doc.merge(
-          amqp.default_headers(
-            app: system.category,
-            category: "resource",
-            name: "originate_req",
-          ),
-          originate.request(ring, endpoints),
-        )
-      case
-        publishers.publish(
-          module: "resource",
-          function: "originate_req",
-          payload:,
-        )
-      {
-        Ok(Nil) -> Nil
-        Error(reason) ->
-          system.log_error(
-            "call "
-            <> member.call_id
-            <> ": could not ring "
-            <> int.to_string(list.length(endpoints))
-            <> " endpoint(s): "
-            <> amqp.error_to_string(reason),
-          )
-      }
+      Some(doc.merge(
+        amqp.default_headers(
+          app: system.category,
+          category: "resource",
+          name: "originate_req",
+        ),
+        originate.request(ring, endpoints),
+      ))
     }
   }
 }
 
-/// Hang one leg up by name on the caller's switch: `call_command` hangup,
-/// which `ecallmgr` runs as `uuid_kill`: allowed by default, and refused only
-/// if `node_call_command_allowed_applications.callcenter.hangup` in
-/// system_config/ecallmgr is false. A leg
-/// that has gone already is nothing to it.
-fn hang_up_leg(context: Context, leg: String) -> Nil {
+/// One `originate_req` for the offer being rung.
+fn originate_legs(
+  context: Context,
+  endpoints: List(Value),
+  is_valid: fn() -> Bool,
+) -> Result(Nil, String) {
+  case originate_payload(context, endpoints) {
+    None -> Ok(Nil)
+    Some(payload) ->
+      case
+        publishers.publish_guarded(
+          module: "resource",
+          function: "originate_req",
+          payload:,
+          valid: is_valid,
+        )
+      {
+        Ok(Nil) -> Ok(Nil)
+        Error(reason) -> {
+          let err = amqp.error_to_string(reason)
+          system.log_error(
+            "call "
+            <> context.call_id
+            <> ": could not ring "
+            <> int.to_string(list.length(endpoints))
+            <> " endpoint(s): "
+            <> err,
+          )
+          Error(err)
+        }
+      }
+  }
+}
+
+/// Hang one leg up by name on the caller's switch.
+fn hang_up_leg(
+  context: Context,
+  leg: String,
+  is_valid: fn() -> Bool,
+) -> Result(Nil, String) {
   let node = case context.member {
     Some(member) -> switch_of(member)
     None -> None
@@ -1018,9 +1500,6 @@ fn hang_up_leg(context: Context, leg: String) -> Nil {
         ),
         #("Call-ID", Some(doc.String(leg))),
         #("FreeSWITCH-Node", option.map(node, doc.String)),
-        // `kz_api` refuses a command with no `Server-ID`, and a node that
-        // is shutting down may have no address left: the hangup goes all the
-        // same, and its answer nowhere.
         #(
           "Server-ID",
           Some(
@@ -1029,17 +1508,27 @@ fn hang_up_leg(context: Context, leg: String) -> Nil {
         ),
       ]),
     )
-  case publishers.publish(module: "switch", function: "fs_command", payload:) {
-    Ok(Nil) -> Nil
-    Error(reason) ->
+  case
+    publishers.publish_guarded(
+      module: "switch",
+      function: "fs_command",
+      payload:,
+      valid: is_valid,
+    )
+  {
+    Ok(Nil) -> Ok(Nil)
+    Error(reason) -> {
+      let err = amqp.error_to_string(reason)
       system.log_error(
         "call "
         <> context.call_id
         <> ": could not hang up leg "
         <> leg
         <> ": "
-        <> amqp.error_to_string(reason),
+        <> err,
       )
+      Error(err)
+    }
   }
 }
 
@@ -1052,15 +1541,22 @@ fn switch_of(member: Member) -> Option(String) {
 
 /// Hand the caller back to the callflow action: `member_continue` at its
 /// Controller-Queue, answered at this actor's address.
-fn continue(context: Context, handoff: core.Handoff, branch: String) -> Nil {
+fn continue(
+  context: Context,
+  handoff: core.Handoff,
+  branch: String,
+  is_valid: fn() -> Bool,
+) -> Result(Nil, String) {
   case handoff.reply_to, context.member {
-    "", _ | _, None ->
+    "", _ | _, None -> {
       system.log_error(
         "call "
         <> context.call_id
         <> ": no callflow to hand back to on "
         <> branch,
       )
+      Error("no_callflow")
+    }
     reply_to, Some(member) -> {
       let payload =
         doc.merge(
@@ -1079,23 +1575,27 @@ fn continue(context: Context, handoff: core.Handoff, branch: String) -> Nil {
           ]),
         )
       case
-        publishers.publish_to(
+        publishers.publish_to_guarded(
           target: reply_to,
           module: system.category,
           function: "member_continue",
           payload: payload,
+          valid: is_valid,
         )
       {
-        Ok(Nil) -> Nil
-        Error(reason) ->
+        Ok(Nil) -> Ok(Nil)
+        Error(reason) -> {
+          let err = amqp.error_to_string(reason)
           system.log_error(
             "call "
             <> member.call_id
             <> ": could not hand it back on "
             <> branch
             <> ": "
-            <> amqp.error_to_string(reason),
+            <> err,
           )
+          Error(err)
+        }
       }
     }
   }
@@ -1135,9 +1635,14 @@ pub fn resumed_flow(handoff: core.Handoff, branch: String) -> Option(Value) {
 /// the end of the callflow, which hangs up. The core publishes this again
 /// while it does not see the resume taken; the hang-up here ends the watch
 /// with the channel.
-fn resume(context: Context, handoff: core.Handoff, branch: String) -> Nil {
+fn resume(
+  context: Context,
+  handoff: core.Handoff,
+  branch: String,
+  is_valid: fn() -> Bool,
+) -> Result(Nil, String) {
   case context.member, resumed_flow(handoff, branch) {
-    None, _ -> Nil
+    None, _ -> Ok(Nil)
     Some(member), None -> {
       system.log(
         "call "
@@ -1147,8 +1652,11 @@ fn resume(context: Context, handoff: core.Handoff, branch: String) -> Nil {
         <> ": hanging up",
       )
       case context.caller {
-        Some(caller) -> call.hangup(caller)
-        None -> Nil
+        Some(caller) ->
+          run_guarded_call(caller, is_valid, fn(guarded) {
+            call.hangup(guarded)
+          })
+        None -> Ok(Nil)
       }
     }
     Some(member), Some(flow) -> {
@@ -1166,18 +1674,26 @@ fn resume(context: Context, handoff: core.Handoff, branch: String) -> Nil {
           ]),
         )
       case
-        publishers.publish(module: "callflow", function: "resume", payload:)
+        publishers.publish_guarded(
+          module: "callflow",
+          function: "resume",
+          payload:,
+          valid: is_valid,
+        )
       {
-        Ok(Nil) -> Nil
-        Error(reason) ->
+        Ok(Nil) -> Ok(Nil)
+        Error(reason) -> {
+          let err = amqp.error_to_string(reason)
           system.log_error(
             "call "
             <> member.call_id
             <> ": could not resume it on "
             <> branch
             <> ": "
-            <> amqp.error_to_string(reason),
+            <> err,
           )
+          Error(err)
+        }
       }
     }
   }
@@ -1195,5 +1711,16 @@ fn kapi_payload(message: Dynamic) -> Result(Dynamic, Nil)
 @external(erlang, "callcenter_ffi", "reply_address")
 fn reply_address() -> Result(String, Nil)
 
-@external(erlang, "callcenter_ffi", "send_command")
-fn send_command(caller: Call, json: String) -> Result(Nil, String)
+@external(erlang, "callcenter_ffi", "send_command_guarded")
+fn send_command_guarded(
+  caller: Call,
+  json: String,
+  valid: fn() -> Bool,
+) -> Result(Nil, String)
+
+@external(erlang, "callcenter_ffi", "run_guarded_call")
+fn run_guarded_call(
+  caller: Call,
+  valid: fn() -> Bool,
+  action: fn(Call) -> a,
+) -> Result(Nil, String)

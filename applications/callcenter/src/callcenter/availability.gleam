@@ -107,6 +107,25 @@ pub fn logged_out() -> AgentAvailability {
 
 // --- Reading ---------------------------------------------------------------
 
+/// The agent's active login session identifier, if any (read from the cached
+/// `callcenter_agent` document).
+pub fn login_id(
+  kz: Kazoo,
+  account_id: String,
+  agent_id: String,
+) -> Result(Option(String), Error) {
+  case
+    kz.datamgr.open_cache_doc(
+      kazoo.account_db(account_id),
+      records.agent_document_id(agent_id),
+    )
+  {
+    Ok(document) -> Ok(records.agent_login_id(document))
+    Error(kazoo.NotFound) -> Ok(None)
+    Error(reason) -> Error(reason)
+  }
+}
+
 /// One agent's availability.
 ///
 /// An agent with no document is logged out, which is the same answer as a
@@ -375,7 +394,20 @@ fn write(
   current: AgentAvailability,
   changed: AgentAvailability,
 ) -> Result(AgentAvailability, Error) {
-  use _saved <- result.try(save(kz, account_id, agent_id, base, changed))
+  let new_login_id = case
+    starts_a_new_login(current.availability, changed.availability)
+  {
+    True -> Some(records.new_login_id(changed.timestamp))
+    False -> None
+  }
+  use _saved <- result.try(save(
+    kz,
+    account_id,
+    agent_id,
+    base,
+    changed,
+    new_login_id,
+  ))
   let to = changed.availability
   records.status_change(
     account_id,
@@ -385,10 +417,9 @@ fn write(
     source_to_string(changed.source),
     changed.timestamp,
   )
-  case starts_a_new_login(current.availability, to) {
-    True -> records.reset_counters(account_id, agent_id)
-    False -> Nil
-  }
+  // Counters, `counters_since`, and `counters_login_id` were already reset
+  // atomically inside `save` above on a new login; do not queue a redundant
+  // async reset that could race and overwrite a subsequent same-second login.
   presence(kz, account_id, agent_id, to)
   publish(account_id, agent_id, changed)
   Ok(changed)
@@ -490,6 +521,7 @@ fn disown_attempt(
               previous: Some(LoggedOut),
               held_break: None,
             ),
+            None,
           )
           |> result.replace(True)
         _, _ -> Ok(False)
@@ -551,25 +583,33 @@ fn save(
   agent_id: String,
   base: Value,
   availability: AgentAvailability,
+  new_login_id: Option(String),
 ) -> Result(Value, Error) {
   let doc_id = records.agent_document_id(agent_id)
-  kz.datamgr.save_doc(
-    kazoo.account_db(account_id),
+  let document =
     base
-      |> doc.set(["_id"], doc.String(doc_id))
-      |> doc.set(["pvt_type"], doc.String(records.agent_type))
-      |> doc.set(["pvt_account_id"], doc.String(account_id))
-      |> doc.set(["agent_id"], doc.String(agent_id))
-      |> doc.set(
-        ["availability"],
-        doc.String(to_string(availability.availability)),
-      )
-      |> doc.set(["timestamp"], doc.Int(availability.timestamp))
-      |> doc.set(["source"], doc.String(source_to_string(availability.source)))
-      |> set_previous(availability.previous)
-      |> set_break_ends(availability.break_ends)
-      |> set_held_break(availability.held_break),
-  )
+    |> doc.set(["_id"], doc.String(doc_id))
+    |> doc.set(["pvt_type"], doc.String(records.agent_type))
+    |> doc.set(["pvt_account_id"], doc.String(account_id))
+    |> doc.set(["agent_id"], doc.String(agent_id))
+    |> doc.set(
+      ["availability"],
+      doc.String(to_string(availability.availability)),
+    )
+    |> doc.set(["timestamp"], doc.Int(availability.timestamp))
+    |> doc.set(["source"], doc.String(source_to_string(availability.source)))
+    |> set_previous(availability.previous)
+    |> set_break_ends(availability.break_ends)
+    |> set_held_break(availability.held_break)
+  let document = case new_login_id {
+    Some(lid) ->
+      document
+      |> doc.set(["counters"], records.counters_to_value(records.no_counters()))
+      |> doc.set(["counters_since"], doc.Int(availability.timestamp))
+      |> doc.set(["counters_login_id"], doc.String(lid))
+    None -> document
+  }
+  kz.datamgr.save_doc(kazoo.account_db(account_id), document)
 }
 
 fn set_held_break(document: Value, held: Option(HeldBreak)) -> Value {

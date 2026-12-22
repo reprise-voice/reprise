@@ -168,6 +168,14 @@ pub fn kazoo(fake: Fake) -> Kazoo {
           _ -> default
         }
       },
+      get_bool: fn(key, default) {
+        case actor.call(subject, timeout, ConfigGet(key, _)) {
+          Ok(doc.Bool(value)) -> value
+          Ok(doc.String("true")) -> True
+          Ok(doc.String("false")) -> False
+          _ -> default
+        }
+      },
       get_string: fn(key, default) {
         case actor.call(subject, timeout, ConfigGet(key, _)) {
           Ok(doc.String(value)) -> value

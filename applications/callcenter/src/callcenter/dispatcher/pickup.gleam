@@ -44,6 +44,7 @@
 //// once, which leaves the caller waiting as a supervisor who did not answer
 //// does.
 
+import callcenter/call/originate
 import callcenter/closed
 import callcenter/dispatcher/offers
 import callcenter/dispatcher/publish
@@ -51,6 +52,7 @@ import callcenter/dispatcher/settings
 import callcenter/dispatcher/state.{
   type Offer, type State, type Wait, Offer, Pickup, State, is_pickup_offer,
 }
+import callcenter/metrics
 import callcenter/records
 import callcenter/system
 import callcenter/types.{
@@ -152,6 +154,7 @@ fn teller(done: Subject(Answer)) -> fn(Result(Int, String)) -> Nil {
     process.send(done, case result {
       Ok(ring_timeout_s) -> Ringing(ring_timeout_s)
       Error(reason) if reason == not_waiting -> NotWaiting
+      Error(reason) if reason == too_late -> TooLate
       Error(reason) -> NotStarted(reason)
     })
   }
@@ -162,6 +165,10 @@ const not_waiting = "not_waiting"
 
 /// Why nothing rang, when the caller's actor ended without a word.
 pub const offer_down = "offer_down"
+
+/// Why nothing rang, when the pickup cutoff expired in registry, actor or
+/// publisher before the originate was sent.
+pub const too_late = "too_late"
 
 fn ring(
   state: State,
@@ -189,65 +196,105 @@ fn ring(
       ),
       reply_to: state.replies,
       devices: Some(request.device_ids),
+      deadline_ms: Some(answer_by),
     )
-  case state.start_offer(asked) |> result.map(offers.monitored) {
-    Error(reason) -> {
-      system.log_error(
-        "could not ring supervisor "
-        <> request.supervisor_id
-        <> " for call "
-        <> member.call_id
-        <> ": "
-        <> reason,
-      )
-      process.send(done, NotStarted(reason))
+  // Check the cutoff again immediately before starting the ring: reading the
+  // queue settings above may have pushed us past the requester's deadline.
+  case monotonic_ms() > answer_by {
+    True -> {
+      process.send(done, TooLate)
       state
     }
-    Ok(pid) -> {
-      system.log(
-        "ringing supervisor "
-        <> request.supervisor_id
-        <> " ("
-        <> request.target_type
-        <> " "
-        <> request.target_id
-        <> ") for call "
-        <> member.call_id
-        <> " in queue "
-        <> member.queue_id,
-      )
-      records.pickup_offered(member, request.supervisor_id, now, id)
-      let offer =
-        Offer(
-          id: id,
-          queue_id: member.queue_id,
-          member: member,
-          agents: [request.supervisor_id],
-          ringing: [request.supervisor_id],
-          started_at: now,
-          ceiling: now + ring_timeout_s + state.config.offer_grace_s,
-          connected: None,
-          pid: Some(pid),
-          rung: False,
-          called_off: False,
-        )
+    False ->
+      case state.start_offer(asked) |> result.map(offers.monitored) {
+        Error(reason) if reason == too_late -> {
+          process.send(done, TooLate)
+          state
+        }
+        Error(reason) -> {
+          system.log_error(
+            "could not ring supervisor "
+            <> request.supervisor_id
+            <> " for call "
+            <> member.call_id
+            <> ": "
+            <> reason,
+          )
+          process.send(done, NotStarted(reason))
+          state
+        }
+        Ok(pid) -> {
+          system.log(
+            "ringing supervisor "
+            <> request.supervisor_id
+            <> " ("
+            <> request.target_type
+            <> " "
+            <> request.target_id
+            <> ") for call "
+            <> member.call_id
+            <> " in queue "
+            <> member.queue_id,
+          )
+          records.pickup_offered(member, request.supervisor_id, now, id)
+          let offer =
+            Offer(
+              id: id,
+              queue_id: member.queue_id,
+              member: member,
+              agents: [request.supervisor_id],
+              ringing: [request.supervisor_id],
+              started_at: now,
+              ceiling: now + ring_timeout_s + state.config.offer_grace_s,
+              connected: None,
+              pid: Some(pid),
+              rung: False,
+              called_off: False,
+              leg_prefix: Some(originate.leg_prefix(id)),
+              logins: dict.new(),
+            )
+          State(
+            ..state,
+            offers: dict.insert(state.offers, member.call_id, offer),
+            busy: offers.hold(state, id, [request.supervisor_id]),
+            pickups: dict.insert(
+              state.pickups,
+              member.call_id,
+              Pickup(
+                id: id,
+                target_type: request.target_type,
+                target_id: request.target_id,
+                tell: Some(teller(done)),
+                answer_by: answer_by,
+              ),
+            ),
+          )
+        }
+      }
+  }
+}
+
+/// Tell whoever asked for a pickup an explicit `Answer` once.
+fn tell_answer(state: State, id: OfferId, answer: Answer) -> State {
+  case dict.get(state.pickups, id.call_id) {
+    Ok(Pickup(tell: Some(tell), ..) as pickup) if pickup.id == id -> {
+      case answer {
+        Ringing(timeout) -> tell(Ok(timeout))
+        NotWaiting -> tell(Error(not_waiting))
+        NotStarted(reason) -> tell(Error(reason))
+        TooLate -> tell(Error(too_late))
+        BeingOffered | SupervisorBusy -> tell(Error(too_late))
+      }
       State(
         ..state,
-        offers: dict.insert(state.offers, member.call_id, offer),
-        busy: offers.hold(state, id, [request.supervisor_id]),
         pickups: dict.insert(
           state.pickups,
-          member.call_id,
-          Pickup(
-            id: id,
-            target_type: request.target_type,
-            target_id: request.target_id,
-            tell: Some(teller(done)),
-            answer_by: answer_by,
-          ),
+          id.call_id,
+          Pickup(..pickup, tell: None),
         ),
       )
     }
+    _told_or_gone -> state
   }
 }
 
@@ -400,6 +447,18 @@ pub fn replied(state: State, id: OfferId, reply: OfferReply) -> State {
         Busy(_) -> tell(state, id, Error("busy")) |> unanswered(offer, "busy")
         Rejected(_) ->
           tell(state, id, Error("reject")) |> unanswered(offer, "reject")
+        Failed(reason) if reason == too_late -> {
+          system.log_error(
+            "the pickup of call "
+            <> id.call_id
+            <> " expired before originating: clearing reservation",
+          )
+          // Preserve `TooLate` for the requester while settling the recorded
+          // supervisor offer and closing any superseded passage so recovery
+          // never sees an open supervisor offer.
+          tell_answer(state, id, TooLate)
+          |> failed(offer, reason)
+        }
         Failed(reason) -> {
           system.log_error(
             "the pickup of call " <> id.call_id <> " failed: " <> reason,
@@ -436,10 +495,16 @@ fn rung(state: State, offer: Offer, late: Bool) -> State {
     True, _, _ -> state
     False, _, True -> offers.call_off_once(state, ringing)
     False, _, False -> {
-      publish.call(state.config.account_id, "member_offer", offer.member, [
-        #("Agent-IDs", doc.List(list.map(offer.agents, doc.String))),
-        #("Offer-Timeout", doc.Int(ring_timeout_s)),
-      ])
+      publish.call_for(
+        state.config.fresh,
+        state.config.account_id,
+        "member_offer",
+        offer.member,
+        [
+          #("Agent-IDs", doc.List(list.map(offer.agents, doc.String))),
+          #("Offer-Timeout", doc.Int(ring_timeout_s)),
+        ],
+      )
       state
     }
   }
@@ -460,14 +525,28 @@ fn answered(
   // the supervisor's phone rang has replaced, kept for the end; the records
   // stay the offer's.
   let delivery = offers.held(state, member).delivery
-  records.picked_up(member, supervisor, agent_call_id, at)
-  records.offer_outcome(member, supervisor, "answered")
+  records.picked_up_for(member, supervisor, agent_call_id, offer.leg_prefix, at)
   offers.close_if_superseded(state, offer, answered: True)
-  publish.call(state.config.account_id, "member_connected", member, [
+  let base_conn = [
     #("Agent-ID", doc.String(supervisor)),
     #("Agent-Call-ID", doc.String(agent_call_id)),
     #("Answered-Timestamp", doc.Int(at)),
-  ])
+    #("Timestamp-Ms", doc.Int(metrics.wall_ms())),
+  ]
+  let conn_fields = case offer.leg_prefix {
+    Some(prefix) if prefix != "" -> [
+      #("Offer-ID", doc.String(prefix)),
+      ..base_conn
+    ]
+    _ -> base_conn
+  }
+  publish.call_for(
+    state.config.fresh,
+    state.config.account_id,
+    "member_connected",
+    member,
+    conn_fields,
+  )
   system.log(
     "supervisor " <> supervisor <> " picked up call " <> member.call_id,
   )
@@ -490,7 +569,14 @@ fn answered(
 /// The supervisor's phone came back without them: the caller is waiting as
 /// they were, and nobody missed anything.
 fn unanswered(state: State, offer: Offer, outcome: String) -> State {
-  records.offer_outcome(offer.member, supervisor_of(offer), outcome)
+  records.offer_outcome_for(
+    offer.member,
+    supervisor_of(offer),
+    offer.leg_prefix,
+    outcome,
+    False,
+    state.config.now(),
+  )
   offers.close_if_superseded(state, offer, answered: False)
   forget(state, offer)
 }
@@ -498,7 +584,12 @@ fn unanswered(state: State, offer: Offer, outcome: String) -> State {
 /// The supervisor's phone never rang, or its ring broke: the same, with the
 /// offer `failed` and why, as an agent's is.
 fn failed(state: State, offer: Offer, reason: String) -> State {
-  records.offer_failed(offer.member, supervisor_of(offer), reason)
+  records.offer_failed_for(
+    offer.member,
+    supervisor_of(offer),
+    offer.leg_prefix,
+    reason,
+  )
   offers.close_if_superseded(state, offer, answered: False)
   forget(state, offer)
 }
@@ -508,13 +599,33 @@ fn failed(state: State, offer: Offer, reason: String) -> State {
 fn ended(state: State, offer: Offer, result: EndResult, at: Int) -> State {
   let member = offer.member
   state.config.settle(member)
-  records.ended(member, result, at)
+  case offer.connected {
+    Some(#(supervisor, agent_call_id, answered_at)) ->
+      records.ended_connected(
+        member,
+        result,
+        at,
+        supervisor,
+        agent_call_id,
+        offer.leg_prefix,
+        answered_at,
+        None,
+      )
+    None -> records.ended_unconnected(member, result, at)
+  }
   closed.note(member, result, at)
-  publish.call(state.config.account_id, "member_result", member, [
-    #("Result", doc.String(records.result_to_string(result))),
-    #("Ended-Timestamp", doc.Int(at)),
-    #("Agent-ID", doc.String(supervisor_of(offer))),
-  ])
+  publish.call_for(
+    state.config.fresh,
+    state.config.account_id,
+    "member_result",
+    member,
+    [
+      #("Result", doc.String(records.result_to_string(result))),
+      #("Ended-Timestamp", doc.Int(at)),
+      #("Timestamp-Ms", doc.Int(metrics.wall_ms())),
+      #("Agent-ID", doc.String(supervisor_of(offer))),
+    ],
+  )
   forget(state, offer)
 }
 

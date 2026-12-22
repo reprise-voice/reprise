@@ -7,6 +7,15 @@
             "description": "Account the event belongs to",
             "type": "string"
         },
+        "Detail": {
+            "description": "How much state to return: full lists (default), counts only, or waiting count only",
+            "enum": [
+                "full",
+                "counts",
+                "waiting"
+            ],
+            "type": "string"
+        },
         "Event-Category": {
             "enum": [
                 "callcenter"

@@ -4,6 +4,7 @@
 //// what the call does about each.
 
 import callcenter/call/core.{type Input}
+import callcenter/call/originate
 import callcenter/call/recovery
 import callcenter/records
 import callcenter/types
@@ -13,9 +14,9 @@ import gleam/option.{type Option, None, Some}
 import kazoo/doc.{type Value}
 import kazoo/events
 import support/call_script.{
-  answer_marking, at, at_ms, barrier_done, bridged_to, call_id, departing,
-  departure_marked, event, fresh, gone, handoff, key, last, marks_ran, offer,
-  parked, phase_name, ring, script, settings, t0, waiting,
+  answer_marking, at, at_ms, audited, barrier_done, bridged_to, call_id,
+  departing, departure_marked, event, fresh, gone, handoff, key, last, marks_ran,
+  offer, parked, phase_name, ring, script, settings, t0, waiting,
 }
 
 const prefix = "0a1b2c3d4e5f6a7b8c9d0e1f"
@@ -517,7 +518,10 @@ pub fn a_ring_found_is_taken_on_test() {
   assert last(done)
     == [
       core.Hold(Some("support-hold")),
-      core.Present(Some(id), types.PresentRinging(["ann"], t0 + 13, False)),
+      core.Present(
+        Some(id),
+        types.PresentRinging(["ann"], t0 + 13, False, Some(prefix)),
+      ),
     ]
   assert phase_name(call) == "ringing"
 
@@ -562,7 +566,10 @@ pub fn a_parked_leg_found_is_marked_then_bridged_test() {
     let #(call, done, id) = recovered(rows, None, marks)
     assert last(done)
       == [
-        core.Present(Some(id), types.PresentRinging(["ann"], t0 + 13, False)),
+        core.Present(
+          Some(id),
+          types.PresentRinging(["ann"], t0 + 13, False, Some(prefix)),
+        ),
         ..answer_marking("ann", answered, leg("1"))
       ]
       as name
@@ -600,7 +607,12 @@ pub fn marks_seen_to_run_while_finding_out_test() {
     ])
   assert last(done)
     == list.flatten([
-      [core.Present(Some(id), types.PresentRinging(["ann"], t0 + 13, False))],
+      [
+        core.Present(
+          Some(id),
+          types.PresentRinging(["ann"], t0 + 13, False, Some(prefix)),
+        ),
+      ],
       answer_marking("ann", t0 + 1, leg("1")),
       [core.Bridge(leg("1"))],
     ])
@@ -852,7 +864,19 @@ pub fn a_rejoin_to_a_running_actor_says_so_test() {
     script(waiting(), [#(ring(id, ["ann"], endpoints, False), at(10))])
   let #(_call, done) = script(ringing, [#(rejoin("h1", found_as()), at(11))])
   assert done
-    == [[core.Present(Some(id), types.PresentRinging(["ann"], t0 + 30, False))]]
+    == [
+      [
+        core.Present(
+          Some(id),
+          types.PresentRinging(
+            ["ann"],
+            t0 + 30,
+            False,
+            Some(originate.leg_prefix(id)),
+          ),
+        ),
+      ],
+    ]
 }
 
 /// A member of the passage a connected caller is in, delivered again, is
@@ -890,4 +914,77 @@ pub fn a_quarantined_caller_is_handed_back_test() {
       #(barrier_done("h1"), at(1)),
     ])
   assert last(done) == [core.Continue(handoff("h1"), "no_agents")]
+}
+
+pub fn an_unsaved_bridge_is_reported_before_its_end_test() {
+  let rows = [
+    caller_row(Some(leg("1"))),
+    leg_row("1", "ann", True, Some(call_id)),
+  ]
+  let open =
+    records.Passage(
+      offer: Some(records.Offered(["ann"], t0, Some(prefix), False)),
+      answered: None,
+      agent_id: None,
+      agent_call_id: None,
+      picked_up: False,
+      ended: None,
+      cancelled: None,
+      cancel_reason: None,
+    )
+  let #(call, done, id) = recovered(rows, Some(open), [])
+  assert last(done)
+    == [
+      core.Present(
+        Some(id),
+        types.PresentRinging(["ann"], t0 + 13, False, Some(prefix)),
+      ),
+      core.Tell(id, types.Answered("ann", leg("1"), t0 + 1)),
+    ]
+  let #(call, done) =
+    audited(call, [#(core.Tick, at_ms(1000 + core.recover_soon_ms))])
+  assert last(done) == [core.Audit([call_id, leg("1")])]
+  let #(_, done) =
+    script(call, [#(core.Audited([leg("1")]), at(4)), #(core.Tick, at(6))])
+  assert list.contains(last(done), core.HangUpCaller)
+  assert list.contains(
+    last(done),
+    core.Tell(id, types.Ended(types.Completed, t0 + 4)),
+  )
+
+  // A superseded attempt for the same agent cannot win the current one.
+  let other =
+    records.Passage(
+      ..open,
+      offer: Some(records.Offered(["ann"], t0, Some("other"), False)),
+    )
+  let #(_, other_done, other_id) = recovered(rows, Some(other), [])
+  assert last(other_done)
+    == [
+      core.Present(
+        Some(other_id),
+        types.PresentConnected("ann", leg("1"), t0 + 1, False),
+      ),
+    ]
+}
+
+pub fn a_live_bridge_for_this_passage_can_precede_the_offer_write_test() {
+  let device =
+    row(leg("1"), Some(call_id), True, [
+      #("Queue-Call-ID", doc.String(call_id)),
+      #("Queue-Offer-ID", doc.String(prefix)),
+      #("Queue-Joined-Timestamp", doc.Int(t0)),
+      #("Queue-Offer-Deadline", doc.Int(t0 + 13)),
+      #("Agent-ID", doc.String("ann")),
+    ])
+  let rows = [caller_row(Some(leg("1"))), device]
+  let #(_, done, id) = recovered(rows, None, [])
+  assert last(done)
+    == [
+      core.Present(
+        Some(id),
+        types.PresentRinging(["ann"], t0 + 13, False, Some(prefix)),
+      ),
+      core.Tell(id, types.Answered("ann", leg("1"), t0 + 1)),
+    ]
 }

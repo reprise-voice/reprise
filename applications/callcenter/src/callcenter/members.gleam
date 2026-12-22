@@ -21,11 +21,14 @@
 //// whichever holds it hears it here.
 
 import callcenter/shards
+import gleam/erlang/process.{type Pid}
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import kazoo/amqp
 import kazoo/doc.{type Value}
-import kazoo/listener.{type Listener, Limited}
+import kazoo/listener.{type Info, type Listener, Limited}
 import kazoo/nodes
 
 /// The queue a node consumes while it is a member.
@@ -33,14 +36,12 @@ pub fn queue(node: String) -> String {
   "callcenter.node." <> node
 }
 
-/// How a node's queue is declared, by its listener and by whoever asks after
-/// it: two declarations that differ are refused by the broker.
+/// How a node's queue is declared by its own listener.
 ///
 /// Not durable and deleted with its last consumer, so that a node that has
-/// gone leaves nothing behind but, at most, the empty queue a peer's question
-/// made, which the next broker restart takes away. A want is only worth
-/// anything while its sender is waiting for an answer, so they expire and
-/// never pile up.
+/// gone leaves nothing behind: peers inspect it passively (`shards.probe_passive`)
+/// rather than re-declaring it. A want is only worth anything while its sender
+/// is waiting for an answer, so they expire and never pile up.
 pub fn declared(listener: Listener, queue: String) -> Listener {
   listener.queue(
     listener,
@@ -57,14 +58,26 @@ pub fn declared(listener: Listener, queue: String) -> Listener {
 /// dropped, and its sender will have sent another.
 const want_ttl_ms = 15_000
 
-/// Each member sends each other one want a tick at most.
+/// A pass coalesces requested shards per peer. Bound queued requests
+/// across ticks, explicit looks and the limited follow-up passes.
 const wants_kept = 64
 
 /// This node's listener: consuming its queue is being a member, and what
 /// arrives on it is other members asking for shards, handed to `wanted` as
-/// the asker and the shards it asked for.
+/// the asker and the shards it asked for. Stops normally if the calling owner
+/// process exits.
 pub fn listener(
   node: String,
+  wanted: fn(String, List(Int)) -> Nil,
+) -> Listener {
+  listener_for(node, process.self(), wanted)
+}
+
+/// Same as `listener`, bound to an explicit long-lived `owner` pid whose exit
+/// stops this listener.
+pub fn listener_for(
+  node: String,
+  owner: Pid,
   wanted: fn(String, List(Int)) -> Nil,
 ) -> Listener {
   listener.new()
@@ -74,6 +87,14 @@ pub fn listener(
     case decode_want(value) {
       Ok(#(from, asked)) -> wanted(from, asked)
       Error(Nil) -> Nil
+    }
+  })
+  |> listener.on_info(fn(info) {
+    // `gen_listener` traps exits, so an owner that ended would otherwise leave
+    // this consuming `callcenter.node.<node>` for a dead placement.
+    case is_owner_exit(info, owner) {
+      True -> stop_normally()
+      False -> Nil
     }
   })
 }
@@ -138,19 +159,46 @@ pub fn candidates(self: String) -> List(String) {
   |> list.unique
 }
 
-/// Those of `names` whose queue has a consumer, asked of the broker one by
-/// one. `Error` when the broker could not be asked: nobody can be said to be
-/// a member, or not, then.
+/// Those of `names` whose queue has a consumer, passively probed on the broker
+/// one by one so dead peers' queues are never recreated. `Error` when the
+/// broker could not be asked (timeout or transport failure): nobody is evicted
+/// on an incomplete answer.
 pub fn present(names: List(String)) -> Result(List(String), String) {
+  present_with(names, fn(name) { shards.probe_passive(queue(name)) })
+}
+
+/// Same as `present`, parameterized over the passive queue probe for testing.
+pub fn present_with(
+  names: List(String),
+  probe: fn(String) -> Result(Option(#(Int, Int)), String),
+) -> Result(List(String), String) {
   list.try_fold(names, [], fn(present, name) {
-    case shards.declare_described(declared(listener.new(), queue(name))) {
-      Ok(#(_waiting, consumers)) if consumers > 0 -> Ok([name, ..present])
-      Ok(_nobody) -> Ok(present)
+    case probe(name) {
+      Ok(Some(#(_waiting, consumers))) if consumers > 0 -> Ok([name, ..present])
+      Ok(Some(_nobody)) -> Ok(present)
+      Ok(None) -> Ok(present)
       Error(reason) ->
-        Error("could not ask after " <> queue(name) <> ": " <> reason)
+        // An Erlang call failure can contain the full AMQP command and
+        // stack. Report the listener and a bounded category only.
+        Error("could not ask after " <> queue(name) <> ": " <> category(reason))
     }
   })
   |> result.map(list.reverse)
+}
+
+fn category(reason: String) -> String {
+  case reason {
+    "release_timeout" | "unavailable" | "no_channel" -> reason
+    _ ->
+      case
+        string.contains(reason, "timeout"),
+        string.contains(reason, "noproc")
+      {
+        True, _ -> "timeout"
+        _, True -> "noproc"
+        _, _ -> "probe_failed"
+      }
+  }
 }
 
 /// The names worth asking the broker about: those `kz_nodes` names, and
@@ -177,3 +225,14 @@ pub fn worth_asking(
 pub fn now(self: String, known: List(String)) -> Result(List(String), String) {
   present(worth_asking(candidates(self), known))
 }
+
+/// Whether a decoded listener info term is an exit signal from `owner`.
+pub fn is_owner_exit_info(info: Info, owner: Pid) -> Bool {
+  is_owner_exit(info, owner)
+}
+
+@external(erlang, "callcenter_ffi", "is_exit_from")
+fn is_owner_exit(info: Info, owner: Pid) -> Bool
+
+@external(erlang, "callcenter_ffi", "stop_normally")
+fn stop_normally() -> Nil

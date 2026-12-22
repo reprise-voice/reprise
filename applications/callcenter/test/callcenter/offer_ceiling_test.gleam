@@ -3,11 +3,15 @@
 //// hears first.
 
 import callcenter/dispatcher
-import callcenter/types.{OfferRinging}
+import callcenter/records
+import callcenter/types.{Answered, Completed, Ended, OfferRinging}
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/process.{type Pid}
+import gleam/list
 import kazoo/doc
 import support/cluster
+import support/fake_activity
+import support/fake_calls
 import support/fake_offer
 
 /// Ann alone, stood down after one miss into `logged_out`, so that "was she
@@ -73,3 +77,56 @@ fn suspend(pid: Pid) -> Dynamic
 
 @external(erlang, "sys", "resume")
 fn resume(pid: Pid) -> Dynamic
+
+/// A tick can be ahead of the final reply in the mailbox even when the
+/// actor that sent the reply has already exited.
+pub fn a_queued_tick_cannot_overtake_the_terminal_reply_test() {
+  let c = strict()
+  let member = cluster.member("queued", "support", 0, cluster.start_of_time)
+  cluster.writing_records(c, fn() {
+    cluster.arrive_as(c, member)
+    cluster.reply(
+      c,
+      "queued",
+      Answered("ann", "leg", cluster.start_of_time + 1),
+    )
+    let assert Ok(pid) = process.subject_owner(c.dispatcher)
+    let _ = suspend(pid)
+    process.send(c.dispatcher, dispatcher.Tick)
+    fake_offer.reply_last(c.offers, Ended(Completed, cluster.start_of_time + 9))
+    fake_offer.finished(c.offers)
+    let _ = resume(pid)
+    cluster.sync(c)
+  })
+  assert cluster.settled(c) == ["queued"]
+  let assert Ok(saved) = cluster.stored_record(c, 0, records.passage_id(member))
+  assert doc.get_string(saved, ["result"]) == Ok("completed")
+}
+
+pub fn queued_activity_changes_share_one_pass_before_a_read_test() {
+  let c = strict()
+  let assert Ok(pid) = process.subject_owner(c.dispatcher)
+  let _ = suspend(pid)
+  let before = fake_activity.reads(c.activity)
+  list.each(list.repeat(Nil, 50), fn(_) {
+    process.send(c.dispatcher, dispatcher.Changed)
+  })
+  let _ = resume(pid)
+  cluster.sync(c)
+  // One pass and the read for Report.
+  assert fake_activity.reads(c.activity) == before + 2
+}
+
+pub fn a_failed_join_retries_on_the_tick_without_phantom_offers_test() {
+  let c = strict()
+  fake_calls.refusing_joins(c.calls)
+  cluster.arrive(c, "lost", "support", 0, 0)
+  cluster.changed(c)
+  cluster.changed(c)
+  assert cluster.joined(c) == [#("lost", False)]
+  assert fake_offer.count(c.offers) == 0
+  cluster.tick(c)
+  assert cluster.joined(c) == [#("lost", False), #("lost", True)]
+  assert cluster.waiting(c) == ["lost"]
+  assert fake_offer.count(c.offers) == 0
+}

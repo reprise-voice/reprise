@@ -39,9 +39,17 @@
             "description": "When the caller entered the queue, in Gregorian seconds: which of the call's passages through the queue this is about",
             "type": "integer"
         },
+        "Offer-ID": {
+            "description": "Stable offer attempt identifier (leg prefix)",
+            "type": "string"
+        },
         "Queue-ID": {
             "description": "Queue the event belongs to",
             "type": "string"
+        },
+        "Timestamp-Ms": {
+            "description": "When the connection occurred, in Unix epoch milliseconds",
+            "type": "integer"
         }
     },
     "required": [

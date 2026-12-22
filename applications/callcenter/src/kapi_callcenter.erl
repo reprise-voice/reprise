@@ -99,6 +99,8 @@
 
 -export([publish_member_call/2, publish_member_call/3
         ,prepare_member_call/2
+        ,prepare_event/2
+        ,prepare_targeted/3
         ,publish_member_cancel/2, publish_member_cancel/3
         ,publish_member_offer/1, publish_member_offer/2
         ,publish_member_connected/1, publish_member_connected/2
@@ -401,7 +403,11 @@ member_offer_definition() ->
                                                             ,<<"Agent-IDs">>
                                                             ,<<"Offer-Timeout">>
                                                             ]}
-              ,{fun kapi_definition:set_optional_headers/2, [<<"Joined-Timestamp">>]}
+              ,{fun kapi_definition:set_optional_headers/2, [<<"Joined-Timestamp">>
+                                                            ,<<"Timestamp">>
+                                                            ,<<"Timestamp-Ms">>
+                                                            ,<<"Offer-ID">>
+                                                            ]}
               ,{fun kapi_definition:set_values/2
                ,kapi_definition:event_type_headers(?CATEGORY, EventName)
                }
@@ -411,6 +417,9 @@ member_offer_definition() ->
                                                  ,{<<"Agent-IDs">>, fun kz_term:is_ne_binaries/1}
                                                  ,{<<"Offer-Timeout">>, fun is_integer/1}
                                                  ,{<<"Joined-Timestamp">>, fun is_integer/1}
+                                                 ,{<<"Timestamp">>, fun is_integer/1}
+                                                 ,{<<"Timestamp-Ms">>, fun is_integer/1}
+                                                 ,{<<"Offer-ID">>, fun is_binary/1}
                                                  ]}
               ],
     kapi_definition:setters(Setters).
@@ -434,7 +443,10 @@ member_connected_definition() ->
                                                             ,<<"Agent-Call-ID">>
                                                             ,<<"Answered-Timestamp">>
                                                             ]}
-              ,{fun kapi_definition:set_optional_headers/2, [<<"Joined-Timestamp">>]}
+              ,{fun kapi_definition:set_optional_headers/2, [<<"Joined-Timestamp">>
+                                                            ,<<"Timestamp-Ms">>
+                                                            ,<<"Offer-ID">>
+                                                            ]}
               ,{fun kapi_definition:set_values/2
                ,kapi_definition:event_type_headers(?CATEGORY, EventName)
                }
@@ -445,6 +457,8 @@ member_connected_definition() ->
                                                  ,{<<"Agent-Call-ID">>, fun is_binary/1}
                                                  ,{<<"Answered-Timestamp">>, fun is_integer/1}
                                                  ,{<<"Joined-Timestamp">>, fun is_integer/1}
+                                                 ,{<<"Timestamp-Ms">>, fun is_integer/1}
+                                                 ,{<<"Offer-ID">>, fun is_binary/1}
                                                  ]}
               ],
     kapi_definition:setters(Setters).
@@ -479,6 +493,7 @@ member_result_definition() ->
               ,{fun kapi_definition:set_optional_headers/2, [?KEY_AGENT_ID
                                                             ,<<"Agent-Call-ID">>
                                                             ,<<"Joined-Timestamp">>
+                                                            ,<<"Timestamp-Ms">>
                                                             ]}
               ,{fun kapi_definition:set_values/2
                ,[{<<"Result">>, ?RESULTS}
@@ -492,6 +507,7 @@ member_result_definition() ->
                                                  ,{<<"Agent-Call-ID">>, fun is_binary/1}
                                                  ,{<<"Ended-Timestamp">>, fun is_integer/1}
                                                  ,{<<"Joined-Timestamp">>, fun is_integer/1}
+                                                 ,{<<"Timestamp-Ms">>, fun is_integer/1}
                                                  ]}
               ],
     kapi_definition:setters(Setters).
@@ -740,7 +756,11 @@ agent_offer_definition() ->
                                                             ,?KEY_CALL_ID
                                                             ,<<"Offer-Timeout">>
                                                             ]}
-              ,{fun kapi_definition:set_optional_headers/2, []}
+              ,{fun kapi_definition:set_optional_headers/2, [<<"Timestamp">>
+                                                            ,<<"Timestamp-Ms">>
+                                                            ,<<"Offer-ID">>
+                                                            ,<<"Eligibility-To-Offer-Ms">>
+                                                            ]}
               ,{fun kapi_definition:set_values/2
                ,kapi_definition:event_type_headers(?CATEGORY, EventName)
                }
@@ -749,6 +769,10 @@ agent_offer_definition() ->
                                                  ,{?KEY_AGENT_ID, fun is_binary/1}
                                                  ,{?KEY_CALL_ID, fun is_binary/1}
                                                  ,{<<"Offer-Timeout">>, fun is_integer/1}
+                                                 ,{<<"Timestamp">>, fun is_integer/1}
+                                                 ,{<<"Timestamp-Ms">>, fun is_integer/1}
+                                                 ,{<<"Offer-ID">>, fun is_binary/1}
+                                                 ,{<<"Eligibility-To-Offer-Ms">>, fun is_integer/1}
                                                  ]}
               ],
     kapi_definition:setters(Setters).
@@ -776,7 +800,9 @@ agent_answered_definition() ->
                                                             ,<<"Agent-Call-ID">>
                                                             ,<<"Answered-Timestamp">>
                                                             ]}
-              ,{fun kapi_definition:set_optional_headers/2, []}
+              ,{fun kapi_definition:set_optional_headers/2, [<<"Timestamp-Ms">>
+                                                            ,<<"Offer-ID">>
+                                                            ]}
               ,{fun kapi_definition:set_values/2
                ,kapi_definition:event_type_headers(?CATEGORY, EventName)
                }
@@ -786,6 +812,8 @@ agent_answered_definition() ->
                                                  ,{?KEY_CALL_ID, fun is_binary/1}
                                                  ,{<<"Agent-Call-ID">>, fun is_binary/1}
                                                  ,{<<"Answered-Timestamp">>, fun is_integer/1}
+                                                 ,{<<"Timestamp-Ms">>, fun is_integer/1}
+                                                 ,{<<"Offer-ID">>, fun is_binary/1}
                                                  ]}
               ],
     kapi_definition:setters(Setters).
@@ -867,6 +895,11 @@ queue_stats_definition() ->
 
 %%------------------------------------------------------------------------------
 %% @doc Ask for an account's live call center state, optionally for one queue.
+%%
+%% `Detail' is optional: omitted or `<<"full">>' returns waiting callers,
+%% agents and `On-Queue-Call'; `<<"counts">>' returns only `Waiting-Count' and
+%% `Agents-Available' (when vouched); `<<"waiting">>' returns only
+%% `Waiting-Count' without reading agent activity.
 %% @end
 %%------------------------------------------------------------------------------
 -spec status_req_definition() -> kapi_definition:api().
@@ -882,12 +915,17 @@ status_req_definition() ->
               ,{fun kapi_definition:set_validate_fun/2, fun status_req_v/1}
               ,{fun kapi_definition:set_publish_fun/2, fun publish_status_req/1}
               ,{fun kapi_definition:set_required_headers/2, [?KEY_ACCOUNT_ID]}
-              ,{fun kapi_definition:set_optional_headers/2, [?KEY_QUEUE_ID]}
+              ,{fun kapi_definition:set_optional_headers/2, [?KEY_QUEUE_ID
+                                                            ,<<"Detail">>
+                                                            ]}
               ,{fun kapi_definition:set_values/2
-               ,kapi_definition:event_type_headers(?CATEGORY, EventName)
+               ,[{<<"Detail">>, [<<"full">>, <<"counts">>, <<"waiting">>]}
+                 | kapi_definition:event_type_headers(?CATEGORY, EventName)
+                ]
                }
               ,{fun kapi_definition:set_types/2, [{?KEY_ACCOUNT_ID, fun is_binary/1}
                                                  ,{?KEY_QUEUE_ID, fun is_binary/1}
+                                                 ,{<<"Detail">>, fun is_binary/1}
                                                  ]}
               ],
     kapi_definition:setters(Setters).
@@ -1546,6 +1584,79 @@ prepare_to_queue(Queue, Req, Definition, ContentType, Props) ->
                                       ,ContentType
                                       ,[{'delivery_mode', 2} | Props]
                                       ).
+
+%% @doc Prepare an exchange event without publishing so a guarded publisher can
+%% resolve its channel, recheck ownership, and send via `publish_on/3'.
+-spec prepare_event(kz_term:ne_binary(), kz_term:api_terms()) ->
+          {'ok', {kz_term:ne_binary(), kz_term:ne_binary(), iolist(), kz_term:proplist()}}
+          | {'error', any()}.
+prepare_event(Event, Req) ->
+    case event_spec(Event, Req) of
+        {'ok', {RoutingKey, Definition}} ->
+            case kz_api:prepare_api_payload(Req
+                                           ,kapi_definition:values(Definition)
+                                           ,kapi_definition:build_fun(Definition)
+                                           )
+            of
+                {'ok', Payload} -> {'ok', {?EXCHANGE, RoutingKey, Payload, []}};
+                {'error', Reason} -> {'error', Reason}
+            end;
+        {'error', Reason} ->
+            {'error', Reason}
+    end.
+
+%% @doc Prepare a targeted callcenter message (`member_continue',
+%% `member_continuing', `status_resp', `pickup_resp') without publishing.
+-spec prepare_targeted(kz_term:ne_binary(), kz_term:ne_binary(), kz_term:api_terms()) ->
+          {'ok', {kz_term:ne_binary(), kz_term:ne_binary(), iolist(), kz_term:proplist()}}
+          | {'error', any()}.
+prepare_targeted(Queue, Event, Req) ->
+    case targeted_definition(Event) of
+        {'ok', Definition} ->
+            case kz_api:prepare_api_payload(Req
+                                           ,kapi_definition:values(Definition)
+                                           ,kapi_definition:build_fun(Definition)
+                                           )
+            of
+                {'ok', Payload} -> {'ok', {<<"targeted">>, Queue, Payload, []}};
+                {'error', Reason} -> {'error', Reason}
+            end;
+        {'error', Reason} ->
+            {'error', Reason}
+    end.
+
+event_spec(<<"member_offer">>, Req) ->
+    {'ok', {call_routing_key(account_id(Req), call_id(Req)), member_offer_definition()}};
+event_spec(<<"member_connected">>, Req) ->
+    {'ok', {call_routing_key(account_id(Req), call_id(Req)), member_connected_definition()}};
+event_spec(<<"member_result">>, Req) ->
+    {'ok', {call_routing_key(account_id(Req), call_id(Req)), member_result_definition()}};
+event_spec(<<"member_position">>, Req) ->
+    {'ok', {call_routing_key(account_id(Req), call_id(Req)), member_position_definition()}};
+event_spec(<<"agent_availability">>, Req) ->
+    {'ok', {agent_routing_key(account_id(Req), agent_id(Req)), agent_availability_definition()}};
+event_spec(<<"agent_activity">>, Req) ->
+    {'ok', {agent_routing_key(account_id(Req), agent_id(Req)), agent_activity_definition()}};
+event_spec(<<"agent_offer">>, Req) ->
+    {'ok', {agent_routing_key(account_id(Req), agent_id(Req)), agent_offer_definition()}};
+event_spec(<<"agent_answered">>, Req) ->
+    {'ok', {agent_routing_key(account_id(Req), agent_id(Req)), agent_answered_definition()}};
+event_spec(<<"agent_wrapup">>, Req) ->
+    {'ok', {agent_routing_key(account_id(Req), agent_id(Req)), agent_wrapup_definition()}};
+event_spec(<<"queue_stats">>, Req) ->
+    {'ok', {queue_routing_key(account_id(Req), queue_id(Req)), queue_stats_definition()}};
+event_spec(<<"status_req">>, Req) ->
+    {'ok', {status_routing_key(account_id(Req)), status_req_definition()}};
+event_spec(<<"pickup_req">>, Req) ->
+    {'ok', {pickup_routing_key(account_id(Req)), pickup_req_definition()}};
+event_spec(Other, _Req) ->
+    {'error', {'unknown_event', Other}}.
+
+targeted_definition(<<"member_continue">>) -> {'ok', member_continue_definition()};
+targeted_definition(<<"member_continuing">>) -> {'ok', member_continuing_definition()};
+targeted_definition(<<"status_resp">>) -> {'ok', status_resp_definition()};
+targeted_definition(<<"pickup_resp">>) -> {'ok', pickup_resp_definition()};
+targeted_definition(Other) -> {'error', {'unknown_targeted', Other}}.
 
 %%%=============================================================================
 %%% Bindings

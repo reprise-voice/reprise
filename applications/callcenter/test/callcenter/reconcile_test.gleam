@@ -1,6 +1,7 @@
 //// The sweep's view of the cluster: a call answered on a node that died,
 //// whose record nobody ever closed.
 
+import callcenter/call/snapshots
 import callcenter/reconcile
 import callcenter/records
 import callcenter/shards
@@ -8,7 +9,9 @@ import callcenter/types.{Completed}
 import gleam/dict
 import gleam/erlang/process
 import gleam/int
+import gleam/list
 import gleam/option.{None, Some}
+import gleam/otp/actor
 import gleam/result
 import gleam/set
 import kazoo/amqp
@@ -573,4 +576,204 @@ pub fn a_record_closed_since_the_scan_is_left_test() {
     )
     == False
   assert reconcile.still_open(None) == False
+}
+
+fn channel_for(call_id: String) -> events.Channel {
+  let assert Ok([ch]) =
+    events.status(
+      [
+        doc.object([
+          #("Call-ID", doc.String(call_id)),
+          #("Status", doc.String("active")),
+          #("Switch-Nodename", doc.String("freeswitch@one.example.test")),
+        ]),
+      ],
+      finished: True,
+    )
+  ch
+}
+
+fn sample_open_call(call_id: String) -> reconcile.OpenCall {
+  reconcile.OpenCall(
+    account_id: cluster.account_id,
+    queue_id: "support",
+    call_id: call_id,
+    joined: cluster.start_of_time,
+    agent_id: "ann",
+    agent_call_id: "leg-" <> call_id,
+    answered: cluster.start_of_time + 2,
+    picked_up: False,
+    handoff_id: None,
+    control_queue: None,
+  )
+}
+
+/// Step 5.2: Shared `call/snapshots` reuse in open-record reconciliation
+/// preserves complete, partial, and missing responses, ALWAYS confirms an
+/// apparently absent call with its own per-call query before closing, coalesces
+/// overlapping requests, and respects the 2,000 ms snapshot expiry.
+pub fn step5_open_record_scan_uses_shared_snapshots_and_confirms_absent_calls_test() {
+  // 1. Complete snapshot: present call is kept (0 per-call queries), absent
+  //    calls MUST be confirmed via per-call `channel_status` before closing!
+  let confirmed = process.new_subject()
+  let c_present = sample_open_call("c-present")
+  let c_really_gone = sample_open_call("c-really-gone")
+  let c_actually_up = sample_open_call("c-actually-up")
+  let c_unanswered = sample_open_call("c-unanswered")
+
+  let decisions =
+    reconcile.check_open_calls(
+      cluster.account_id,
+      [c_present, c_really_gone, c_actually_up, c_unanswered],
+      fn(_acct) {
+        Some(events.Channels(
+          channels: [channel_for("c-present")],
+          complete: True,
+        ))
+      },
+      fn(call_id) {
+        process.send(confirmed, call_id)
+        case call_id {
+          "c-really-gone" -> Ok([])
+          "c-actually-up" -> Ok([channel_for("c-actually-up")])
+          _ -> Error(amqp.NoAnswer)
+        }
+      },
+      fn() { cluster.start_of_time + 50 },
+    )
+  // Present call adopted (None), really-gone closed (Some), actually-up kept
+  // open (None) despite missing from snapshot, unanswered omitted!
+  assert decisions
+    == [
+      #(c_present, None),
+      #(c_really_gone, Some(cluster.start_of_time + 50)),
+      #(c_actually_up, None),
+    ]
+  // Exactly the 3 absent calls got direct per-call confirmation (c-present did NOT).
+  assert drain_strings(confirmed, [])
+    == ["c-really-gone", "c-actually-up", "c-unanswered"]
+
+  // 2. Partial snapshot (complete: False): present call is carried, absent
+  //    call is Unanswered (neither closed nor queried per-call).
+  let partial_confirmed = process.new_subject()
+  let partial_decisions =
+    reconcile.check_open_calls(
+      cluster.account_id,
+      [c_present, c_really_gone],
+      fn(_acct) {
+        Some(events.Channels(
+          channels: [channel_for("c-present")],
+          complete: False,
+        ))
+      },
+      fn(call_id) {
+        process.send(partial_confirmed, call_id)
+        Ok([])
+      },
+      fn() { cluster.start_of_time + 60 },
+    )
+  assert partial_decisions == [#(c_present, None)]
+  assert drain_strings(partial_confirmed, []) == []
+
+  // 3. Missing snapshot (None): Unanswered (never closes, no per-call query).
+  let missing_decisions =
+    reconcile.check_open_calls(
+      cluster.account_id,
+      [c_present, c_really_gone],
+      fn(_acct) { None },
+      fn(_call_id) { Ok([]) },
+      fn() { cluster.start_of_time + 70 },
+    )
+  assert missing_decisions == []
+
+  // 4. Overlapping requests + 2,000 ms expiry through a real `call/snapshots`
+  //    actor: concurrent recovery survey + open-record scan issue ONE account
+  //    query, reuse while < 2,000 ms, and refresh at >= 2,000 ms.
+  let assert Ok(clock) =
+    actor.new(1000)
+    |> actor.on_message(
+      fn(now, msg: #(Int, option.Option(process.Subject(Int)))) {
+        case msg {
+          #(_, Some(reply)) -> {
+            process.send(reply, now)
+            actor.continue(now)
+          }
+          #(next, None) -> actor.continue(next)
+        }
+      },
+    )
+    |> actor.start
+  let asked = process.new_subject()
+  let assert Ok(snaps) =
+    snapshots.start(
+      None,
+      fn(acct) {
+        process.send(asked, acct)
+        process.sleep(60)
+        Some(events.Channels(
+          channels: [channel_for("c-present")],
+          complete: True,
+        ))
+      },
+      fn() { process.call(clock.data, 1000, fn(r) { #(0, Some(r)) }) },
+    )
+  let done = process.new_subject()
+  // Launch a recovery survey and an open-record scan overlapping in flight!
+  let _ =
+    process.spawn(fn() {
+      let _ = snapshots.channels_of(snaps.data, cluster.account_id)
+      process.send(done, "survey")
+    })
+  let _ =
+    process.spawn(fn() {
+      let res =
+        reconcile.check_open_calls(
+          cluster.account_id,
+          [c_present],
+          snapshots.channels_of(snaps.data, _),
+          fn(_) { Ok([]) },
+          fn() { cluster.start_of_time + 80 },
+        )
+      assert res == [#(c_present, None)]
+      process.send(done, "scan")
+    })
+  let assert Ok(_) = process.receive(done, 2000)
+  let assert Ok(_) = process.receive(done, 2000)
+  assert drain_strings(asked, []) == [cluster.account_id]
+
+  // Advance 1,999 ms (still < 2,000 ms fresh window): reuses snapshot with 0 new queries!
+  process.send(clock.data, #(1000 + snapshots.fresh_ms - 1, None))
+  let res_warm =
+    reconcile.check_open_calls(
+      cluster.account_id,
+      [c_present],
+      snapshots.channels_of(snaps.data, _),
+      fn(_) { Ok([]) },
+      fn() { cluster.start_of_time + 81 },
+    )
+  assert res_warm == [#(c_present, None)]
+  assert drain_strings(asked, []) == []
+
+  // Advance to 2,000 ms (expired): issues a fresh account query!
+  process.send(clock.data, #(1000 + snapshots.fresh_ms, None))
+  let res_fresh =
+    reconcile.check_open_calls(
+      cluster.account_id,
+      [c_present],
+      snapshots.channels_of(snaps.data, _),
+      fn(_) { Ok([]) },
+      fn() { cluster.start_of_time + 82 },
+    )
+  assert res_fresh == [#(c_present, None)]
+  assert drain_strings(asked, []) == [cluster.account_id]
+}
+
+fn drain_strings(
+  subject: process.Subject(String),
+  acc: List(String),
+) -> List(String) {
+  case process.receive(subject, 0) {
+    Ok(s) -> drain_strings(subject, [s, ..acc])
+    Error(Nil) -> list.reverse(acc)
+  }
 }

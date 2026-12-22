@@ -17,6 +17,7 @@
 
 import callcenter/activity
 import callcenter/availability.{NoAnswerRule}
+import callcenter/call/originate
 import callcenter/call/talk
 import callcenter/closed
 import callcenter/dispatcher/memo
@@ -27,6 +28,7 @@ import callcenter/dispatcher/state.{
   is_pickup_offer, offer_of as holding,
 }
 import callcenter/dispatcher/view
+import callcenter/metrics
 import callcenter/presence
 import callcenter/records
 import callcenter/system
@@ -39,6 +41,7 @@ import callcenter/types.{
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Pid}
 import gleam/erlang/reference
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -77,6 +80,21 @@ pub fn send(
   now: Int,
 ) -> State {
   let ringing = settings.ringing(offer, queue)
+  let logins =
+    list.fold(ringing, dict.new(), fn(acc, agent) {
+      case
+        availability.login_id(state.config.kz, state.config.account_id, agent)
+      {
+        Ok(Some(login)) -> dict.insert(acc, agent, login)
+        Ok(None) -> acc
+        Error(_) -> {
+          system.log_error(
+            "could not establish login at offer time for agent " <> agent,
+          )
+          acc
+        }
+      }
+    })
   let ring_timeout = settings.ring_timeout(state.config, ringing, queue)
   let id = OfferId(call_id: wait.member.call_id, serial: reference.new())
   let request =
@@ -95,6 +113,7 @@ pub fn send(
       ),
       reply_to: state.replies,
       devices: None,
+      deadline_ms: None,
     )
   case state.start_offer(request) |> result.map(monitored) {
     Error(reason) -> {
@@ -109,6 +128,25 @@ pub fn send(
       state
     }
     Ok(pid) -> {
+      metrics.inc(metrics.offers_sent)
+      let prefix = originate.leg_prefix(id)
+      let wall_ms = metrics.wall_ms()
+      let #(first_offer_ms, next_eligible) = case
+        dict.get(state.eligible_us, wait.member.call_id)
+      {
+        Ok(start_us) -> {
+          let elapsed_us = int.max(0, metrics.monotonic_us() - start_us)
+          metrics.observe(metrics.hist_eligibility_to_offer_us, elapsed_us)
+          #(
+            Some(elapsed_us / 1000),
+            dict.delete(state.eligible_us, wait.member.call_id),
+          )
+        }
+        Error(Nil) -> #(None, state.eligible_us)
+      }
+      // Persist all rung agents in one atomic `offered_batch` edit before any
+      // outcome or result so takeover can identify every ringing leg.
+      records.offered_batch(wait.member, ringing, now, id, logins)
       // The caller's action is not told yet: `member_offer` waits for the
       // offer to say its bridge went out (`replied`, `OfferRinging`).
       list.each(ringing, fn(agent_id) {
@@ -117,15 +155,29 @@ pub fn send(
           agent_id,
           ring_timeout + state.config.offer_grace_s,
         )
-        records.offered(wait.member, agent_id, now, id)
-        publish.agent(state.config.account_id, "agent_offer", agent_id, [
+        let base_offer = [
           #("Queue-ID", doc.String(wait.member.queue_id)),
           #("Call-ID", doc.String(wait.member.call_id)),
           #("Offer-Timeout", doc.Int(ring_timeout)),
-        ])
+          #("Timestamp", doc.Int(now)),
+          #("Timestamp-Ms", doc.Int(wall_ms)),
+          #("Offer-ID", doc.String(prefix)),
+        ]
+        let offer_fields = case first_offer_ms {
+          Some(ms) -> [#("Eligibility-To-Offer-Ms", doc.Int(ms)), ..base_offer]
+          None -> base_offer
+        }
+        publish.agent_for(
+          state.config.fresh,
+          state.config.account_id,
+          "agent_offer",
+          agent_id,
+          offer_fields,
+        )
       })
       State(
         ..state,
+        eligible_us: next_eligible,
         offers: dict.insert(
           state.offers,
           wait.member.call_id,
@@ -141,6 +193,8 @@ pub fn send(
             pid: Some(pid),
             rung: False,
             called_off: False,
+            leg_prefix: Some(prefix),
+            logins: logins,
           ),
         ),
         busy: hold(state, id, ringing),
@@ -214,10 +268,16 @@ fn leaving(
       // out of the queue said so then.
       case reason, settle {
         QueueDeleted, True ->
-          publish.call(state.config.account_id, "member_result", wait.member, [
-            #("Result", doc.String(records.reason_to_string(reason))),
-            #("Ended-Timestamp", doc.Int(now)),
-          ])
+          publish.call_for(
+            state.config.fresh,
+            state.config.account_id,
+            "member_result",
+            wait.member,
+            [
+              #("Result", doc.String(records.reason_to_string(reason))),
+              #("Ended-Timestamp", doc.Int(now)),
+            ],
+          )
         _callers_own, _ -> Nil
       }
       // The offer is abandoned while the caller is still waiting, so that
@@ -227,6 +287,7 @@ fn leaving(
       State(
         ..state,
         waiting: dict.delete(state.waiting, call_id),
+        eligible_us: dict.delete(state.eligible_us, call_id),
         actors: dict.delete(state.actors, call_id),
         presenting: dict.delete(state.presenting, call_id),
         departing: departing,
@@ -351,9 +412,21 @@ pub fn give_up(state: State, offer: Offer) -> State {
   list.each(agents, fn(agent_id) {
     activity.clear(state.config.account_id, agent_id)
   })
-  list.each(offer.agents, fn(agent_id) {
-    records.offer_outcome(offer.member, agent_id, "cancelled")
-  })
+  let now = state.config.now()
+  records.offer_outcomes_batch(
+    offer.member,
+    list.map(offer.agents, fn(agent_id) {
+      records.OfferOutcome(
+        agent_id: agent_id,
+        leg_prefix: offer.leg_prefix,
+        outcome: "cancelled",
+        reason: None,
+        count_miss: False,
+        at: now,
+        login_id: None,
+      )
+    }),
+  )
   close_if_superseded(state, offer, answered: False)
   State(
     ..state,
@@ -752,12 +825,24 @@ pub fn replied(state: State, id: OfferId, reply: OfferReply) -> State {
         Rejected(agent_id) -> missed(state, offer, [agent_id], "reject")
 
         Failed(reason) -> {
+          metrics.inc(metrics.offers_failed)
           system.log_error(
             "offer for call " <> call_id <> " failed: " <> reason,
           )
-          list.each(offer.agents, fn(agent_id) {
-            records.offer_failed(offer.member, agent_id, reason)
-          })
+          records.offer_outcomes_batch(
+            offer.member,
+            list.map(offer.agents, fn(agent_id) {
+              records.OfferOutcome(
+                agent_id: agent_id,
+                leg_prefix: offer.leg_prefix,
+                outcome: "failed",
+                reason: Some(reason),
+                count_miss: False,
+                at: 0,
+                login_id: None,
+              )
+            }),
+          )
           // Not a miss: nothing rang, so nobody missed anything, and the
           // caller is offered again on the next pass. The agents are left
           // alone for a moment all the same, since whatever could not ring
@@ -804,6 +889,7 @@ fn answered(
   agent_call_id: String,
   at: Int,
 ) -> State {
+  metrics.inc(metrics.offers_answered)
   let member = offer.member
   // The member message is not settled yet: the call is the queue's until it
   // ends, and a node that dies meanwhile leaves it on the broker for the
@@ -811,33 +897,71 @@ fn answered(
   // the caller now, which need not be the one the offer was made from
   // (`held`), and it is settled when the call ends (`ended`).
   let delivery = held(state, member).delivery
-  records.answered(member, agent_id, agent_call_id, at)
-  records.offer_outcome(member, agent_id, "answered")
+  let login_id = dict.get(offer.logins, agent_id) |> option.from_result
+  let losers = list.filter(offer.agents, fn(other) { other != agent_id })
+  let wall_ms = metrics.wall_ms()
+  records.answered_with_losers(
+    member,
+    agent_id,
+    agent_call_id,
+    offer.leg_prefix,
+    offer.started_at,
+    at,
+    login_id,
+    losers,
+  )
   close_if_superseded(state, offer, answered: True)
-  records.agent_answered(state.config.account_id, agent_id)
-  publish.agent(state.config.account_id, "agent_answered", agent_id, [
+  let agent_ans_base = [
     #("Queue-ID", doc.String(member.queue_id)),
     #("Call-ID", doc.String(member.call_id)),
     #("Agent-Call-ID", doc.String(agent_call_id)),
     #("Answered-Timestamp", doc.Int(at)),
-  ])
-  publish.call(state.config.account_id, "member_connected", member, [
+    #("Timestamp-Ms", doc.Int(wall_ms)),
+  ]
+  let agent_ans_fields = case offer.leg_prefix {
+    Some(prefix) if prefix != "" -> [
+      #("Offer-ID", doc.String(prefix)),
+      ..agent_ans_base
+    ]
+    _ -> agent_ans_base
+  }
+  publish.agent_for(
+    state.config.fresh,
+    state.config.account_id,
+    "agent_answered",
+    agent_id,
+    agent_ans_fields,
+  )
+  let member_conn_base = [
     #("Agent-ID", doc.String(agent_id)),
     #("Agent-Call-ID", doc.String(agent_call_id)),
     #("Answered-Timestamp", doc.Int(at)),
-  ])
+    #("Timestamp-Ms", doc.Int(wall_ms)),
+  ]
+  let member_conn_fields = case offer.leg_prefix {
+    Some(prefix) if prefix != "" -> [
+      #("Offer-ID", doc.String(prefix)),
+      ..member_conn_base
+    ]
+    _ -> member_conn_base
+  }
+  publish.call_for(
+    state.config.fresh,
+    state.config.account_id,
+    "member_connected",
+    member,
+    member_conn_fields,
+  )
 
   // Everybody else the offer was ringing has lost the race and goes free,
-  // their phones called off with it.
-  let losers = list.filter(offer.agents, fn(other) { other != agent_id })
-  list.each(losers, fn(other) {
-    records.offer_outcome(member, other, "cancelled")
-    activity.clear(state.config.account_id, other)
-  })
+  // their phones called off with it (their offer rows were cancelled atomically
+  // in `records.answered_with_losers` above).
+  list.each(losers, fn(other) { activity.clear(state.config.account_id, other) })
 
   State(
     ..state,
     waiting: dict.delete(state.waiting, member.call_id),
+    eligible_us: dict.delete(state.eligible_us, member.call_id),
     offers: dict.insert(
       state.offers,
       member.call_id,
@@ -881,13 +1005,26 @@ fn answered(
 /// long as they waited, their no-agent clock never ran, and an exit waited
 /// five seconds in silence for the end of a ring that was not there.
 fn tell_offered(state: State, offer: Offer, agents: List(String)) -> Nil {
-  publish.call(state.config.account_id, "member_offer", offer.member, [
+  let base = [
     #("Agent-IDs", doc.List(list.map(agents, doc.String))),
     #(
       "Offer-Timeout",
       doc.Int(offer.ceiling - offer.started_at - state.config.offer_grace_s),
     ),
-  ])
+    #("Timestamp", doc.Int(state.config.now())),
+    #("Timestamp-Ms", doc.Int(metrics.wall_ms())),
+  ]
+  let fields = case offer.leg_prefix {
+    Some(prefix) if prefix != "" -> [#("Offer-ID", doc.String(prefix)), ..base]
+    _ -> base
+  }
+  publish.call_for(
+    state.config.fresh,
+    state.config.account_id,
+    "member_offer",
+    offer.member,
+    fields,
+  )
 }
 
 /// A ring the caller's action may have been told of has ended without an
@@ -940,13 +1077,27 @@ pub fn missed(
   agents: List(String),
   outcome: String,
 ) -> State {
+  metrics.inc(metrics.offers_missed)
   let queue = settings.for_queue(state.config, offer.queue_id)
-  let state =
-    list.fold(agents, state, fn(state, agent_id) {
+  let now = state.config.now()
+  let #(state, outcomes_rev) =
+    list.fold(agents, #(state, []), fn(acc, agent_id) {
+      let #(state, outcomes_acc) = acc
       let agent = settings.for_agent(state.config, agent_id)
-      // The caller's own record says what each offer did whoever it rang:
-      // this is the passage of a call, not a mark against an agent.
-      records.offer_outcome(offer.member, agent_id, outcome)
+      let is_miss = counts_as_a_miss(state, agent_id)
+      let login_id = dict.get(offer.logins, agent_id) |> option.from_result
+      // Key each offer outcome by the original attempt (`offer.leg_prefix`) and
+      // persist eligibility, event time, and login identity on the offer row.
+      let item =
+        records.OfferOutcome(
+          agent_id: agent_id,
+          leg_prefix: offer.leg_prefix,
+          outcome: outcome,
+          reason: None,
+          count_miss: is_miss,
+          at: now,
+          login_id: login_id,
+        )
       activity.clear(state.config.account_id, agent_id)
       // The delay stands either way. It is about the phone -- one that has
       // just rejected or rung out is not the one to try first -- and an
@@ -957,14 +1108,16 @@ pub fn missed(
           delayed: dict.insert(
             state.delayed,
             agent_id,
-            state.config.now() + delay_for(agent, outcome),
+            now + delay_for(agent, outcome),
           ),
         )
-      case counts_as_a_miss(state, agent_id) {
+      let state = case is_miss {
         False -> state
         True -> count_the_miss(state, agent_id, agent, queue)
       }
+      #(state, [item, ..outcomes_acc])
     })
+  records.offer_outcomes_batch(offer.member, list.reverse(outcomes_rev))
   close_if_superseded(state, offer, answered: False)
   State(
     ..state,
@@ -1004,7 +1157,6 @@ fn count_the_miss(
   agent: AgentSettings,
   settings: QueueSettings,
 ) -> State {
-  records.agent_missed(state.config.account_id, agent_id)
   let missed = { dict.get(state.misses, agent_id) |> result.unwrap(0) } + 1
   let state =
     State(..state, misses: dict.insert(state.misses, agent_id, missed))
@@ -1116,17 +1268,42 @@ pub fn ended(state: State, offer: Offer, result: EndResult, at: Int) -> State {
   // it is the one it holds.
   state.config.settle(member)
   let queue = settings.for_queue(state.config, offer.queue_id)
-  let #(agent_id, talk_time) = case offer.connected {
-    Some(#(agent_id, _call_id, answered_at)) -> #(agent_id, at - answered_at)
-    None -> #("", 0)
+  let agent_id = case offer.connected {
+    Some(#(agent_id, agent_call_id, answered_at)) -> {
+      case agent_id == "" || agent_id == talk.unknown_agent {
+        True -> records.ended(member, result, at)
+        False ->
+          records.ended_connected(
+            member,
+            result,
+            at,
+            agent_id,
+            agent_call_id,
+            offer.leg_prefix,
+            answered_at,
+            dict.get(offer.logins, agent_id) |> option.from_result,
+          )
+      }
+      agent_id
+    }
+    None -> {
+      records.ended_unconnected(member, result, at)
+      ""
+    }
   }
-  records.ended(member, result, at)
   closed.note(member, result, at)
-  publish.call(state.config.account_id, "member_result", member, [
-    #("Result", doc.String(records.result_to_string(result))),
-    #("Ended-Timestamp", doc.Int(at)),
-    #("Agent-ID", doc.String(agent_id)),
-  ])
+  publish.call_for(
+    state.config.fresh,
+    state.config.account_id,
+    "member_result",
+    member,
+    [
+      #("Result", doc.String(records.result_to_string(result))),
+      #("Ended-Timestamp", doc.Int(at)),
+      #("Timestamp-Ms", doc.Int(metrics.wall_ms())),
+      #("Agent-ID", doc.String(agent_id)),
+    ],
+  )
   case agent_id {
     "" ->
       State(
@@ -1137,13 +1314,18 @@ pub fn ended(state: State, offer: Offer, result: EndResult, at: Int) -> State {
     _ -> {
       let agent = settings.for_agent(state.config, agent_id)
       let wrapup_s = option.unwrap(agent.wrapup_s, queue.wrapup_s)
-      records.agent_call_ended(state.config.account_id, agent_id, talk_time, at)
-      publish.agent(state.config.account_id, "agent_wrapup", agent_id, [
-        #("Queue-ID", doc.String(member.queue_id)),
-        #("Call-ID", doc.String(member.call_id)),
-        #("Wrapup-Ends", doc.Int(at + wrapup_s)),
-        #("Timestamp", doc.Int(at)),
-      ])
+      publish.agent_for(
+        state.config.fresh,
+        state.config.account_id,
+        "agent_wrapup",
+        agent_id,
+        [
+          #("Queue-ID", doc.String(member.queue_id)),
+          #("Call-ID", doc.String(member.call_id)),
+          #("Wrapup-Ends", doc.Int(at + wrapup_s)),
+          #("Timestamp", doc.Int(at)),
+        ],
+      )
       case wrapup_s > 0 {
         True -> activity.set_wrapup(state.config.account_id, agent_id, wrapup_s)
         False -> activity.clear(state.config.account_id, agent_id)
