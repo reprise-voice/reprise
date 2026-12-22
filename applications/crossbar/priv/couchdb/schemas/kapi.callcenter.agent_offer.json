@@ -15,6 +15,10 @@
             "description": "Call-ID of the caller's channel",
             "type": "string"
         },
+        "Eligibility-To-Offer-Ms": {
+            "description": "Producer-side elapsed milliseconds from caller eligibility to first offer",
+            "type": "integer"
+        },
         "Event-Category": {
             "enum": [
                 "callcenter"
@@ -27,6 +31,10 @@
             ],
             "type": "string"
         },
+        "Offer-ID": {
+            "description": "Stable offer attempt identifier (leg prefix)",
+            "type": "string"
+        },
         "Offer-Timeout": {
             "description": "Seconds the agent's phones ring before the offer is given up on",
             "type": "integer"
@@ -34,6 +42,14 @@
         "Queue-ID": {
             "description": "Queue the event belongs to",
             "type": "string"
+        },
+        "Timestamp": {
+            "description": "When the offer started, in Gregorian seconds",
+            "type": "integer"
+        },
+        "Timestamp-Ms": {
+            "description": "When the offer started, in Unix epoch milliseconds",
+            "type": "integer"
         }
     },
     "required": [

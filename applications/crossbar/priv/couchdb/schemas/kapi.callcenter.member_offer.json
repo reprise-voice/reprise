@@ -34,6 +34,10 @@
             "description": "When the caller entered the queue, in Gregorian seconds: which of the call's passages through the queue this is about",
             "type": "integer"
         },
+        "Offer-ID": {
+            "description": "Stable offer attempt identifier (leg prefix)",
+            "type": "string"
+        },
         "Offer-Timeout": {
             "description": "Seconds the agents' phones ring before the offer is given up on",
             "type": "integer"
@@ -41,6 +45,14 @@
         "Queue-ID": {
             "description": "Queue the event belongs to",
             "type": "string"
+        },
+        "Timestamp": {
+            "description": "When the offer went out, in Gregorian seconds",
+            "type": "integer"
+        },
+        "Timestamp-Ms": {
+            "description": "When the offer went out, in Unix epoch milliseconds",
+            "type": "integer"
         }
     },
     "required": [

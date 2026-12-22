@@ -42,21 +42,11 @@ pub type Snapshot {
 /// far side; `sup` prints it as it stands.
 pub fn queues(state: State, queue_id: Option(String)) -> List(Value) {
   let now = state.config.now()
-  waiting.queues(state)
-  |> list.append(case queue_id {
-    Some(queue_id) -> [queue_id]
-    None -> []
-  })
-  |> list.unique
-  |> list.filter(fn(id) {
-    case queue_id {
-      Some(wanted) -> id == wanted
-      None -> True
-    }
-  })
+  target_queues(state, queue_id)
   |> list.map(fn(id) {
     let settings = settings.for_queue(state.config, id)
     let queued = waiting.in_queue(state, id, settings)
+    let #(available, agents) = agents_status(state, settings)
     doc.object_some([
       #("Queue-ID", Some(doc.String(id))),
       #("Waiting", Some(doc.List(waiting_status(state, queued, now)))),
@@ -69,12 +59,50 @@ pub fn queues(state: State, queue_id: Option(String)) -> List(Value) {
       // ready unreadable): the action reads a number not said as unknown,
       // and lets the caller in.
       #("Waiting-Count", Some(doc.Int(list.length(queued)))),
-      #(
-        "Agents-Available",
-        view.available_count(state, settings) |> option.map(doc.Int),
-      ),
-      #("Agents", Some(doc.List(agents_status(state, settings)))),
+      #("Agents-Available", available |> option.map(doc.Int)),
+      #("Agents", Some(doc.List(agents))),
     ])
+  })
+}
+
+/// Counts-only `Queues` entries for admission checks: counts waiting members
+/// directly without sorting or rendering them, and reads queue settings and
+/// agent availability only when `include_agents` is `True`. Unknown counts are
+/// omitted just as in `queues/2`.
+pub fn counts(
+  state: State,
+  queue_id: Option(String),
+  include_agents include_agents: Bool,
+) -> List(Value) {
+  target_queues(state, queue_id)
+  |> list.map(fn(id) {
+    let available = case include_agents {
+      False -> None
+      True ->
+        view.available_count(state, settings.for_queue(state.config, id))
+        |> option.map(doc.Int)
+    }
+    doc.object_some([
+      #("Queue-ID", Some(doc.String(id))),
+      #("Waiting-Count", Some(doc.Int(waiting_count(state, id)))),
+      #("Agents-Available", available),
+    ])
+  })
+}
+
+fn target_queues(state: State, queue_id: Option(String)) -> List(String) {
+  case queue_id {
+    Some(id) -> [id]
+    None -> waiting.queues(state)
+  }
+}
+
+fn waiting_count(state: State, queue_id: String) -> Int {
+  dict.fold(state.waiting, 0, fn(acc, _call_id, wait) {
+    case wait.member.queue_id == queue_id {
+      True -> acc + 1
+      False -> acc
+    }
   })
 }
 
@@ -111,42 +139,41 @@ fn offered_to(state: State, call_id: String) -> Option(Value) {
   }
 }
 
-fn agents_status(state: State, settings: QueueSettings) -> List(Value) {
-  list.map(settings.tiers, fn(tier) {
-    let #(current, counters) = view.agent_state(state, tier.agent_id)
-    let call = call_of(state, tier.agent_id)
-    doc.object_some([
-      #("Agent-ID", Some(doc.String(tier.agent_id))),
-      #(
-        "Availability",
-        Some(doc.String(availability.to_string(current.availability))),
-      ),
-      #(
-        "Activity",
-        Some(
-          doc.String(
-            activity.to_string(view.activity_shown(state, tier.agent_id)),
+fn agents_status(
+  state: State,
+  settings: QueueSettings,
+) -> #(Option(Int), List(Value)) {
+  let #(available, agents) = view.queue_detail(state, settings)
+  let entries =
+    list.map(agents, fn(entry) {
+      let #(tier, tier_state, #(current, counters)) = entry
+      let call = call_of(state, tier.agent_id)
+      doc.object_some([
+        #("Agent-ID", Some(doc.String(tier.agent_id))),
+        #(
+          "Availability",
+          Some(doc.String(availability.to_string(current.availability))),
+        ),
+        #(
+          "Activity",
+          Some(
+            doc.String(
+              activity.to_string(view.activity_shown(state, tier.agent_id)),
+            ),
           ),
         ),
-      ),
-      #("Answered", Some(doc.Int(counters.calls_answered))),
-      #("Missed", Some(doc.Int(counters.missed))),
-      #("Last-Call-End", option.map(counters.last_call_end, doc.Int)),
-      #("Tier-Level", Some(doc.Int(tier.level))),
-      #("Tier-Position", Some(doc.Int(tier.position))),
-      #(
-        "Tier-State",
-        Some(
-          doc.String(
-            tier_state_to_string(view.tier_state(state, tier.agent_id, settings)),
-          ),
-        ),
-      ),
-      #("Call-ID", option.map(call, fn(call) { doc.String(call.call_id) })),
-      #("Queue-ID", option.map(call, fn(call) { doc.String(call.queue_id) })),
-      #("Connected", option.map(call, fn(call) { doc.Bool(call.connected) })),
-    ])
-  })
+        #("Answered", Some(doc.Int(counters.calls_answered))),
+        #("Missed", Some(doc.Int(counters.missed))),
+        #("Last-Call-End", option.map(counters.last_call_end, doc.Int)),
+        #("Tier-Level", Some(doc.Int(tier.level))),
+        #("Tier-Position", Some(doc.Int(tier.position))),
+        #("Tier-State", Some(doc.String(tier_state_to_string(tier_state)))),
+        #("Call-ID", option.map(call, fn(call) { doc.String(call.call_id) })),
+        #("Queue-ID", option.map(call, fn(call) { doc.String(call.queue_id) })),
+        #("Connected", option.map(call, fn(call) { doc.Bool(call.connected) })),
+      ])
+    })
+  #(available, entries)
 }
 
 /// The queue call an agent is on or being rung for: what a supervisor

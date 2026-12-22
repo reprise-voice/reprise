@@ -72,6 +72,12 @@ pub type Offer {
     /// nobody's miss. An answer that came first stands: the actor bridged
     /// the caller before the call-off reached it.
     called_off: Bool,
+    /// Original offer's leg prefix recorded in `offered_to`, carried across
+    /// recovery so offer outcomes and miss counter IDs match the exact attempt.
+    leg_prefix: Option(String),
+    /// Login at offer time. Never infer the original session by looking up
+    /// a possibly different login when the result finally arrives.
+    logins: Dict(String, String),
   )
 }
 
@@ -126,6 +132,25 @@ pub type Worked {
   Worked(free_since: Int, answered: Int, talk_time_s: Int)
 }
 
+/// What this dispatcher has contributed to the current metrics epoch's delta
+/// occupancy gauges, so a metrics reset or disabled->enabled toggle never lets
+/// a live dispatcher subtract counts it never added in the new epoch.
+@internal
+pub type GaugeState {
+  GaugeState(
+    epoch: Int,
+    active: Bool,
+    waiting: Int,
+    ringing: Int,
+    connected: Int,
+  )
+}
+
+@internal
+pub fn empty_gauges() -> GaugeState {
+  GaugeState(epoch: 0, active: False, waiting: 0, ringing: 0, connected: 0)
+}
+
 @internal
 pub type State {
   State(
@@ -133,6 +158,8 @@ pub type State {
     /// Where the next `Tick` is sent. The actor maps it into its own
     /// mailbox, so that a tick is heard in order with everything else.
     ticks: Subject(Nil),
+    request_pass: fn() -> Nil,
+    pass_pending: Bool,
     replies: Subject(#(OfferId, OfferReply)),
     start_offer: fn(OfferRequest) -> Result(Pid, String),
     /// Call id to the caller waiting.
@@ -202,6 +229,11 @@ pub type State {
     /// as its start does: again when a reading says the actor no longer
     /// watches it, because the actor restarted (`view.read_activity`).
     watch_activity: fn() -> Nil,
+    /// Occupancy counts last added by this dispatcher in `gauges.epoch`.
+    gauges: GaugeState,
+    /// Monotonic microsecond timestamp when each waiting caller first became
+    /// eligible for an offer in this dispatcher (cleared after its first offer).
+    eligible_us: Dict(String, Int),
   )
 }
 

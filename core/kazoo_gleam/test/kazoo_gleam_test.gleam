@@ -1,12 +1,14 @@
 //// The names Kazoo gives things, and what the live record does on a node
 //// with no Kazoo release around it.
 
+import gleam/dynamic
 import gleam/option.{None, Some}
 import gleam/string
 import gleeunit
 import kazoo/devices
 import kazoo/doc
 import kazoo/kazoo
+import kazoo/testing/fake
 
 pub fn main() -> Nil {
   gleeunit.main()
@@ -77,9 +79,45 @@ pub fn no_datastore_test() {
   assert kz.auth.validate_token("nope") == Error(kazoo.Unavailable)
   // Configuration falls back to what the caller asked for.
   assert kz.config.get_int("port", 8100) == 8100
+  assert kz.config.get_bool("flag", False) == False
+  assert kz.config.get_bool("flag", True) == True
   assert kz.config.get_string("mode", "amqp") == "amqp"
   assert kz.config.get_json("key") == Error(kazoo.Unavailable)
 }
+
+pub fn config_get_bool_test() {
+  // Live Erlang parser handles typed booleans, string booleans, and falls back
+  // to the default on malformed values without crashing.
+  assert parse_config_bool(dynamic.bool(True), False) == True
+  assert parse_config_bool(dynamic.bool(False), True) == False
+  assert parse_config_bool(dynamic.string("true"), False) == True
+  assert parse_config_bool(dynamic.string("false"), True) == False
+  assert parse_config_bool(dynamic.string("yes"), False) == False
+  assert parse_config_bool(dynamic.string("yes"), True) == True
+  assert parse_config_bool(dynamic.int(1), False) == False
+  assert parse_config_bool(dynamic.int(0), True) == True
+
+  // Fake adapter matches live behavior for missing, bool, and malformed values.
+  let f = fake.new()
+  let kz = fake.kazoo(f)
+  assert kz.config.get_bool("compact", False) == False
+  assert kz.config.get_bool("compact", True) == True
+  fake.put_config(f, "compact", doc.Bool(True))
+  assert kz.config.get_bool("compact", False) == True
+  fake.put_config(f, "compact", doc.Bool(False))
+  assert kz.config.get_bool("compact", True) == False
+  fake.put_config(f, "compact", doc.String("true"))
+  assert kz.config.get_bool("compact", False) == True
+  fake.put_config(f, "compact", doc.String("false"))
+  assert kz.config.get_bool("compact", True) == False
+  fake.put_config(f, "compact", doc.String("yes"))
+  assert kz.config.get_bool("compact", False) == False
+  fake.put_config(f, "compact", doc.Int(1))
+  assert kz.config.get_bool("compact", True) == True
+}
+
+@external(erlang, "kazoo_gleam_ffi", "parse_config_bool")
+fn parse_config_bool(value: dynamic.Dynamic, default: Bool) -> Bool
 
 /// Characters of the generated-password alphabet, which is URL safe and
 /// typeable on a handset keypad.

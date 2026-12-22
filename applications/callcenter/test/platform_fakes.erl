@@ -40,6 +40,8 @@
                ,'blackhole_bindings'
                ,'kapi_definition'
                ,'kapps_config'
+               ,'kz_amqp_assignments'
+               ,'kz_amqp_channel'
                ,'kz_amqp_util'
                ,'kz_amqp_worker'
                ,'kz_api'
@@ -102,14 +104,23 @@ all_calls(Module) ->
 %% Every publish this process made to an exchange, as `{Exchange, RoutingKey}'.
 -spec published() -> [{binary(), binary()}].
 published() ->
-    [{Exchange, RoutingKey}
-     || {'basic_publish', [Exchange, RoutingKey | _]} <- calls('kz_amqp_util')
-    ].
+    Direct = [{Exchange, RoutingKey}
+              || {'basic_publish', [Exchange, RoutingKey | _]} <- calls('kz_amqp_util')
+             ],
+    Guarded = [{Exchange, RoutingKey}
+               || {'publish_on', [_Ch, {'prepared', Exchange, RoutingKey, _, _}, _]} <- calls('kz_amqp_channel'),
+                  Exchange =/= <<"targeted">>
+              ],
+    Direct ++ Guarded.
 
 %% Every publish this process made straight to one queue, as the queue.
 -spec targeted() -> [binary()].
 targeted() ->
-    [Queue || {'targeted_publish', [Queue | _]} <- calls('kz_amqp_util')].
+    Direct = [Queue || {'targeted_publish', [Queue | _]} <- calls('kz_amqp_util')],
+    Guarded = [Queue
+               || {'publish_on', [_Ch, {'prepared', <<"targeted">>, Queue, _, _}, _]} <- calls('kz_amqp_channel')
+              ],
+    Direct ++ Guarded.
 
 %% Forget everything recorded and everything set.
 -spec clear() -> 'ok'.

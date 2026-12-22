@@ -13,6 +13,7 @@ import callcenter/availability
 import callcenter/breaks
 import callcenter/member
 import callcenter/records
+import callcenter/status_query
 import callcenter/types.{
   type Activity, type Availability, type CancelReason, type EndResult,
   AgentHangup, Answered, Available, AvailableOnDemand, CallerHangup, Completed,
@@ -437,6 +438,36 @@ pub fn a_break_and_its_end_are_the_definitions_test() {
   assert rejected == []
   assert sources
     == [#("exchange", "ui"), #("exchange", "phone"), #("exchange", "system")]
+}
+
+fn every_detail() -> List(status_query.Detail) {
+  let _listed = fn(detail: status_query.Detail) {
+    case detail {
+      status_query.Full | status_query.Counts | status_query.WaitingOnly -> Nil
+    }
+  }
+  [status_query.Full, status_query.Counts, status_query.WaitingOnly]
+}
+
+/// The optional `Detail` field on `status_req` matches `kapi_callcenter` in
+/// both directions, and every detail mode produces a valid request.
+pub fn status_req_details_are_the_definitions_test() {
+  let platform = platform_start()
+  let values = allowed("status_req", "Detail")
+  let all_valid =
+    list.all(every_detail(), fn(detail) {
+      status_query.request_with(account_id, Some(queue_id), detail)
+      |> doc.to_string
+      |> valid("status_req", _)
+    })
+  platform_stop(platform)
+
+  assert same(list.map(every_detail(), status_query.detail_to_string), values)
+  list.each(every_detail(), fn(detail) {
+    assert status_query.detail_from_string(status_query.detail_to_string(detail))
+      == detail
+  })
+  assert all_valid
 }
 
 fn agent() -> doc.Value {

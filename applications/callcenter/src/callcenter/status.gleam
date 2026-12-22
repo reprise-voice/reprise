@@ -34,6 +34,7 @@
 import callcenter/ask
 import callcenter/dispatcher
 import callcenter/fields
+import callcenter/metrics
 import callcenter/shard
 import callcenter/shards
 import callcenter/status_query
@@ -44,6 +45,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/supervision
 import gleam/result
+import gleam/string
 import kazoo/amqp
 import kazoo/doc.{type Value}
 import kazoo/listener.{Limited}
@@ -146,43 +148,106 @@ pub fn on_queue_call_of(view: View) -> List(String) {
 }
 
 fn view(request: Value, account_id: String, shard_id: Int) -> View {
-  case shard.dispatcher(shard_id, account_id) {
-    Ok(to) -> ask_dispatcher(to, queue_of(request), holder_timeout_ms)
-    Error(Nil) ->
-      case shard.held(shard_id) {
-        Some(_held) -> Quiet
-        None -> Elsewhere
+  let detail = status_query.detail_of(request)
+  view_with(
+    fn(timeout_ms) { shard.lookup_dispatcher(shard_id, account_id, timeout_ms) },
+    queue_of(request),
+    detail,
+    holder_timeout_ms,
+    monotonic_ms,
+  )
+}
+
+/// Resolve one status request under a single end-to-end budget covering both
+/// the shard ownership/dispatcher lookup and the dispatcher ask(s).
+pub fn view_with(
+  lookup: fn(Int) -> shard.Lookup,
+  queue_id: Option(String),
+  detail: status_query.Detail,
+  budget_ms: Int,
+  now_ms: fn() -> Int,
+) -> View {
+  let cutoff = now_ms() + budget_ms
+  case lookup(budget_ms) {
+    shard.NotHeld -> Elsewhere
+    shard.NotDispatched -> Quiet
+    shard.TimedOut -> {
+      metrics.inc(metrics.status_busy)
+      system.log_error(
+        "the shard did not answer a status_req within "
+        <> int.to_string(budget_ms)
+        <> " ms: answering that nothing is known",
+      )
+      Busy
+    }
+    shard.Found(to) -> {
+      let left = cutoff - now_ms()
+      case left > 0 {
+        True -> ask_dispatcher_with(to, queue_id, detail, left)
+        False -> {
+          metrics.inc(metrics.status_busy)
+          system.log_error(
+            "the status_req budget expired during shard lookup: answering that nothing is known",
+          )
+          Busy
+        }
       }
+    }
   }
 }
 
 /// What a dispatcher of this node's says, within `budget_ms` for both
-/// questions. One that ended between being found and being asked has
-/// nobody waiting, which is an answer; one that is still there and did not
-/// answer in time is `Busy`. Who is on a queue call is asked with what is
-/// left of the budget, and nobody when nothing is.
+/// questions (full detail).
 pub fn ask_dispatcher(
   to: Subject(dispatcher.Message),
   queue_id: Option(String),
   budget_ms: Int,
 ) -> View {
-  let started = monotonic_ms()
-  case ask.call(to, budget_ms, dispatcher.Status(queue_id, _)) {
-    Ok(queues) -> {
-      let left = budget_ms - { monotonic_ms() - started }
-      Dispatching(queues, case left > 0 {
-        True -> ask.call(to, left, dispatcher.OnQueueCall) |> result.unwrap([])
-        False -> []
-      })
-    }
-    Error(ask.Exited(_)) -> Quiet
-    Error(ask.NoReply) -> {
-      system.log_error(
-        "the dispatcher did not answer a status_req within "
-        <> int.to_string(budget_ms)
-        <> " ms: answering that nothing is known",
-      )
+  ask_dispatcher_with(to, queue_id, status_query.Full, budget_ms)
+}
+
+/// What a dispatcher of this node's says at the requested detail level within
+/// `budget_ms`.
+///
+/// `Counts` and `WaitingOnly` omit on-call details and do not
+/// sort or render waiting or agent lists.
+pub fn ask_dispatcher_with(
+  to: Subject(dispatcher.Message),
+  queue_id: Option(String),
+  detail: status_query.Detail,
+  budget_ms: Int,
+) -> View {
+  case budget_ms <= 0 {
+    True -> {
+      metrics.inc(metrics.status_busy)
       Busy
+    }
+    False -> {
+      // Full status and its on-call list must describe the same instant.
+      let ask_result = case detail {
+        status_query.Full ->
+          ask.call(to, budget_ms, dispatcher.Status(queue_id, _))
+        status_query.Counts | status_query.WaitingOnly ->
+          ask.call(to, budget_ms, dispatcher.StatusCounts(
+            queue_id,
+            detail == status_query.Counts,
+            _,
+          ))
+          |> result.map(fn(queues) { #(queues, []) })
+      }
+      case ask_result {
+        Ok(#(queues, on_call)) -> Dispatching(queues, on_call)
+        Error(ask.Exited(_)) -> Quiet
+        Error(ask.NoReply) -> {
+          metrics.inc(metrics.status_busy)
+          system.log_error(
+            "the dispatcher did not answer a status_req within "
+            <> int.to_string(budget_ms)
+            <> " ms: answering that nothing is known",
+          )
+          Busy
+        }
+      }
     }
   }
 }
@@ -196,11 +261,26 @@ fn answer(
   server_id: String,
   count: Int,
 ) -> Nil {
+  let started = metrics.monotonic_us()
   let shard_id = shards.of_account(account_id, count)
   let view = view(request, account_id, shard_id)
   case response(request, account_id, shard_id, view) {
     None -> Nil
     Some(payload) -> {
+      case metrics.is_enabled() {
+        True -> {
+          metrics.inc(metrics.status_resp_total)
+          metrics.inc_by(
+            metrics.status_resp_bytes,
+            string.byte_size(doc.to_string(payload)),
+          )
+          metrics.observe(
+            metrics.hist_status_req_us,
+            metrics.monotonic_us() - started,
+          )
+        }
+        False -> Nil
+      }
       let _ =
         amqp.publish_to(
           target: server_id,
@@ -221,6 +301,11 @@ pub fn response(
   view: View,
 ) -> Option(Value) {
   use queues <- option.map(queues_of(view))
+  let on_queue_call = case status_query.detail_of(request) {
+    status_query.Full ->
+      Some(doc.List(list.map(on_queue_call_of(view), doc.String)))
+    status_query.Counts | status_query.WaitingOnly -> None
+  }
   doc.merge(
     amqp.default_headers(system.category, "callcenter", "status_resp"),
     doc.object_some([
@@ -228,10 +313,7 @@ pub fn response(
       #("Node", Some(doc.String(system.node_name()))),
       #("Shard", Some(doc.Int(shard_id))),
       #("Queues", Some(doc.List(queues))),
-      #(
-        "On-Queue-Call",
-        Some(doc.List(list.map(on_queue_call_of(view), doc.String))),
-      ),
+      #("On-Queue-Call", on_queue_call),
       // The request's own identifier, echoed. `kz_amqp_worker`
       // collects only the answers whose `Msg-ID` is the one it asked
       // with; without this the answer arrives on the requester's

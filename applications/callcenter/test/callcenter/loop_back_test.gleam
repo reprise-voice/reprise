@@ -104,7 +104,7 @@ fn state_with(wait: Wait, offers: fake_offer.Fake) -> State {
       settle: fn(_member) { Nil },
       lamp: fn(_agent_id, _state) { Nil },
       activity: fake_activity.reader(fake_activity.new()),
-      calls: fake_calls.nothing(),
+      calls: fake_calls.calls(fake_calls.new()),
       fresh: fn() { True },
     ),
     ticks: process.new_subject(),
@@ -127,10 +127,14 @@ fn state_with(wait: Wait, offers: fake_offer.Fake) -> State {
     stats: dict.new(),
     lamps: presence.lamps(),
     ticking: False,
+    request_pass: fn() { Nil },
+    pass_pending: False,
     listening: None,
     activities: state.Read(dict.new()),
     sync: state.Synced,
     watch_activity: fn() { Nil },
+    gauges: state.empty_gauges(),
+    eligible_us: dict.new(),
   )
 }
 

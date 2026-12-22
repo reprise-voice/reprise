@@ -5,6 +5,7 @@
 
 import callcenter/types.{OfferNoAnswer}
 import gleam/list
+import gleam/option.{None}
 import gleam/string
 import kazoo/doc
 import support/cluster
@@ -45,7 +46,12 @@ fn rung_elsewhere(c: cluster.Cluster, call_id: String, joined: Int) -> Nil {
   cluster.presents(
     c,
     call_id,
-    types.PresentRinging(["ann"], cluster.start_of_time + joined + 25, False),
+    types.PresentRinging(
+      ["ann"],
+      cluster.start_of_time + joined + 25,
+      False,
+      None,
+    ),
   )
   cluster.redelivered(c, call_id, "support", 0, joined)
 }

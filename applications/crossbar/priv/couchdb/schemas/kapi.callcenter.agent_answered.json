@@ -35,9 +35,17 @@
             ],
             "type": "string"
         },
+        "Offer-ID": {
+            "description": "Stable offer attempt identifier (leg prefix)",
+            "type": "string"
+        },
         "Queue-ID": {
             "description": "Queue the event belongs to",
             "type": "string"
+        },
+        "Timestamp-Ms": {
+            "description": "When the answer occurred, in Unix epoch milliseconds",
+            "type": "integer"
         }
     },
     "required": [

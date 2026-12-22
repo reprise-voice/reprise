@@ -14,6 +14,7 @@
         ,prepare_basic_publish/5
         ,targeted_publish/3
         ,bind_q_to_exchange/3, unbind_q_from_exchange/3
+        ,new_queue/2
         ,new_exchange/3
         ]).
 
@@ -36,6 +37,10 @@ bind_q_to_exchange(Queue, RoutingKey, Exchange) ->
 
 unbind_q_from_exchange(Queue, RoutingKey, Exchange) ->
     platform_fakes:record('kz_amqp_util', 'unbind_q_from_exchange', [Queue, RoutingKey, Exchange]).
+
+new_queue(Queue, Options) ->
+    platform_fakes:record('kz_amqp_util', 'new_queue', [Queue, Options]),
+    platform_fakes:get('declare_result', {Queue, 0, 1}).
 
 new_exchange(Exchange, Type, Options) ->
     platform_fakes:record('kz_amqp_util', 'new_exchange', [Exchange, Type, Options]).

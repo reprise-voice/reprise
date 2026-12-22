@@ -21,6 +21,7 @@ import callcenter/dispatcher/pickup
 import callcenter/dispatcher/state.{
   type Offer, type State, type Wait, Offer, State, Wait,
 }
+import callcenter/metrics
 import callcenter/presence
 import callcenter/records
 import callcenter/system
@@ -129,6 +130,15 @@ fn arriving(state: State, member: Member, resumed: Bool) -> State {
           member.call_id,
           Wait(member: member, position: 0, announced_at: 0, tried: []),
         ),
+        eligible_us: case resumed {
+          True -> dict.delete(state.eligible_us, member.call_id)
+          False ->
+            dict.insert(
+              state.eligible_us,
+              member.call_id,
+              metrics.monotonic_us(),
+            )
+        },
       )
       |> join(member, resumed)
     }
@@ -145,7 +155,7 @@ pub const present_wait_s = 70
 
 /// Tell the caller's actor they joined, and watch it while they wait. An
 /// actor that cannot be started is a caller nothing commands: logged, and
-/// left waiting here, where their offers fail until one can be.
+/// retried on a tick, without trying to offer through a missing actor.
 ///
 /// A caller handed over is rung for by nobody until the actor says where
 /// they stand, unless this dispatcher holds an offer for them already: the
@@ -182,6 +192,22 @@ fn join(state: State, member: Member, resumed: Bool) -> State {
       state
     }
   }
+}
+
+/// A failed join has no monitor to trigger recovery. Retry once per tick
+/// and wait for the recovery survey before sending any new offer. A caller
+/// who already said they left waits for the shard to settle their member.
+pub fn retry_joins(state: State) -> State {
+  dict.fold(state.waiting, state, fn(state, id, wait) {
+    case
+      dict.has_key(state.actors, id)
+      || dict.has_key(state.presenting, id)
+      || dict.has_key(state.offers, id)
+    {
+      True -> state
+      False -> join(state, wait.member, True)
+    }
+  })
 }
 
 /// A caller's actor has ended. A caller still waiting is joined to a new
@@ -221,7 +247,12 @@ pub fn actor_down(state: State, pid: Pid, crashed: Bool) -> State {
     dict.to_list(state.actors)
     |> list.filter(fn(entry) { entry.1 == pid })
     |> list.map(fn(entry) { entry.0 })
-  let state = State(..state, actors: dict.drop(state.actors, gone))
+  let state =
+    State(
+      ..state,
+      actors: dict.drop(state.actors, gone),
+      presenting: dict.drop(state.presenting, gone),
+    )
   list.fold(gone, state, fn(state, call_id) {
     case dict.get(state.waiting, call_id) {
       Ok(wait) -> {
@@ -441,8 +472,17 @@ fn presented(
   case presence {
     // `present` takes these before a caller is presented.
     types.PresentWaiting | types.PresentLeft(_) -> state
-    types.PresentRinging(agents, ceiling, is_pickup) ->
-      ringing_elsewhere(state, member, id, pid, agents, ceiling, is_pickup)
+    types.PresentRinging(agents, ceiling, is_pickup, leg_prefix) ->
+      ringing_elsewhere(
+        state,
+        member,
+        id,
+        pid,
+        agents,
+        ceiling,
+        is_pickup,
+        leg_prefix,
+      )
     types.PresentConnected(agent_id, leg, at, is_pickup) ->
       watched(state, member, id, agent_id, leg, at, pid, is_pickup)
     types.PresentLeaving -> {
@@ -490,6 +530,7 @@ fn ringing_elsewhere(
   agents: List(String),
   ceiling: Int,
   is_pickup: Bool,
+  leg_prefix: Option(String),
 ) -> State {
   let now = state.config.now()
   system.log(
@@ -525,6 +566,8 @@ fn ringing_elsewhere(
       pid: Some(pid),
       rung: True,
       called_off: False,
+      leg_prefix: leg_prefix,
+      logins: dict.new(),
     )
   State(
     ..state,
@@ -684,6 +727,8 @@ fn connected(
       pid: pid,
       rung: True,
       called_off: False,
+      leg_prefix: None,
+      logins: dict.new(),
     )
   State(
     ..state,

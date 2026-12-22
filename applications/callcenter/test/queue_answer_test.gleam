@@ -444,3 +444,51 @@ pub fn a_caller_through_to_somebody_is_let_go_test() {
   assert list.last(commands()) == Ok(Command("let_go", ""))
   assert !list.contains(commands(), Command("stop", ""))
 }
+
+pub fn only_an_admitted_member_is_left_in_external_control_test() {
+  let observe = fn(rt: cf_callcenter.Runtime) {
+    cf_callcenter.Runtime(..rt, external_control: fn(_, active) {
+      case active {
+        True -> {
+          let assert [#("member_call", _)] = runtime.publications()
+          runtime.note("ownership", "queue")
+        }
+        False -> runtime.note("ownership", "callflow")
+      }
+    })
+  }
+  let failed = runtime.new([EventAfter(0, answered())], 0) |> observe
+  runtime.fail_publication()
+  run(doc.object([]), failed)
+  assert !list.contains(commands(), Command("ownership", "queue"))
+  let returned =
+    runtime.new(
+      [
+        EventAfter(0, answered()),
+        EventAfter(20, handed_back(runtime.handoff_id, "timeout")),
+      ],
+      0,
+    )
+    |> observe
+  run(doc.object([]), returned)
+  assert commands()
+    == [
+      Command("answer", "now"),
+      Command("member_call", ""),
+      Command("ownership", "queue"),
+      Command("ownership", "callflow"),
+      Command("member_continuing", "pid://<0.1.0>/call_replies"),
+      Command("continue_branch", "timeout"),
+    ]
+  let through =
+    runtime.new([EventAfter(0, answered()), EventAfter(50, bridged())], 0)
+    |> observe
+  run(doc.object([]), through)
+  assert commands()
+    == [
+      Command("answer", "now"),
+      Command("member_call", ""),
+      Command("ownership", "queue"),
+      Command("let_go", ""),
+    ]
+}

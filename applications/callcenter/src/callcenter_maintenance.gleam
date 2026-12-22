@@ -13,8 +13,10 @@ import callcenter/agent_state
 import callcenter/agents
 import callcenter/ask
 import callcenter/availability
+import callcenter/call/publishers
 import callcenter/dispatcher
 import callcenter/member
+import callcenter/metrics
 import callcenter/placement
 import callcenter/reconcile
 import callcenter/records
@@ -541,4 +543,56 @@ fn publish(
 fn report(lines: List(String)) -> Done {
   io.println(string.join(lines, "\n"))
   done()
+}
+
+//
+// --- metrics ---------------------------------------------------------------
+//
+
+/// Bounded per-node telemetry snapshot as JSON: counters, histograms, gauges,
+/// sampled mailbox lengths, BEAM stats and recent ownership transitions.
+/// Reads counters, atomics and `process_info` directly without calling shards
+/// or dispatchers.
+pub fn metrics() -> Done {
+  let kz = system.live()
+  let snapshot = metrics.snapshot(shards.count(kz), publishers.count(kz))
+  report([doc.to_string(snapshot)])
+}
+
+/// Reset counters, histograms and transitions on this node (for benchmark
+/// steps). Live gauges are preserved.
+pub fn metrics_reset() -> Done {
+  metrics.reset()
+  report(["metrics reset on " <> system.node_name()])
+}
+
+/// Enable or disable callcenter telemetry on this node (`on` or `off`).
+pub fn telemetry(state: String) -> Done {
+  case state {
+    "on" | "true" | "1" -> {
+      metrics.set_enabled(True)
+      report(["telemetry enabled on " <> system.node_name()])
+    }
+    "off" | "false" | "0" -> {
+      metrics.set_enabled(False)
+      report(["telemetry disabled on " <> system.node_name()])
+    }
+    _ -> report(["telemetry expects 'on' or 'off', got: " <> state])
+  }
+}
+
+/// Which shard an account hashes to under this node's configured shard count.
+pub fn shard(account_id: String) -> Done {
+  let count = shards.count(system.live())
+  let shard_id = shards.of_account(account_id, count)
+  report([int.to_string(shard_id)])
+}
+
+/// Strict record-writer barrier: flushes queued writes, retries held backlog,
+/// and prints `ok` only when zero held writes remain or `error: <reason>`.
+pub fn drain_records() -> Done {
+  case records.barrier(30_000) {
+    Ok(Nil) -> report(["ok"])
+    Error(reason) -> report(["error: " <> reason])
+  }
 }

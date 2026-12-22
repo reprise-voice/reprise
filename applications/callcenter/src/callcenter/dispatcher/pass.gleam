@@ -2,8 +2,7 @@
 //// offered, in the account's one order, the strategy of their own queue
 //// asked for whom to ring, and the offer sent.
 ////
-//// Run after every message the dispatcher takes, because every message is
-//// something that could have changed the answer.
+//// A dispatcher can fold several queued changes into the same pass.
 ////
 //// The account is read once a pass and not once a caller: the queues'
 //// settings, the order, and the agents (`view.snapshot`). The decisions are
@@ -19,12 +18,13 @@ import callcenter/dispatcher/timers
 import callcenter/dispatcher/view
 import callcenter/dispatcher/waiting
 import callcenter/dispatcher/worked
+import callcenter/metrics
 import gleam/dict.{type Dict}
+import gleam/erlang/process
 import gleam/list
 
 /// Look at every caller waiting, offer whoever can be offered, and publish
-/// what moved. Run after anything that could have changed the answer, which
-/// is every message this actor takes.
+/// what moved, using the latest state when the pass runs.
 ///
 /// The callers are taken in the account's order and not queue by queue: an
 /// agent in two queues goes to whichever of their callers is first in it,
@@ -32,16 +32,24 @@ import gleam/list
 /// waiting. Each caller is offered against their own queue's tiers, rules
 /// and strategy.
 pub fn run(state: State) -> State {
-  let #(state, reading) = read(state)
-  let #(state, snapshot) = case
-    view.believed(state) && plan.anybody(reading.snapshot)
-  {
-    True -> offer_all(state, reading.snapshot, reading.order)
-    // Nobody is offered yet, or nobody could be, and the callers wait: the
-    // tick that anybody waiting keeps going looks again in a second.
-    False -> #(state, reading.snapshot)
-  }
-  announce_all(state, snapshot, reading)
+  metrics.inc(metrics.passes_total)
+  metrics.time(metrics.hist_pass_duration_us, fn() {
+    let pass_start_us = metrics.monotonic_us()
+    let #(state, reading) = read(state)
+    let #(state, snapshot) = case
+      view.believed(state) && plan.anybody(reading.snapshot)
+    {
+      True -> offer_all(state, reading.snapshot, reading.order, pass_start_us)
+      // Nobody is offered yet, or nobody could be, and the callers wait:
+      // clear `eligible_us` so deliberate wait without eligible agents is not
+      // charged to eligibility-to-offer latency.
+      False -> #(
+        state.State(..state, eligible_us: dict.new()),
+        reading.snapshot,
+      )
+    }
+    announce_all(state, snapshot, reading)
+  })
 }
 
 /// The offers a pass would make now, with nothing sent: every offer taken
@@ -126,6 +134,7 @@ fn offer_all(
   state: State,
   snapshot: plan.Snapshot,
   order: List(Wait),
+  pass_start_us: Int,
 ) -> #(State, plan.Snapshot) {
   list.fold(order, #(state, snapshot), fn(acc, wait) {
     let #(state, snapshot) = acc
@@ -134,12 +143,38 @@ fn offer_all(
       Ok(until) -> until > snapshot.now
       Error(Nil) -> False
     }
-    case dict.has_key(state.offers, call_id) || presenting {
+    // A monitor notification may still be queued behind other changes.
+    // Its handler will join the replacement and request another pass.
+    let commandable = case dict.get(state.actors, call_id) {
+      Ok(pid) -> process.is_alive(pid)
+      Error(Nil) -> False
+    }
+    case dict.has_key(state.offers, call_id) || presenting || !commandable {
       True -> acc
       False ->
         case plan.decide(snapshot, wait) {
-          Error(Nil) -> acc
+          Error(Nil) -> #(
+            // No eligible agent for this caller right now: clear `eligible_us`
+            // so the eligibility clock starts only once an agent is available.
+            state.State(
+              ..state,
+              eligible_us: dict.delete(state.eligible_us, call_id),
+            ),
+            snapshot,
+          )
           Ok(planned) -> {
+            let state = case dict.has_key(state.eligible_us, call_id) {
+              True -> state
+              False ->
+                state.State(
+                  ..state,
+                  eligible_us: dict.insert(
+                    state.eligible_us,
+                    call_id,
+                    pass_start_us,
+                  ),
+                )
+            }
             let state =
               offers.send(
                 state,

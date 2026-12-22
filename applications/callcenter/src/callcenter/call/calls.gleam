@@ -39,10 +39,12 @@
 //// tree that takes the shard next.
 
 import callcenter/ask
-import callcenter/call/actor.{type Message as ActorMessage}
+import callcenter/call/actor.{type Message as ActorMessage, type SteadyReply}
+import callcenter/call/publishers
 import callcenter/types.{type Member, type OfferId, type OfferReply}
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Name, type Pid, type Subject}
+import gleam/erlang/reference.{type Reference}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -314,10 +316,25 @@ fn get(
   call_id: String,
   start: Bool,
 ) -> Result(Subject(ActorMessage), String) {
-  case ask.call(calls, get_timeout_ms, Get(account_id, call_id, start, _)) {
-    Ok(found) -> found
-    Error(ask.Exited(reason)) -> Error("the call registry is gone: " <> reason)
-    Error(ask.NoReply) -> Error("the call registry did not answer")
+  get_within(calls, account_id, call_id, start, get_timeout_ms)
+}
+
+fn get_within(
+  calls: Subject(Message),
+  account_id: String,
+  call_id: String,
+  start: Bool,
+  timeout_ms: Int,
+) -> Result(Subject(ActorMessage), String) {
+  case timeout_ms <= 0 {
+    True -> Error("too_late")
+    False ->
+      case ask.call(calls, timeout_ms, Get(account_id, call_id, start, _)) {
+        Ok(found) -> found
+        Error(ask.Exited(reason)) ->
+          Error("the call registry is gone: " <> reason)
+        Error(ask.NoReply) -> Error("the call registry did not answer")
+      }
   }
 }
 
@@ -356,18 +373,54 @@ pub fn adopt(
 /// Ask the caller's actor to ring an offer. Only a caller who has joined
 /// has an actor to ask; the pid is the actor's, which the dispatcher
 /// watches for as long as the offer is in flight.
+///
+/// When `request.deadline_ms` is set (supervisor pickup), the registry lookup
+/// is bounded by the remaining budget and rechecked before sending `Ring`.
 pub fn ring(
   calls: Subject(Message),
   request: types.OfferRequest,
 ) -> Result(Pid, String) {
-  use to <- result.try(get(
-    calls,
-    request.member.account_id,
-    request.member.call_id,
-    False,
-  ))
-  process.send(to, actor.Ring(request))
-  owner(to)
+  case request.deadline_ms {
+    None -> {
+      use to <- result.try(get(
+        calls,
+        request.member.account_id,
+        request.member.call_id,
+        False,
+      ))
+      process.send(to, actor.Ring(request))
+      owner(to)
+    }
+    Some(deadline) -> {
+      let remaining = deadline - monotonic_ms()
+      case remaining <= 0 {
+        True -> Error("too_late")
+        False -> {
+          let wait_ms = int.min(get_timeout_ms, remaining)
+          case
+            get_within(
+              calls,
+              request.member.account_id,
+              request.member.call_id,
+              False,
+              wait_ms,
+            )
+          {
+            Error("the call registry did not answer") -> Error("too_late")
+            Error(reason) -> Error(reason)
+            Ok(to) ->
+              case monotonic_ms() > deadline {
+                True -> Error("too_late")
+                False -> {
+                  process.send(to, actor.Ring(request))
+                  owner(to)
+                }
+              }
+          }
+        }
+      }
+    }
+  }
 }
 
 /// Tell the caller's actor something, if the call has one.
@@ -382,35 +435,125 @@ pub fn tell(
   }
 }
 
-/// Wait, for at most `within_ms`, for every call of a shard to be steady
-/// before the shard is handed over (`core.steady`), and answer how many
-/// were not. A shard with no calls -- or none running -- has none.
-pub fn quiesce(shard: Int, within_ms: Int) -> Int {
+/// Wait, for at most `within_ms` across discovery and waiting, for every call
+/// of a shard to be steady before the shard is handed over (`core.steady`).
+/// Returns `Ok(unsteady)` on completed discovery, or `Error(reason)` if actor
+/// discovery failed or timed out.
+pub fn quiesce_result(shard: Int, within_ms: Int) -> Result(Int, String) {
   case process.named(registry_name(shard)) {
-    Error(Nil) -> 0
-    Ok(_pid) -> quiesce_of(of_shard(shard), within_ms)
+    Error(Nil) -> Ok(0)
+    Ok(_pid) -> quiesce_of_result(of_shard(shard), within_ms)
   }
 }
 
-/// The same, for the calls of one registry.
-pub fn quiesce_of(calls: Subject(Message), within_ms: Int) -> Int {
-  case ask.call(calls, get_timeout_ms, Actors) {
-    Error(_) -> 0
+/// Wait, for at most `within_ms`, for every call of a shard to be steady
+/// before the shard is handed over (`core.steady`), and answer how many
+/// were not (or `1` if actor discovery failed).
+pub fn quiesce(shard: Int, within_ms: Int) -> Int {
+  case quiesce_result(shard, within_ms) {
+    Ok(unsteady) -> unsteady
+    Error(_) -> 1
+  }
+}
+
+/// The same, for the calls of one registry. Monitors each actor and tags each
+/// `SteadyTracked` request with a unique reference so each actor's first
+/// terminal signal (reply or process down) removes and demonitors that actor
+/// and late duplicate signals are ignored. Applies one absolute deadline across
+/// discovery and waiting and surfaces failed discovery as `Error(reason)`.
+pub fn quiesce_of_result(
+  calls: Subject(Message),
+  within_ms: Int,
+) -> Result(Int, String) {
+  let deadline = monotonic_ms() + int.max(0, within_ms)
+  let discovery_budget = int.max(1, deadline - monotonic_ms())
+  case ask.call(calls, discovery_budget, Actors) {
+    Error(failure) -> Error(ask.describe(failure))
     Ok(actors) -> {
       let steady = process.new_subject()
-      list.each(actors, process.send(_, actor.Steady(steady)))
-      waiting(steady, list.length(actors), monotonic_ms() + within_ms)
+      let entries =
+        list.filter_map(actors, fn(actor_sub) {
+          case process.subject_owner(actor_sub) {
+            Ok(pid) -> {
+              let mon = process.monitor(pid)
+              let req_ref = reference.new()
+              process.send(actor_sub, actor.SteadyTracked(req_ref, steady))
+              Ok(#(pid, #(mon, req_ref)))
+            }
+            Error(Nil) -> Error(Nil)
+          }
+        })
+      let watched = dict.from_list(entries)
+      let missing = list.length(actors) - dict.size(watched)
+      let selector =
+        process.new_selector()
+        |> process.select_map(steady, Ok)
+        |> process.select_monitors(Error)
+      let #(unsteady, remaining_watched) =
+        waiting_steady(selector, watched, missing, deadline)
+      dict.each(remaining_watched, fn(_pid, entry) {
+        process.demonitor_process(entry.0)
+      })
+      Ok(unsteady)
     }
   }
 }
 
-fn waiting(steady: Subject(Nil), left: Int, deadline: Int) -> Int {
-  case left {
-    0 -> 0
-    _ ->
-      case process.receive(steady, int.max(deadline - monotonic_ms(), 0)) {
-        Ok(Nil) -> waiting(steady, left - 1, deadline)
-        Error(Nil) -> left
+/// Convenience wrapper returning the unsteady count, or `1` when actor
+/// discovery fails.
+pub fn quiesce_of(calls: Subject(Message), within_ms: Int) -> Int {
+  case quiesce_of_result(calls, within_ms) {
+    Ok(unsteady) -> unsteady
+    Error(_) -> 1
+  }
+}
+
+fn waiting_steady(
+  selector: process.Selector(Result(SteadyReply, process.Down)),
+  watched: Dict(Pid, #(process.Monitor, Reference)),
+  unsteady: Int,
+  deadline: Int,
+) -> #(Int, Dict(Pid, #(process.Monitor, Reference))) {
+  case dict.is_empty(watched) {
+    True -> #(unsteady, watched)
+    False ->
+      case
+        process.selector_receive(
+          selector,
+          int.max(deadline - monotonic_ms(), 0),
+        )
+      {
+        Ok(Ok(actor.SteadyReply(ref:, pid:, result:))) ->
+          case dict.get(watched, pid) {
+            Ok(#(mon, expected_ref)) if ref == expected_ref -> {
+              process.demonitor_process(mon)
+              let next_unsteady = case result {
+                publishers.Delivered -> unsteady
+                publishers.Cancelled(_) -> unsteady + 1
+              }
+              waiting_steady(
+                selector,
+                dict.delete(watched, pid),
+                next_unsteady,
+                deadline,
+              )
+            }
+            _ -> waiting_steady(selector, watched, unsteady, deadline)
+          }
+        Ok(Error(process.ProcessDown(monitor:, pid:, ..))) ->
+          case dict.get(watched, pid) {
+            Ok(#(mon, _expected_ref)) if mon == monitor ->
+              waiting_steady(
+                selector,
+                dict.delete(watched, pid),
+                unsteady + 1,
+                deadline,
+              )
+            _ -> waiting_steady(selector, watched, unsteady, deadline)
+          }
+        Ok(Error(process.PortDown(..))) ->
+          waiting_steady(selector, watched, unsteady, deadline)
+        Error(Nil) -> #(unsteady + dict.size(watched), watched)
       }
   }
 }

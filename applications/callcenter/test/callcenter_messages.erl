@@ -13,6 +13,7 @@
 
 -export([events/0, message/1, full/1, defaults/1
         ,account/0, queue/0, agent/0, call/0
+        ,exit_signal/1, suspend_process/1, resume_process/1
         ]).
 
 -define(ACCOUNT, <<"4b1f0c2d7e8a9b0c1d2e3f4051627384">>).
@@ -26,6 +27,10 @@ queue() -> ?QUEUE.
 agent() -> ?AGENT.
 %% A SIP Call-ID, dots and all, which is what a carrier's caller has.
 call() -> ?CALL.
+
+exit_signal(Pid) -> {'EXIT', Pid, 'shutdown'}.
+suspend_process(Pid) -> erlang:suspend_process(Pid), 'nil'.
+resume_process(Pid) -> erlang:resume_process(Pid), 'nil'.
 
 %% Every event, in the order `kapi_callcenter:api_definitions/0' has them.
 events() ->
@@ -68,6 +73,9 @@ message(<<"member_offer">>) ->
     ,{<<"Agent-IDs">>, [?AGENT]}
     ,{<<"Offer-Timeout">>, 20}
     ,{<<"Joined-Timestamp">>, ?NOW - 30}
+    ,{<<"Timestamp">>, ?NOW}
+    ,{<<"Timestamp-Ms">>, 1700000000000}
+    ,{<<"Offer-ID">>, <<"offer-1">>}
     ];
 message(<<"member_connected">>) ->
     [{<<"Account-ID">>, ?ACCOUNT}
@@ -77,6 +85,8 @@ message(<<"member_connected">>) ->
     ,{<<"Agent-Call-ID">>, <<"agent-leg">>}
     ,{<<"Answered-Timestamp">>, ?NOW}
     ,{<<"Joined-Timestamp">>, ?NOW - 30}
+    ,{<<"Timestamp-Ms">>, 1700000000000}
+    ,{<<"Offer-ID">>, <<"offer-1">>}
     ];
 message(<<"member_result">>) ->
     [{<<"Account-ID">>, ?ACCOUNT}
@@ -87,6 +97,7 @@ message(<<"member_result">>) ->
     ,{<<"Agent-ID">>, ?AGENT}
     ,{<<"Agent-Call-ID">>, <<"agent-leg">>}
     ,{<<"Joined-Timestamp">>, ?NOW - 30}
+    ,{<<"Timestamp-Ms">>, 1700000000000}
     ];
 message(<<"member_position">>) ->
     [{<<"Account-ID">>, ?ACCOUNT}
@@ -137,6 +148,10 @@ message(<<"agent_offer">>) ->
     ,{<<"Agent-ID">>, ?AGENT}
     ,{<<"Call-ID">>, ?CALL}
     ,{<<"Offer-Timeout">>, 20}
+    ,{<<"Timestamp">>, ?NOW}
+    ,{<<"Timestamp-Ms">>, 1700000000000}
+    ,{<<"Offer-ID">>, <<"offer-1">>}
+    ,{<<"Eligibility-To-Offer-Ms">>, 15}
     ];
 message(<<"agent_answered">>) ->
     [{<<"Account-ID">>, ?ACCOUNT}
@@ -145,6 +160,8 @@ message(<<"agent_answered">>) ->
     ,{<<"Call-ID">>, ?CALL}
     ,{<<"Agent-Call-ID">>, <<"agent-leg">>}
     ,{<<"Answered-Timestamp">>, ?NOW}
+    ,{<<"Timestamp-Ms">>, 1700000000000}
+    ,{<<"Offer-ID">>, <<"offer-1">>}
     ];
 message(<<"agent_wrapup">>) ->
     [{<<"Account-ID">>, ?ACCOUNT}
@@ -165,6 +182,7 @@ message(<<"queue_stats">>) ->
 message(<<"status_req">>) ->
     [{<<"Account-ID">>, ?ACCOUNT}
     ,{<<"Queue-ID">>, ?QUEUE}
+    ,{<<"Detail">>, <<"counts">>}
     ];
 message(<<"status_resp">>) ->
     [{<<"Account-ID">>, ?ACCOUNT}

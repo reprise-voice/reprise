@@ -13,9 +13,11 @@ import callcenter/call/calls
 import callcenter/call/publishers
 import callcenter/call/replies
 import callcenter/call/snapshots
+import callcenter/call/survey_limiter
 import callcenter/closed
 import callcenter/dnd
 import callcenter/lamp_probe
+import callcenter/metrics
 import callcenter/pickup
 import callcenter/placement
 import callcenter/reconcile
@@ -106,8 +108,10 @@ fn children(
   count: Int,
 ) -> List(supervision.ChildSpecification(Nil)) {
   let always = [
+    metrics.supervised(),
     closed.supervised(),
     records.supervised(kz),
+    survey_limiter.supervised(kz),
     activity.supervised(kz),
     reconcile.supervised(kz, count),
   ]

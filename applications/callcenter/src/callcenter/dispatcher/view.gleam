@@ -494,6 +494,22 @@ fn nobody() -> Agent {
   #(availability.logged_out(), records.no_counters())
 }
 
+/// Use one read of each agent for both the wallboard and its count.
+/// Keep unknown availability distinct from zero, just as in counts-only mode.
+pub fn queue_detail(
+  state: State,
+  settings: QueueSettings,
+) -> #(Option(Int), List(#(tiers.Tier, types.TierState, Agent))) {
+  let now = state.config.now()
+  let #(read, states, ready, unread) = ready(state, now, dict.new(), settings)
+  let #(_, agents) =
+    list.map_fold(states, read, fn(read, tier) {
+      let #(read, #(agent, _)) = read_once(state, now, read, tier.0.agent_id)
+      #(read, #(tier.0, tier.1, agent))
+    })
+  #(count(state, settings, ready, unread), agents)
+}
+
 /// How many of the queue's agents could take a caller right now, once per
 /// tier: `ready`, as a pass counts it, for a question asked between passes.
 /// An agent remembered as having no document is not read for it either,
@@ -505,6 +521,15 @@ fn nobody() -> Agent {
 pub fn available_count(state: State, settings: QueueSettings) -> Option(Int) {
   let #(_read, _states, ready, unread) =
     ready(state, state.config.now(), dict.new(), settings)
+  count(state, settings, ready, unread)
+}
+
+fn count(
+  state: State,
+  settings: QueueSettings,
+  ready: List(String),
+  unread: Bool,
+) -> Option(Int) {
   case vouched_for(state, QueueSettings(..settings, agents_unread: unread)) {
     True -> Some(list.length(ready))
     False -> None

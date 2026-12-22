@@ -562,6 +562,7 @@ pub fn writing_records(cluster: Cluster, body: fn() -> a) -> a {
     }
     Error(Nil) -> Nil
   }
+  records.reset_wal_for_test(name)
   let assert Ok(writer) =
     records.start_with(Some(name), store(cluster), "t-", fn() { 0 })
   let result = body()
@@ -880,7 +881,7 @@ pub fn waiting(cluster: Cluster) -> List(String) {
 }
 
 pub fn status(cluster: Cluster, queue_id: Option(String)) -> List(Value) {
-  process.call(cluster.dispatcher, 5000, dispatcher.Status(queue_id, _))
+  process.call(cluster.dispatcher, 5000, dispatcher.Status(queue_id, _)).0
 }
 
 /// The agents the offer for a caller is ringing, or nothing if there is no

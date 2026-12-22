@@ -40,6 +40,7 @@ import callcenter/dispatcher/pickup.{
   Ringing, SupervisorBusy, TooLate,
 }
 import callcenter/fields
+import callcenter/metrics
 import callcenter/shard
 import callcenter/shards
 import callcenter/system
@@ -247,23 +248,31 @@ fn answer(
   server_id: String,
   count: Int,
 ) -> Nil {
+  let started = metrics.monotonic_us()
   let shard_id = shards.of_account(account_id, count)
   case request_of(value) {
     Error(Nil) ->
       system.log_error(
         "a pickup_req for account " <> account_id <> " named nobody to ring",
       )
-    Ok(request) ->
-      case
-        decide(
-          shard_id,
-          account_id,
-          request,
-          budget_ms(deadline_of(value), system_ms()),
-        )
-      {
+    Ok(request) -> {
+      // Convert the incoming wall-clock deadline to a single local monotonic
+      // cutoff once and carry it through ownership lookup, dispatcher lookup
+      // and the dispatcher's final offer decision.
+      let cutoff_ms =
+        monotonic_ms() + budget_ms(deadline_of(value), system_ms())
+      case decide(shard_id, account_id, request, cutoff_ms) {
         None -> Nil
         Some(answer) -> {
+          metrics.inc(metrics.pickup_req_total)
+          case answer {
+            TooLate -> metrics.inc(metrics.pickup_deadline_missed)
+            _ -> Nil
+          }
+          metrics.observe(
+            metrics.hist_pickup_req_us,
+            metrics.monotonic_us() - started,
+          )
           system.log(
             "pickup_req for call "
             <> request.call_id
@@ -306,6 +315,7 @@ fn answer(
           Nil
         }
       }
+    }
   }
 }
 
@@ -313,19 +323,48 @@ fn answer(
 /// has a dispatcher for the account, `not_waiting` when it holds the shard
 /// and has none -- a dispatcher exists while somebody is waiting -- and
 /// nothing at all when another node holds the shard.
+///
+/// Every wait (ownership + dispatcher lookup, and the dispatcher ask) is
+/// bounded by the same local monotonic `cutoff_ms`, preserving `reply_margin_ms`
+/// for the answer to return.
 fn decide(
   shard_id: Int,
   account_id: String,
   request: Request,
-  budget_ms: Int,
+  cutoff_ms: Int,
 ) -> Option(Answer) {
-  case shard.dispatcher(shard_id, account_id) {
-    Ok(to) -> Some(ask_dispatcher(to, request, budget_ms))
-    Error(Nil) ->
-      case shard.held(shard_id) {
-        Some(_held) -> Some(NotWaiting)
-        None -> None
-      }
+  decide_with(
+    fn(timeout_ms) { shard.lookup_dispatcher(shard_id, account_id, timeout_ms) },
+    request,
+    cutoff_ms,
+    monotonic_ms,
+  )
+}
+
+/// Purely injectable version of `decide` for testing end-to-end pickup
+/// deadlines across slow ownership/dispatcher lookups.
+pub fn decide_with(
+  lookup: fn(Int) -> shard.Lookup,
+  request: Request,
+  cutoff_ms: Int,
+  now_ms: fn() -> Int,
+) -> Option(Answer) {
+  // Bound the shard lookup by what remains before the reply margin so a slow
+  // lookup cannot overshoot the requester's deadline.
+  let lookup_budget = int.max(0, cutoff_ms - now_ms() - reply_margin_ms)
+  case lookup(lookup_budget) {
+    shard.NotHeld -> None
+    shard.NotDispatched -> Some(NotWaiting)
+    shard.TimedOut -> {
+      system.log_error(
+        "a pickup_req for call "
+        <> request.call_id
+        <> " ran out of budget during shard lookup: nothing rung",
+      )
+      Some(TooLate)
+    }
+    shard.Found(to) ->
+      Some(ask_dispatcher_until(to, request, cutoff_ms, now_ms))
   }
 }
 
@@ -339,7 +378,17 @@ pub fn ask_dispatcher(
   request: Request,
   budget_ms: Int,
 ) -> Answer {
-  case budget_ms > reply_margin_ms {
+  ask_dispatcher_until(to, request, monotonic_ms() + budget_ms, monotonic_ms)
+}
+
+fn ask_dispatcher_until(
+  to: Subject(dispatcher.Message),
+  request: Request,
+  cutoff_ms: Int,
+  now_ms: fn() -> Int,
+) -> Answer {
+  let remaining = cutoff_ms - now_ms()
+  case remaining > reply_margin_ms {
     False -> {
       system.log_error(
         "a pickup_req for call "
@@ -349,8 +398,8 @@ pub fn ask_dispatcher(
       TooLate
     }
     True -> {
-      let deadline = monotonic_ms() + budget_ms - reply_margin_ms
-      case ask.call(to, budget_ms, dispatcher.PickUp(request, deadline, _)) {
+      let deadline = cutoff_ms - reply_margin_ms
+      case ask.call(to, remaining, dispatcher.PickUp(request, deadline, _)) {
         Ok(answer) -> answer
         Error(failure) -> {
           system.log_error(

@@ -4,12 +4,15 @@
 import callcenter/call/actor
 import callcenter/call/calls
 import callcenter/call/core
+import callcenter/call/publishers
 import callcenter/call/recovery
+import callcenter/ownership
 import callcenter/types
 import gleam/erlang/process
 import gleam/erlang/reference
 import gleam/list
 import gleam/option.{None}
+import gleam/otp/actor as otp
 import gleam/otp/static_supervisor as supervisor
 import gleam/result
 import kazoo/doc
@@ -23,12 +26,14 @@ fn io() -> actor.Io {
     endpoints: fn(_request, _prefix) { [] },
     grace_s: 5,
     bind: fn(_call) { Nil },
-    survey: fn(_member) { recovery.nothing() },
+    channels: fn(_) { None },
+    record: fn(_) { recovery.nothing().record },
     audit: fn(_call_ids) { [] },
     address: fn() { None },
     perform: fn(_context, _effect: core.Effect) { Nil },
-    once_sent: fn(_call_id, _since, then) { then() },
+    once_sent: fn(_call_id, _token, then) { then(publishers.Delivered) },
     fresh: fn(_since) { True },
+    capture_token: ownership.Unbound,
   )
 }
 
@@ -112,6 +117,7 @@ pub fn a_ring_needs_a_caller_who_joined_test() {
       ),
       reply_to: process.new_subject(),
       devices: None,
+      deadline_ms: None,
     )
   let assert Error(_) = calls.ring(calls, request)
   assert calls.count(calls) == 0
@@ -211,6 +217,203 @@ pub fn waiting_callers_are_steady_at_once_test() {
   assert calls.quiesce_of(calls, 1000) == 0
   // A shard with no registry running has nothing to wait for.
   assert calls.quiesce(9999, 1000) == 0
+}
+
+/// Step 4.1: When a call actor's publisher barrier cancels or the actor is
+/// fenced/revoked during quiesce, `calls.quiesce_of` wakes promptly instead of
+/// hanging until `within_ms` and reports the call as unsteady.
+pub fn quiesce_wakes_promptly_on_cancelled_barrier_and_fencing_test() {
+  // 1. Barrier cancels -> quiesce wakes immediately and reports 1 unsteady.
+  let cancelled_io =
+    actor.Io(..io(), once_sent: fn(_call_id, _token, then) {
+      then(publishers.Cancelled("revoked"))
+    })
+  let assert Ok(started_cancel) =
+    calls.start_registry(None, fn(account_id, call_id, count) {
+      case actor.start(cancelled_io, account_id, call_id, count) {
+        Ok(started) -> {
+          process.unlink(started.pid)
+          Ok(started)
+        }
+        Error(_) -> Error("could not start")
+      }
+    })
+  let replies = process.new_subject()
+  let one = cluster.member("call-cancel", "support", 0, cluster.start_of_time)
+  let assert Ok(_) = calls.join(started_cancel.data, one, False, replies)
+  let t0 = monotonic_ms()
+  assert calls.quiesce_of(started_cancel.data, 3000) == 1
+  assert monotonic_ms() - t0 < 500
+
+  // 2. Ownership revoked before Steady -> actor fences and cancels waiter promptly.
+  let shard_id = 1509
+  let tree = process.spawn_unlinked(fn() { process.sleep_forever() })
+  let actor_pid = process.spawn_unlinked(fn() { process.sleep_forever() })
+  let assert option.Some(token) =
+    ownership.confirm(shard_id, tree, actor_pid, None, monotonic_ms())
+  let fenced_io = actor.Io(..io(), capture_token: fn(_since) { token })
+  let assert Ok(started_fenced) =
+    calls.start_registry(None, fn(account_id, call_id, count) {
+      case actor.start(fenced_io, account_id, call_id, count) {
+        Ok(started) -> {
+          process.unlink(started.pid)
+          Ok(started)
+        }
+        Error(_) -> Error("could not start")
+      }
+    })
+  let two = cluster.member("call-fence", "support", 0, cluster.start_of_time)
+  let assert Ok(_) = calls.join(started_fenced.data, two, False, replies)
+  ownership.revoke(token)
+  let t1 = monotonic_ms()
+  assert calls.quiesce_of(started_fenced.data, 3000) == 1
+  assert monotonic_ms() - t1 < 500
+
+  process.kill(tree)
+  process.kill(actor_pid)
+}
+
+/// Recheck Finding 2: one actor replying `Delivered` and exiting MUST NOT
+/// decrement another actor's handover wait, an actor exiting before a delayed
+/// publisher reply is counted once as unsteady, and failed actor discovery
+/// surfaces as `Error(_)` instead of `Ok(0)`.
+pub fn recheck_finding_2_quiesce_tracks_each_actor_once_and_surfaces_discovery_error_test() {
+  // 1. Actor A replies Delivered and exits immediately; Actor B replies after
+  //    120 ms. With a 500 ms budget, quiesce MUST wait for B (>= 100 ms) and
+  //    return Ok(0), never returning early with unsteady=1.
+  let b_done_at = process.new_subject()
+  let spawn_pair_actor = fn(call_id: String) {
+    let ready = process.new_subject()
+    let pid =
+      process.spawn_unlinked(fn() {
+        let sub = process.new_subject()
+        process.send(ready, sub)
+        case wait_for_steady_tracked(sub) {
+          Ok(#(ref, done)) ->
+            case call_id {
+              "actor-a" -> {
+                process.send(
+                  done,
+                  actor.SteadyReply(
+                    ref: ref,
+                    pid: process.self(),
+                    result: publishers.Delivered,
+                  ),
+                )
+                // Exit immediately right after replying!
+                Nil
+              }
+              _ -> {
+                process.sleep(120)
+                process.send(
+                  done,
+                  actor.SteadyReply(
+                    ref: ref,
+                    pid: process.self(),
+                    result: publishers.Delivered,
+                  ),
+                )
+                process.send(b_done_at, monotonic_ms())
+                process.sleep(200)
+              }
+            }
+          Error(Nil) -> Nil
+        }
+      })
+    let assert Ok(sub) = process.receive(ready, 1000)
+    Ok(otp.Started(pid: pid, data: sub))
+  }
+  let assert Ok(reg1) =
+    calls.start_registry(None, fn(_acct, call_id, _count) {
+      spawn_pair_actor(call_id)
+    })
+  let replies = process.new_subject()
+  let ma = cluster.member("actor-a", "support", 0, cluster.start_of_time)
+  let mb = cluster.member("actor-b", "support", 0, cluster.start_of_time)
+  let assert Ok(_) = calls.join(reg1.data, ma, False, replies)
+  let assert Ok(_) = calls.join(reg1.data, mb, False, replies)
+  let t0 = monotonic_ms()
+  assert calls.quiesce_of_result(reg1.data, 500) == Ok(0)
+  let elapsed = monotonic_ms() - t0
+  assert elapsed >= 100
+  let assert Ok(_) = process.receive(b_done_at, 500)
+
+  // 2. Actor A exits BEFORE its delayed publisher reply arrives; Actor B
+  //    replies after 100 ms. Quiesce MUST wait for B and report Ok(1) (only A).
+  let spawn_exit_then_reply = fn(call_id: String) {
+    let ready = process.new_subject()
+    let pid =
+      process.spawn_unlinked(fn() {
+        let sub = process.new_subject()
+        process.send(ready, sub)
+        case wait_for_steady_tracked(sub) {
+          Ok(#(ref, done)) ->
+            case call_id {
+              "actor-exit-first" -> {
+                let my_pid = process.self()
+                // Spawn delayed publisher reply AFTER actor exits!
+                let _ =
+                  process.spawn_unlinked(fn() {
+                    process.sleep(20)
+                    process.send(
+                      done,
+                      actor.SteadyReply(
+                        ref: ref,
+                        pid: my_pid,
+                        result: publishers.Delivered,
+                      ),
+                    )
+                  })
+                Nil
+              }
+              _ -> {
+                process.sleep(100)
+                process.send(
+                  done,
+                  actor.SteadyReply(
+                    ref: ref,
+                    pid: process.self(),
+                    result: publishers.Delivered,
+                  ),
+                )
+                process.sleep(100)
+              }
+            }
+          Error(Nil) -> Nil
+        }
+      })
+    let assert Ok(sub) = process.receive(ready, 1000)
+    Ok(otp.Started(pid: pid, data: sub))
+  }
+  let assert Ok(reg2) =
+    calls.start_registry(None, fn(_acct, call_id, _count) {
+      spawn_exit_then_reply(call_id)
+    })
+  let mx =
+    cluster.member("actor-exit-first", "support", 0, cluster.start_of_time)
+  let my = cluster.member("actor-steady-b", "support", 0, cluster.start_of_time)
+  let assert Ok(_) = calls.join(reg2.data, mx, False, replies)
+  let assert Ok(_) = calls.join(reg2.data, my, False, replies)
+  let t1 = monotonic_ms()
+  assert calls.quiesce_of_result(reg2.data, 500) == Ok(1)
+  assert monotonic_ms() - t1 >= 80
+
+  // 3. Dead/failed registry discovery MUST surface Error(_) (and quiesce_of == 1).
+  process.unlink(reg2.pid)
+  process.kill(reg2.pid)
+  process.sleep(20)
+  assert result.is_error(calls.quiesce_of_result(reg2.data, 200))
+  assert calls.quiesce_of(reg2.data, 200) == 1
+}
+
+fn wait_for_steady_tracked(
+  sub: process.Subject(actor.Message),
+) -> Result(#(reference.Reference, process.Subject(actor.SteadyReply)), Nil) {
+  case process.receive(sub, 2000) {
+    Ok(actor.SteadyTracked(ref, done)) -> Ok(#(ref, done))
+    Ok(_) -> wait_for_steady_tracked(sub)
+    Error(Nil) -> Error(Nil)
+  }
 }
 
 @external(erlang, "callcenter_ffi", "monotonic_ms")

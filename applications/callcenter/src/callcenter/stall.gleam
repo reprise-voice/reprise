@@ -58,6 +58,7 @@
 //// to the record writer, or to the node's AMQP workers by a dispatcher --
 //// goes out: it was decided while the node held the shard.
 
+import callcenter/metrics
 import callcenter/system
 import gleam/erlang/process.{type Subject}
 import gleam/int
@@ -149,6 +150,8 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
         // just moved again the logger may be busy, and waiting on it would
         // keep the shards acting in the meantime.
         True -> {
+          metrics.inc(metrics.stall_fenced)
+          metrics.transition("stall_fenced", -1, gap)
           state.io.stood_still(gap)
           system.log(
             "this node stood still for "

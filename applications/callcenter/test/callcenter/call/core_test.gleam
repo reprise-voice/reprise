@@ -175,8 +175,8 @@ pub fn a_ring_that_cannot_go_out_test() {
 /// that `park`, and marks not yet run are thrown away by the bridge's
 /// flush.
 pub fn an_answer_connects_test() {
-  let #(id, endpoints) = offer(["ann", "bob"])
-  let leg = leg_of(id, 2)
+  let #(id, endpoints) = offer(["bob"])
+  let leg = leg_of(id, 1)
   let cases = [
     #("marks, then park", [marks_ran(leg), parked(leg)]),
     #("park, then marks", [parked(leg), marks_ran(leg)]),
@@ -188,7 +188,7 @@ pub fn an_answer_connects_test() {
         waiting(),
         list.flatten([
           [
-            #(ring(id, ["ann", "bob"], endpoints, True), at(10)),
+            #(ring(id, ["bob"], endpoints, True), at(10)),
             #(event(leg, "CHANNEL_ANSWER", []), at(14)),
           ],
           list.map(heard, fn(input) { #(input, at(14)) }),
@@ -199,7 +199,7 @@ pub fn an_answer_connects_test() {
       == [
         [
           core.Originate(id, endpoints, 15),
-          core.Tell(id, types.OfferRinging(["ann", "bob"])),
+          core.Tell(id, types.OfferRinging(["bob"])),
         ],
         answer_marking("bob", t0 + 14, leg),
         [],
@@ -269,11 +269,11 @@ pub fn the_originate_says_who_answered_test() {
 /// the marks of another leg -- is not theirs, and one that comes after the
 /// bridge changes nothing.
 pub fn marks_never_seen_to_run_test() {
-  let #(id, endpoints) = offer(["ann", "bob"])
+  let #(id, endpoints) = offer(["ann"])
   let leg = leg_of(id, 1)
   let #(call, done) =
     script(waiting(), [
-      #(ring(id, ["ann", "bob"], endpoints, False), at(10)),
+      #(ring(id, ["ann"], endpoints, False), at(10)),
       #(event(leg, "CHANNEL_ANSWER", []), at_ms(12_000)),
       #(parked(leg), at_ms(12_040)),
       #(
@@ -305,8 +305,8 @@ pub fn marks_never_seen_to_run_test() {
 /// the caller's CDR, and they are what a node taking the call over dates
 /// the answer by.
 pub fn every_answer_is_marked_before_the_bridge_test() {
-  let #(id, endpoints) = offer(["ann", "bob"])
-  let leg = leg_of(id, 2)
+  let #(id, endpoints) = offer(["bob"])
+  let leg = leg_of(id, 1)
   let answer = event(leg, "CHANNEL_ANSWER", [])
   let originated = originate_success(id, leg)
   let park = parked(leg)
@@ -338,7 +338,7 @@ pub fn every_answer_is_marked_before_the_bridge_test() {
       script(
         waiting(),
         list.flatten([
-          [#(ring(id, ["ann", "bob"], endpoints, False), at(10))],
+          [#(ring(id, ["bob"], endpoints, False), at(10))],
           steps,
           [#(bridged_to(leg), at(15))],
         ]),
@@ -364,6 +364,75 @@ pub fn every_answer_is_marked_before_the_bridge_test() {
       as name
     assert phase_name(call) == "connected" as name
   })
+}
+
+/// The losing phone may answer first, then disappear before the switch
+/// reports the winner. Neither its answer nor its teardown decides the call.
+pub fn parallel_answers_wait_for_the_selected_leg_test() {
+  let agents = ["ann", "bob"]
+  let #(id, endpoints) = offer(agents)
+  let loser = leg_of(id, 1)
+  let winner = leg_of(id, 2)
+  let lost = gone(loser, "LOSE_RACE")
+  list.each([parked(winner), originate_success(id, winner)], fn(selected) {
+    list.each([[lost, selected], [selected, lost]], fn(order) {
+      let #(call, effects) =
+        script(
+          waiting(),
+          list.flatten([
+            [
+              #(ring(id, agents, endpoints, False), at(10)),
+              #(event(loser, "CHANNEL_ANSWER", []), at(11)),
+              #(event(winner, "CHANNEL_ANSWER", []), at(12)),
+              #(event(winner, "CHANNEL_ANSWER", []), at(13)),
+            ],
+            list.map(order, fn(input) { #(input, at(13)) }),
+            [
+              #(marks_ran(loser), at(13)),
+              #(marks_ran(winner), at(13)),
+              #(bridged_to(winner), at(13)),
+            ],
+          ]),
+        )
+      assert list.flatten(list.drop(effects, 1))
+        == list.append(answer_marking("bob", t0 + 12, winner), [
+          core.Bridge(winner),
+          core.Tell(id, types.Answered("bob", winner, t0 + 12)),
+        ])
+      assert phase_name(call) == "connected"
+    })
+  })
+}
+
+pub fn unconfirmed_parallel_answers_never_bridge_or_charge_a_miss_test() {
+  let agents = ["ann", "bob"]
+  let #(id, endpoints) = offer(agents)
+  let first = leg_of(id, 1)
+  let second = leg_of(id, 2)
+  list.each(
+    [
+      core.Tick,
+      gone(second, "NO_ANSWER"),
+      originate_error(id, "NO_ANSWER"),
+      originate_success(id, first),
+    ],
+    fn(last_input) {
+      let #(call, effects) =
+        script(waiting(), [
+          #(ring(id, agents, endpoints, False), at(10)),
+          #(event(first, "CHANNEL_ANSWER", []), at(11)),
+          #(gone(first, "LOSE_RACE"), at(12)),
+          #(parked(first), at(13)),
+          #(last_input, at(30)),
+        ])
+      assert list.drop(effects, 1) |> list.take(3) == [[], [], []]
+      assert list.contains(
+        last(effects),
+        core.Tell(id, types.Failed(core.bridge_failed)),
+      )
+      assert phase_name(call) == "waiting"
+    },
+  )
 }
 
 fn is_answer_mark(effect: core.Effect) -> Bool {
@@ -1539,4 +1608,45 @@ pub fn what_is_steady_test() {
   let #(over, _) =
     script(called_off, [#(originate_error(id, "ORIGINATOR_CANCEL"), at(11))])
   assert core.steady(over)
+}
+
+/// The open-record sweep can adopt a caller first. The caller still exists
+/// because the switch parked it, but the agent went before we subscribed.
+pub fn an_adoption_checks_for_an_already_ended_bridge_test() {
+  let #(id, _) = offer(["ann"])
+  let adopt =
+    core.Adopt(core.Adoption(
+      joining: core.Joining(
+        queue_id: call_script.queue_id,
+        joined: t0,
+        handoff: handoff("h1"),
+        settings: settings(),
+      ),
+      offer: id,
+      agent_id: "ann",
+      leg: "ann-leg",
+      answered_at: t0 + 20,
+    ))
+  let #(watch, effects) = core.step(fresh(), adopt, at(60))
+  assert effects == [core.Audit([call_id, "ann-leg"])]
+  let #(still_live, effects) = core.step(watch, core.Audited([]), at(60))
+  assert effects == []
+  assert core.wait_ms(still_live, at(60)) == core.audit_ms
+  let #(closing, effects) = core.step(watch, core.Audited(["ann-leg"]), at(61))
+  assert !list.contains(effects, core.HangUpCaller)
+  let #(ended, effects) =
+    core.step(closing, Tick, at_ms(61_000 + talk.transfer_wait_ms))
+  assert core.finished(ended)
+  assert list.contains(effects, core.HangUpCaller)
+  assert list.contains(
+    effects,
+    core.Tell(id, types.Ended(types.Completed, t0 + 61)),
+  )
+  let #(_, transferred) =
+    core.step(closing, event(call_id, "CHANNEL_TRANSFEREE", []), at(61))
+  assert !list.contains(transferred, core.HangUpCaller)
+  assert list.contains(
+    transferred,
+    core.Tell(id, types.Ended(types.Transferred, t0 + 61)),
+  )
 }

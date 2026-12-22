@@ -54,6 +54,10 @@
                 "queue_deleted"
             ],
             "type": "string"
+        },
+        "Timestamp-Ms": {
+            "description": "When the call finished, in Unix epoch milliseconds",
+            "type": "integer"
         }
     },
     "required": [

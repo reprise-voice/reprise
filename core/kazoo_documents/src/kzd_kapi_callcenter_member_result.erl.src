@@ -16,6 +16,7 @@
 -export([joined_timestamp/1, joined_timestamp/2, set_joined_timestamp/2]).
 -export([queue_id/1, queue_id/2, set_queue_id/2]).
 -export([result/1, result/2, set_result/2]).
+-export([timestamp_ms/1, timestamp_ms/2, set_timestamp_ms/2]).
 
 
 -include("kz_documents.hrl").
@@ -148,3 +149,15 @@ result(Doc, Default) ->
 -spec set_result(doc(), binary()) -> doc().
 set_result(Doc, Result) ->
     kz_json:set_value([<<"Result">>], Result, Doc).
+
+-spec timestamp_ms(doc()) -> kz_term:api_integer().
+timestamp_ms(Doc) ->
+    timestamp_ms(Doc, 'undefined').
+
+-spec timestamp_ms(doc(), Default) -> integer() | Default.
+timestamp_ms(Doc, Default) ->
+    kz_json:get_integer_value([<<"Timestamp_Ms">>], Doc, Default).
+
+-spec set_timestamp_ms(doc(), integer()) -> doc().
+set_timestamp_ms(Doc, TimestampMs) ->
+    kz_json:set_value([<<"Timestamp_Ms">>], TimestampMs, Doc).

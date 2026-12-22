@@ -76,6 +76,7 @@ import callcenter/call/recovery
 import callcenter/call/talk
 import callcenter/caller
 import callcenter/fields
+import callcenter/records
 import callcenter/types.{
   type CancelReason, type OfferId, type OfferReply, type Presence,
 }
@@ -332,6 +333,8 @@ pub type Offer {
     legs: Dict(String, String),
     /// The legs the switch has said exist.
     seen: Set(String),
+    /// Simultaneous SIP answers are provisional until the switch selects a leg.
+    answers: Dict(String, Int),
     /// The legs the switch has said have gone.
     gone: Set(String),
     /// The monotonic millisecond past which the ring is given up on.
@@ -339,6 +342,9 @@ pub type Offer {
     record: Bool,
     /// A supervisor's pickup rather than an agent's offer.
     pickup: Bool,
+    /// Original offer's leg prefix (from `originate.leg_prefix(id)` on live
+    /// offers, or from `offered_to` / channel `Queue-Offer-ID` on recovery).
+    leg_prefix: Option(String),
   )
 }
 
@@ -557,6 +563,12 @@ pub type Input {
   Adopt(Adoption)
   /// The dispatcher: ring these agents for the caller.
   Ring(RingRequest)
+  /// The call's publisher dropped a pickup originate whose cutoff passed
+  /// before the command went out: return to `Waiting` with nothing originated.
+  OriginateExpired(offer: OfferId)
+  /// The call's publisher could not send a bounded originate (channel loss,
+  /// broker rejection, or stale fence): return to `Waiting` with `Failed(reason)`.
+  OriginateFailed(offer: OfferId, reason: String)
   /// The dispatcher: call this offer off.
   CallOff(OfferId)
   /// The dispatcher: the caller's queue has been deleted.
@@ -911,6 +923,10 @@ fn settled_step(
     Quarantine(joining) -> quarantined(call, joining, clock)
     Adopt(adoption) -> adopted(call, adoption, clock)
     Ring(request) -> rung(call, request, clock)
+    OriginateExpired(offer) ->
+      originate_failed(call, offer, too_late_reason, clock)
+    OriginateFailed(offer, reason) ->
+      originate_failed(call, offer, reason, clock)
     CallOff(offer) -> called_off(call, offer, clock)
     QueueGone -> queue_gone(call, clock)
     Positioned(position, waiting, available) ->
@@ -1029,13 +1045,23 @@ fn adopted(
           agents: [adoption.agent_id],
           legs: dict.from_list([#(adoption.leg, adoption.agent_id)]),
           seen: set.from_list([adoption.leg]),
+          answers: dict.new(),
           gone: set.new(),
           until_ms: clock.now_ms,
           record: False,
           pickup: False,
+          leg_prefix: None,
         )
       let passage =
         passage_of(joining, caller.connect(caller.new(joining.joined)))
+      // The sweep only verified the caller. Its saved agent leg may have
+      // gone while the caller was parked, before this actor bound the leg.
+      // Redelivery will attach to this offer without running recovery.
+      // Check both channels now, preserving the usual transfer grace.
+      let call = case adoption.leg {
+        "" -> call
+        _ -> Call(..call, audit_due_ms: Some(clock.now_ms))
+      }
       into(
         call,
         Connected(
@@ -1211,6 +1237,7 @@ fn present(phase: Phase, clock: Clock) -> Effect {
           offer.agents,
           clock.now + { offer.until_ms - clock.now_ms } / 1000,
           offer.pickup,
+          offer.leg_prefix,
         ),
       )
     Connected(offer: offer, agent_id: agent_id, answered_at: at, talk: t, ..) ->
@@ -1305,6 +1332,8 @@ fn recovering_step(
     | Adopt(_)
     | CallOff(_)
     | Originated(..)
+    | OriginateExpired(_)
+    | OriginateFailed(_, _)
     | Continuing(_)
     | Audited(_)
     | Quarantine(_) -> stay(call)
@@ -1359,7 +1388,15 @@ fn found(call: Call, phase: Phase, clock: Clock) -> #(Call, List(Effect)) {
         }
         _, _ -> {
           let #(call, effects) =
-            rehydrate(call, joining, offer, finding, stale, clock)
+            rehydrate(
+              call,
+              joining,
+              offer,
+              finding,
+              stale,
+              found.survey.record,
+              clock,
+            )
           replay(call, effects, held, clock)
         }
       }
@@ -1410,8 +1447,21 @@ fn given_up(
     _ -> #("taking it as the switches find it, with no record", finding, stale)
   }
   let log = Log("call " <> call.call_id <> why <> ": " <> taken)
-  let #(call, effects) = rehydrate(call, joining, offer, finding, stale, clock)
+  let #(call, effects) =
+    rehydrate(call, joining, offer, finding, stale, found.survey.record, clock)
   #(call, [log, ..effects])
+}
+
+fn recorded_prefix_of(recorded: recovery.Recorded) -> Option(String) {
+  case recorded {
+    recovery.RecordRead(Some(records.Passage(
+      offer: Some(records.Offered(leg_prefix: Some(prefix), ..)),
+      ..,
+    )))
+      if prefix != ""
+    -> Some(prefix)
+    _ -> None
+  }
 }
 
 /// What arrived while the call was being found out about, heard now, oldest
@@ -1441,8 +1491,10 @@ fn rehydrate(
   id: OfferId,
   finding: recovery.Finding,
   stale: List(String),
+  recorded: recovery.Recorded,
   clock: Clock,
 ) -> #(Call, List(Effect)) {
+  let recorded_prefix = recorded_prefix_of(recorded)
   let hang_up = case stale {
     [] -> []
     legs -> [HangUpLegs(legs)]
@@ -1504,9 +1556,57 @@ fn rehydrate(
       )
     }
     recovery.Connected(leg, at) -> {
-      let offer = found_offer(id, [leg], clock)
+      let offer = found_offer(id, [leg], Some(leg.offer), clock)
+      // The switch can be ahead of the old dispatcher's answer write.
+      // Resume the exact open attempt through the ordinary guarded answer
+      // path. A persisted winner must never be announced a second time.
+      let present = case recorded {
+        recovery.RecordRead(Some(records.Passage(
+          answered: None,
+          offer: Some(records.Offered(
+            agents:,
+            leg_prefix: Some(prefix),
+            pickup:,
+            ..,
+          )),
+          ..,
+        )))
+          if prefix == leg.offer && pickup == leg.pickup && leg.agent_id != ""
+        -> list.contains(agents, leg.agent_id)
+        // Both switch legs prove the bridge even if the old writer never
+        // saved the first offer. Require this passage's own device marks.
+        recovery.RecordRead(None)
+        | recovery.RecordRead(Some(records.Passage(
+            offer: None,
+            answered: None,
+            ended: None,
+            cancelled: None,
+            picked_up: False,
+            ..,
+          ))) ->
+          !leg.pickup
+          && leg.agent_id != ""
+          && leg.agent_id != talk.unknown_agent
+          && leg.joined == Some(joining.joined)
+          && originate.named_leg(leg.offer, leg.call_id)
+        _ -> False
+      }
+      let notify = case present {
+        True -> [
+          present_ring(offer, clock),
+          Tell(id, types.Answered(leg.agent_id, leg.call_id, at)),
+        ]
+        False -> [
+          Present(
+            Some(id),
+            types.PresentConnected(leg.agent_id, leg.call_id, at, leg.pickup),
+          ),
+        ]
+      }
+      // A switch listing can still lag a destroy at takeover. Check the
+      // recovered bridge once early, then resume the normal audit cadence.
       into(
-        call,
+        Call(..call, audit_due_ms: Some(clock.now_ms + recover_soon_ms)),
         Connected(
           passage: Passage(..passage, caller: caller.connect(passage.caller)),
           offer: offer,
@@ -1519,15 +1619,7 @@ fn rehydrate(
           ),
           until_ms: clock.now_ms + longest_call_ms,
         ),
-        list.append(hang_up, [
-          // No marks: the last actor marked the caller before it bridged
-          // them, and a command sent to a caller in a bridge runs inside
-          // the bridge, if at all, holding the agent while it does.
-          Present(
-            Some(id),
-            types.PresentConnected(leg.agent_id, leg.call_id, at, leg.pickup),
-          ),
-        ]),
+        list.append(hang_up, notify),
       )
     }
     recovery.Departing(branch) -> {
@@ -1542,7 +1634,7 @@ fn rehydrate(
       #(call, list.append(hang_up, effects))
     }
     recovery.Parked(leg, at, ring) -> {
-      let offer = found_offer(id, [leg, ..ring], clock)
+      let offer = found_offer(id, [leg, ..ring], recorded_prefix, clock)
       let passage =
         Passage(
           ..passage,
@@ -1560,7 +1652,7 @@ fn rehydrate(
       #(call, list.flatten([hang_up, [present_ring(offer, clock)], marking]))
     }
     recovery.Ringing(ring) -> {
-      let offer = found_offer(id, ring, clock)
+      let offer = found_offer(id, ring, recorded_prefix, clock)
       let passage =
         Passage(
           ..passage,
@@ -1592,9 +1684,25 @@ fn rehydrate(
 
 /// An offer a caller was found in, held under `id`: its legs, every one
 /// already seen, and its ring's own deadline.
-fn found_offer(id: OfferId, legs: List(recovery.Leg), clock: Clock) -> Offer {
+fn found_offer(
+  id: OfferId,
+  legs: List(recovery.Leg),
+  recorded_prefix: Option(String),
+  clock: Clock,
+) -> Offer {
   let deadline =
     list.fold(legs, clock.now, fn(latest, leg) { int.max(latest, leg.deadline) })
+  let leg_prefix = case recorded_prefix {
+    Some(prefix) -> Some(prefix)
+    None ->
+      list.find_map(legs, fn(leg) {
+        case leg.offer {
+          "" -> Error(Nil)
+          prefix -> Ok(prefix)
+        }
+      })
+      |> option.from_result
+  }
   Offer(
     id: id,
     agents: legs |> list.map(fn(leg) { leg.agent_id }) |> list.unique,
@@ -1602,10 +1710,12 @@ fn found_offer(id: OfferId, legs: List(recovery.Leg), clock: Clock) -> Offer {
       |> list.map(fn(leg) { #(leg.call_id, leg.agent_id) })
       |> dict.from_list,
     seen: legs |> list.map(fn(leg) { leg.call_id }) |> set.from_list,
+    answers: dict.new(),
     gone: set.new(),
     until_ms: clock.now_ms + { deadline - clock.now } * 1000,
     record: False,
     pickup: list.any(legs, fn(leg) { leg.pickup }),
+    leg_prefix: leg_prefix,
   )
 }
 
@@ -1617,7 +1727,12 @@ fn ceiling_of(offer: Offer, clock: Clock) -> Int {
 fn present_ring(offer: Offer, clock: Clock) -> Effect {
   Present(
     Some(offer.id),
-    types.PresentRinging(offer.agents, ceiling_of(offer, clock), offer.pickup),
+    types.PresentRinging(
+      offer.agents,
+      ceiling_of(offer, clock),
+      offer.pickup,
+      offer.leg_prefix,
+    ),
   )
 }
 
@@ -1669,12 +1784,14 @@ fn rung(
           agents: request.agents,
           legs: originate.legs_of(request.endpoints),
           seen: set.new(),
+          answers: dict.new(),
           gone: set.new(),
           until_ms: clock.now_ms
             + { request.ring_timeout_s + request.grace_s }
             * 1000,
           record: request.record,
           pickup: request.pickup,
+          leg_prefix: Some(originate.leg_prefix(request.offer)),
         )
       let passage =
         Passage(
@@ -1693,6 +1810,22 @@ fn rung(
     _, _ -> #(call, [Tell(request.offer, types.Failed(not_waiting))])
   }
 }
+
+fn originate_failed(
+  call: Call,
+  offer: OfferId,
+  reason: String,
+  clock: Clock,
+) -> #(Call, List(Effect)) {
+  case call.phase {
+    Offering(passage, current, Ringing(media)) if current.id == offer ->
+      ring_over(call, passage, current, media, types.Failed(reason), clock)
+    _other -> stay(call)
+  }
+}
+
+/// The failure a pickup offer whose cutoff expired before sending ends in.
+pub const too_late_reason = "too_late"
 
 /// The failure an offer with nothing to ring is answered with.
 pub const no_endpoints = "no_endpoints"
@@ -1720,6 +1853,16 @@ fn ring_over(
   reply: OfferReply,
   clock: Clock,
 ) -> #(Call, List(Effect)) {
+  // A provisional SIP answer without a winning leg is a switch failure.
+  // Never charge its agents a miss, including when the final event is a
+  // destroy or originate error instead of the ring timer.
+  let reply = case dict.is_empty(offer.answers), reply {
+    False, types.OfferNoAnswer(_)
+    | False, types.Busy(_)
+    | False, types.Rejected(_)
+    -> types.Failed(bridge_failed)
+    _, _ -> reply
+  }
   into(
     call,
     Waiting(
@@ -1733,7 +1876,7 @@ fn ring_over(
 /// A leg answered while the phones rang, and nothing had decided the call
 /// before: it is that agent's, and from here no key, clock or call-off
 /// takes the caller away. The answer is heard first in one of three ways:
-/// the leg's `CHANNEL_ANSWER`; its `park`, which only an answered leg runs,
+/// a single leg's `CHANNEL_ANSWER`; its `park`, which only the winner runs,
 /// since one channel's events can come out of order; or `ecallmgr`'s word
 /// that its originate succeeded, which comes by another road. A node taking
 /// the caller over may also find the leg long parked. All but the first
@@ -1765,7 +1908,11 @@ fn answered(
 ) -> #(Call, List(Effect)) {
   case dict.get(offer.legs, leg) {
     Error(Nil) -> stay(call)
-    Ok(agent_id) ->
+    Ok(agent_id) -> {
+      let answered_at = case dict.get(offer.answers, leg) {
+        Ok(at) -> at
+        Error(Nil) -> answered_at
+      }
       into(
         call,
         Offering(
@@ -1782,6 +1929,7 @@ fn answered(
         ),
         [answer_marks(agent_id, answered_at), Confirm(marks_id(leg))],
       )
+    }
   }
 }
 
@@ -2222,13 +2370,17 @@ fn recall_event(call: Call, leg: String, event: Value, clock: Clock) -> Call {
         Recall(
           ..recall,
           offer: offer,
-          deserted: option.map(recall.deserted, answered_first(
-            _,
-            leg,
-            agent_id,
-            event,
-            clock,
-          )),
+          deserted: case dict.size(offer.legs) == 1 || is_parked(event) {
+            True ->
+              option.map(recall.deserted, answered_first(
+                _,
+                leg,
+                agent_id,
+                event,
+                clock,
+              ))
+            False -> recall.deserted
+          },
         )
       }
     }
@@ -2619,22 +2771,32 @@ fn leg_event(
   event: Value,
   clock: Clock,
 ) -> #(Call, List(Effect)) {
-  case events.event_name(event), is_parked(event) {
-    // Parked before its answer was heard -- one channel's events can come
-    // out of order -- and `park` only ever runs on an answered leg.
-    _, True -> answered(call, passage, offer, leg, True, clock.now, clock)
-    Some("CHANNEL_ANSWER"), _ ->
-      answered(call, passage, offer, leg, False, clock.now, clock)
-    Some("CHANNEL_DESTROY"), _ -> {
-      let offer =
-        Offer(
-          ..offer,
-          seen: set.insert(offer.seen, leg),
-          gone: set.insert(offer.gone, leg),
-        )
+  let offer = Offer(..offer, seen: set.insert(offer.seen, leg))
+  case
+    set.contains(offer.gone, leg),
+    events.event_name(event),
+    is_parked(event)
+  {
+    True, _, _ -> stay(call)
+    _, _, True -> answered(call, passage, offer, leg, True, clock.now, clock)
+    _, Some("CHANNEL_ANSWER"), _ -> {
+      // In a parallel originate, losing phones can answer and immediately
+      // disappear. Only park or originate success identifies the winner.
+      case dict.size(offer.legs) {
+        1 -> answered(call, passage, offer, leg, False, clock.now, clock)
+        _ -> {
+          let answers = case dict.has_key(offer.answers, leg) {
+            True -> offer.answers
+            False -> dict.insert(offer.answers, leg, clock.now)
+          }
+          let offer = Offer(..offer, answers: answers)
+          into(call, Offering(passage, offer, Ringing(media)), [])
+        }
+      }
+    }
+    _, Some("CHANNEL_DESTROY"), _ -> {
+      let offer = Offer(..offer, gone: set.insert(offer.gone, leg))
       case set.size(offer.gone) == dict.size(offer.legs) {
-        // Every leg the offer named has gone and none answered: the ring is
-        // over, as the last of them says.
         True ->
           ring_over(
             call,
@@ -2647,16 +2809,7 @@ fn leg_event(
         False -> into(call, Offering(passage, offer, Ringing(media)), [])
       }
     }
-    _, _ ->
-      into(
-        call,
-        Offering(
-          passage,
-          Offer(..offer, seen: set.insert(offer.seen, leg)),
-          Ringing(media),
-        ),
-        [],
-      )
+    _, _, _ -> into(call, Offering(passage, offer, Ringing(media)), [])
   }
 }
 
@@ -2687,7 +2840,20 @@ fn originated(
       case originate_answered(reply) {
         // The leg's answer is not heard yet, and its originate is done with
         // it: it answered, and is parked.
-        Some(leg) -> answered(call, passage, offer, leg, True, clock.now, clock)
+        Some(leg) -> {
+          case set.contains(offer.gone, leg) {
+            True ->
+              ring_over(
+                call,
+                passage,
+                offer,
+                media,
+                types.Failed(bridge_failed),
+                clock,
+              )
+            False -> answered(call, passage, offer, leg, True, clock.now, clock)
+          }
+        }
         None ->
           ring_over(
             call,
@@ -3204,7 +3370,8 @@ pub fn steady(call: Call) -> Bool {
   call.recalls == []
   && case call.phase {
     Offering(offer: offer, ring: Ringing(_), ..) ->
-      set.size(offer.seen) >= dict.size(offer.legs)
+      dict.is_empty(offer.answers)
+      && set.size(offer.seen) >= dict.size(offer.legs)
     Offering(ring: Connecting(..), ..) | Offering(ring: Parking(..), ..) ->
       False
     _ -> True

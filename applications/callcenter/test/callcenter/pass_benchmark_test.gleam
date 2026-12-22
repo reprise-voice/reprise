@@ -338,7 +338,7 @@ fn setup_on(
       start_offer: fake_offer.start_offer(offers),
       waiting: waiting,
       offers: dict.new(),
-      actors: dict.new(),
+      actors: dict.map_values(waiting, fn(_, _) { process.self() }),
       presenting: dict.new(),
       departing: dict.new(),
       pickups: dict.new(),
@@ -353,10 +353,14 @@ fn setup_on(
       stats: dict.new(),
       lamps: presence.lamps(),
       ticking: True,
+      request_pass: fn() { Nil },
+      pass_pending: False,
       listening: None,
       activities: state.Read(dict.new()),
       sync: state.Synced,
       watch_activity: fn() { Nil },
+      gauges: state.empty_gauges(),
+      eligible_us: dict.new(),
     )
   // Every caller told where they stand, and then the agents as the mix has
   // them.

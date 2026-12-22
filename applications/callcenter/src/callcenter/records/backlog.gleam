@@ -28,6 +28,7 @@
 //// What a node that stops holds is lost with it. That is the limit of
 //// keeping it in memory, and it is no worse than dropping it at once.
 
+import callcenter/ordered.{type Index}
 import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
@@ -61,10 +62,35 @@ pub const races = 3
 /// no view emits it.
 pub const stamps_field = "pvt_callcenter_writes"
 
-/// How many ids the field keeps. Only a write whose answer was lost needs
-/// to find its own, and it is tried again before any later write to the
-/// same document; the few more are for writes from other nodes in between.
+/// Parallel map of `stamp_id -> event_at` (Gregorian seconds) for retained
+/// stamps that carry an event timestamp, used to advance `stamps_floor_field`
+/// when a stamp is evicted or trimmed by an older writer.
+pub const stamp_times_field = "pvt_callcenter_write_times"
+
+/// Maximum `event_at` of any stamp ever evicted from `stamps_field` on this
+/// document. An incoming counter operation whose `event_at <= floor` and whose
+/// id is no longer in `stamps_field` is older than the provable deduplication
+/// window and must be flagged for reconciliation rather than blindly applied.
+pub const stamps_floor_field = "pvt_callcenter_writes_floor"
+
+/// How many ids non-agent documents keep.
 pub const stamps_kept = 8
+
+/// How many ids `callcenter_agent` documents keep by default so busy agents
+/// retain operation evidence across retries without early eviction.
+pub const agent_stamps_kept = 64
+
+/// Result of checking a write id against a document's stamp history and
+/// provable eviction watermark.
+pub type StampCheck {
+  /// The id is present in `pvt_callcenter_writes`: provably already applied.
+  AlreadyApplied
+  /// Not present and within the provable window (safe to apply).
+  WithinWindow
+  /// Not present, and `event_at <= floor`: an earlier eviction (or older-writer
+  /// trim) prevents proving whether this write was already applied.
+  PastWindow(floor: Int)
+}
 
 /// Why the datastore did not take a write.
 pub type Failure {
@@ -123,18 +149,141 @@ pub fn stamped(document: Option(Value), id: String) -> Bool {
   }
 }
 
-/// The document a write makes, carrying its id after the ids the document
-/// it replaces carried, the last `stamps_kept` of them. The ids are taken
-/// from `existing` and not from `written`, because a change may build its
-/// document afresh (`status_change` does).
-pub fn stamp(written: Value, existing: Option(Value), id: String) -> Value {
-  let before = case existing {
-    Some(document) -> stamps(document)
-    None -> []
+/// Check `id` (with optional `event_at`) against the document's retained
+/// stamps and provable watermark. Also detects timestamps whose stamp id was
+/// trimmed out of `stamps_field` by an older writer keeping only 8 entries.
+pub fn check_stamp(
+  document: Option(Value),
+  id: String,
+  event_at: Option(Int),
+) -> StampCheck {
+  case document {
+    None -> WithinWindow
+    Some(doc) -> {
+      let retained = stamps(doc)
+      case list.contains(retained, id) {
+        True -> AlreadyApplied
+        False ->
+          case event_at {
+            Some(at) if at > 0 -> {
+              let floor = effective_floor(doc, retained)
+              case floor > 0 && at <= floor {
+                True -> PastWindow(floor)
+                False -> WithinWindow
+              }
+            }
+            _ -> WithinWindow
+          }
+      }
+    }
   }
-  let kept = list.append(before, [id])
-  let kept = list.drop(kept, int.max(list.length(kept) - stamps_kept, 0))
-  doc.set(written, [stamps_field], doc.List(list.map(kept, doc.String)))
+}
+
+/// The document a write makes, carrying its id after the ids the document
+/// it replaces carried, the last `stamps_kept` of them.
+pub fn stamp(written: Value, existing: Option(Value), id: String) -> Value {
+  stamp_with_limit(written, existing, id, None, stamps_kept)
+}
+
+/// Remove all stamp history fields (`write_ids`, `write_id_times`,
+/// `write_id_floor`) from `document` before stamping a fresh authoritative
+/// rebuild snapshot so no unverified concurrent stamp is retained alongside
+/// replaced totals (Finding F).
+pub fn clear_stamps(document: Value) -> Value {
+  document
+  |> doc.delete([stamps_field])
+  |> doc.delete([stamp_times_field])
+  |> doc.delete([stamps_floor_field])
+}
+
+/// Stamp `written` with `id` (and optional `event_at`), retaining at most
+/// `limit` ids and advancing `stamps_floor_field` whenever a timestamped id
+/// is evicted (or was trimmed out by an older writer).
+pub fn stamp_with_limit(
+  written: Value,
+  existing: Option(Value),
+  id: String,
+  event_at: Option(Int),
+  limit: Int,
+) -> Value {
+  let limit = int.max(limit, 1)
+  let #(before, before_times, base_floor) = case existing {
+    Some(document) -> {
+      let ids = stamps(document)
+      #(ids, stamp_times(document), effective_floor(document, ids))
+    }
+    None -> #([], dict.new(), 0)
+  }
+  let times = case event_at {
+    Some(at) if at > 0 -> dict.insert(before_times, id, at)
+    _ -> before_times
+  }
+  let appended = case list.contains(before, id) {
+    True -> before
+    False -> list.append(before, [id])
+  }
+  let drop_count = int.max(list.length(appended) - limit, 0)
+  let #(evicted, kept) = list.split(appended, drop_count)
+  let floor =
+    list.fold(evicted, base_floor, fn(acc, evicted_id) {
+      case dict.get(times, evicted_id) {
+        Ok(at) -> int.max(acc, at)
+        Error(Nil) -> acc
+      }
+    })
+  let kept_times =
+    list.filter_map(kept, fn(kept_id) {
+      case dict.get(times, kept_id) {
+        Ok(at) -> Ok(#(kept_id, doc.Int(at)))
+        Error(Nil) -> Error(Nil)
+      }
+    })
+  let written =
+    doc.set(written, [stamps_field], doc.List(list.map(kept, doc.String)))
+  let written = case kept_times {
+    [] -> doc.delete(written, [stamp_times_field])
+    entries -> doc.set(written, [stamp_times_field], doc.object(entries))
+  }
+  case floor > 0 {
+    True -> doc.set(written, [stamps_floor_field], doc.Int(floor))
+    False -> doc.delete(written, [stamps_floor_field])
+  }
+}
+
+/// The current provable eviction floor on `document` (0 if nothing evicted).
+pub fn stamps_floor(document: Value) -> Int {
+  effective_floor(document, stamps(document))
+}
+
+fn effective_floor(document: Value, retained: List(String)) -> Int {
+  let stored = case doc.get_int(document, [stamps_floor_field]) {
+    Ok(v) if v > 0 -> v
+    _ -> 0
+  }
+  // If an older writer trimmed `stamps_field` without updating
+  // `stamp_times_field`, any entry in `stamp_times_field` missing from
+  // `retained` was evicted and advances the provable floor.
+  dict.fold(stamp_times(document), stored, fn(acc, stamp_id, at) {
+    case list.contains(retained, stamp_id) {
+      True -> acc
+      False -> int.max(acc, at)
+    }
+  })
+}
+
+fn stamp_times(document: Value) -> Dict(String, Int) {
+  case doc.get(document, [stamp_times_field]) {
+    Ok(obj) ->
+      doc.members(obj)
+      |> list.filter_map(fn(pair) {
+        case pair.1 {
+          doc.Int(at) if at > 0 -> Ok(#(pair.0, at))
+          _ -> Error(Nil)
+        }
+      })
+      |> dict.from_list
+    Error(Nil) -> dict.new()
+  }
 }
 
 fn stamps(document: Value) -> List(String) {
@@ -148,162 +297,188 @@ pub type Pending(w) {
   Pending(id: String, write: w, since_ms: Int)
 }
 
-/// The writes held, by the document they are for.
+/// Only document heads compete for eviction. Retry order can change
+/// without changing age, and promoting a tail preserves its original age.
+type Queue(w) {
+  Queue(turn: Int, head: Pending(w), seq: Int, tail: Index(Int, Pending(w)))
+}
+
+/// An outage starts with a burst of inserts. Keep the minima for gauges
+/// and eviction, and build each ordered index once at the first removal.
+/// After that, updates stay incremental until the backlog empties.
+type Heads(k) {
+  Collecting(first: Option(#(k, String)), entries: List(#(k, String)))
+  Indexed(Index(k, String))
+}
+
+fn insert(key: k, doc_id: String, heads: Heads(k)) -> Heads(k) {
+  case heads {
+    Indexed(tree) -> Indexed(ordered.insert(key, doc_id, tree))
+    Collecting(first, entries) -> {
+      let entry = #(key, doc_id)
+      let min = case first {
+        None -> entry
+        Some(head) -> smaller(entry, head)
+      }
+      Collecting(Some(min), [entry, ..entries])
+    }
+  }
+}
+
+fn first(heads: Heads(k)) -> Option(#(k, String)) {
+  case heads {
+    Collecting(min, _) -> min
+    Indexed(tree) -> ordered.first(tree)
+  }
+}
+
+fn remove(key: k, heads: Heads(k)) -> Heads(k) {
+  let tree = case heads {
+    Collecting(_, entries) -> from_sorted(sort_entries(entries))
+    Indexed(tree) -> tree
+  }
+  case ordered.size(tree) {
+    1 -> Collecting(None, [])
+    _ -> Indexed(ordered.delete(key, tree))
+  }
+}
+
+// Use the same integer and pair ordering as OTP's gb_trees.
+@external(erlang, "erlang", "min")
+fn smaller(a: a, b: a) -> a
+
+@external(erlang, "lists", "sort")
+fn sort_entries(entries: List(#(k, String))) -> List(#(k, String))
+
+@external(erlang, "gb_trees", "from_orddict")
+fn from_sorted(entries: List(#(k, String))) -> Index(k, String)
+
 pub opaque type Backlog(w) {
   Backlog(
-    /// Every document with a write held, to its writes, oldest first.
-    waiting: Dict(String, List(Pending(w))),
-    /// The documents in the order the next round tries them. A document
-    /// the datastore did not take goes to the back, so that one document
-    /// the datastore will not take never keeps it from the others.
-    order: List(String),
+    waiting: Dict(String, Queue(w)),
+    order: Heads(Int),
+    age: Heads(#(Int, Int)),
+    next_seq: Int,
     count: Int,
   )
 }
 
 pub fn new() -> Backlog(w) {
-  Backlog(waiting: dict.new(), order: [], count: 0)
+  Backlog(dict.new(), Collecting(None, []), Collecting(None, []), 1, 0)
 }
 
-/// How many writes are held.
 pub fn size(backlog: Backlog(w)) -> Int {
   backlog.count
 }
 
-/// Whether a document has a write held, which every later write to it
-/// waits behind.
+pub fn oldest_since_ms(backlog: Backlog(w)) -> Option(Int) {
+  option.map(first(backlog.age), fn(entry) { entry.0.0 })
+}
+
 pub fn holds(backlog: Backlog(w), key: String) -> Bool {
   dict.has_key(backlog.waiting, key)
 }
 
-/// Hold a write behind the document's others. Over `most`, the oldest write
-/// held is given up, and it is answered so it can be logged.
 pub fn add(
-  backlog: Backlog(w),
+  b: Backlog(w),
   key: String,
   pending: Pending(w),
   most: Int,
 ) -> #(Backlog(w), List(Pending(w))) {
-  let backlog = case dict.get(backlog.waiting, key) {
-    Ok(held) ->
-      Backlog(
-        ..backlog,
-        waiting: dict.insert(backlog.waiting, key, list.append(held, [pending])),
-        count: backlog.count + 1,
-      )
-    Error(Nil) ->
-      Backlog(
-        waiting: dict.insert(backlog.waiting, key, [pending]),
-        order: list.append(backlog.order, [key]),
-        count: backlog.count + 1,
-      )
+  let seq = b.next_seq
+  let #(q, order, age) = case dict.get(b.waiting, key) {
+    Ok(q) -> #(
+      Queue(..q, tail: ordered.insert(seq, pending, q.tail)),
+      b.order,
+      b.age,
+    )
+    Error(Nil) -> #(
+      Queue(seq, pending, seq, ordered.new()),
+      insert(seq, key, b.order),
+      insert(#(pending.since_ms, seq), key, b.age),
+    )
   }
-  case backlog.count > most {
-    False -> #(backlog, [])
-    True ->
-      case oldest(backlog) {
-        Some(key) -> {
-          let assert Ok([given_up, ..]) = dict.get(backlog.waiting, key)
-          #(done(backlog, key), [given_up])
-        }
-        None -> #(backlog, [])
-      }
-  }
-}
-
-/// The document whose first write held is the oldest.
-fn oldest(backlog: Backlog(w)) -> Option(String) {
-  dict.fold(backlog.waiting, None, fn(found, key, held) {
-    case held, found {
-      [first, ..], None -> Some(#(key, first.since_ms))
-      [first, ..], Some(#(_key, since)) if first.since_ms < since ->
-        Some(#(key, first.since_ms))
-      _, _ -> found
+  let b =
+    Backlog(dict.insert(b.waiting, key, q), order, age, seq + 1, b.count + 1)
+  case b.count > most {
+    False -> #(b, [])
+    True -> {
+      let assert Some(#(_, key)) = first(b.age)
+      let assert Ok(q) = dict.get(b.waiting, key)
+      #(done(b, key), [q.head])
     }
-  })
-  |> option.map(fn(found) { found.0 })
+  }
 }
 
-/// The next write to try: the first held for the document at the front.
-pub fn next(backlog: Backlog(w)) -> Option(#(String, Pending(w))) {
-  case backlog.order {
-    [key, ..] ->
-      case dict.get(backlog.waiting, key) {
-        Ok([first, ..]) -> Some(#(key, first))
-        _ -> None
+pub fn next(b: Backlog(w)) -> Option(#(String, Pending(w))) {
+  use #(_, key) <- option.map(first(b.order))
+  let assert Ok(q) = dict.get(b.waiting, key)
+  #(key, q.head)
+}
+
+/// Remove the exact turn and age when the last edit leaves. Re-adding
+/// the same document gets a fresh turn, even after non-head eviction.
+pub fn done(b: Backlog(w), key: String) -> Backlog(w) {
+  case dict.get(b.waiting, key) {
+    Error(Nil) -> b
+    Ok(q) -> {
+      let age = remove(#(q.head.since_ms, q.seq), b.age)
+      case ordered.first(q.tail) {
+        None ->
+          Backlog(
+            ..b,
+            waiting: dict.delete(b.waiting, key),
+            order: remove(q.turn, b.order),
+            age:,
+            count: b.count - 1,
+          )
+        Some(#(seq, head)) -> {
+          let q = Queue(q.turn, head, seq, ordered.delete(seq, q.tail))
+          Backlog(
+            ..b,
+            waiting: dict.insert(b.waiting, key, q),
+            age: insert(#(head.since_ms, seq), key, age),
+            count: b.count - 1,
+          )
+        }
       }
-    [] -> None
+    }
   }
 }
 
-/// The first write held for a document is over, written or given up. The
-/// document keeps its place while it has more.
-pub fn done(backlog: Backlog(w), key: String) -> Backlog(w) {
-  case dict.get(backlog.waiting, key) {
-    Ok([_first]) ->
+pub fn later(b: Backlog(w), key: String) -> Backlog(w) {
+  case dict.get(b.waiting, key) {
+    Error(Nil) -> b
+    Ok(q) ->
       Backlog(
-        waiting: dict.delete(backlog.waiting, key),
-        order: list.filter(backlog.order, fn(other) { other != key }),
-        count: backlog.count - 1,
+        ..b,
+        waiting: dict.insert(b.waiting, key, Queue(..q, turn: b.next_seq)),
+        order: insert(b.next_seq, key, remove(q.turn, b.order)),
+        next_seq: b.next_seq + 1,
       )
-    Ok([_first, ..rest]) ->
-      Backlog(
-        ..backlog,
-        waiting: dict.insert(backlog.waiting, key, rest),
-        count: backlog.count - 1,
-      )
-    _ -> backlog
   }
 }
 
-/// The datastore did not take the document's first write: it goes to the
-/// back of the next round.
-pub fn later(backlog: Backlog(w), key: String) -> Backlog(w) {
-  case holds(backlog, key) {
-    True ->
-      Backlog(
-        ..backlog,
-        order: list.append(
-          list.filter(backlog.order, fn(other) { other != key }),
-          [key],
-        ),
-      )
-    False -> backlog
-  }
-}
-
-/// Give up every write held since before `now_ms - oldest_ms`, answering
-/// them so they can be logged. Writes are held oldest first, so a
-/// document's given-up writes are the front of its list.
 pub fn expire(
-  backlog: Backlog(w),
+  b: Backlog(w),
   now_ms: Int,
   oldest_ms: Int,
 ) -> #(Backlog(w), List(Pending(w))) {
-  let cutoff = now_ms - oldest_ms
-  list.fold(backlog.order, #(backlog, []), fn(acc, key) {
-    let #(backlog, given_up) = acc
-    let assert Ok(held) = dict.get(backlog.waiting, key)
-    case list.split_while(held, fn(pending) { pending.since_ms < cutoff }) {
-      #([], _) -> acc
-      #(old, []) -> #(
-        Backlog(
-          waiting: dict.delete(backlog.waiting, key),
-          order: list.filter(backlog.order, fn(other) { other != key }),
-          count: backlog.count - list.length(old),
-        ),
-        list.append(given_up, old),
-      )
-      #(old, kept) -> #(
-        Backlog(
-          ..backlog,
-          waiting: dict.insert(backlog.waiting, key, kept),
-          count: backlog.count - list.length(old),
-        ),
-        list.append(given_up, old),
-      )
+  expire_before(b, now_ms - oldest_ms, [])
+}
+
+fn expire_before(
+  b: Backlog(w),
+  cutoff: Int,
+  expired: List(Pending(w)),
+) -> #(Backlog(w), List(Pending(w))) {
+  case first(b.age) {
+    Some(#(#(since, _), key)) if since < cutoff -> {
+      let assert Ok(q) = dict.get(b.waiting, key)
+      expire_before(done(b, key), cutoff, [q.head, ..expired])
     }
-  })
+    _ -> #(b, list.reverse(expired))
+  }
 }
 
 /// The wait after a round the datastore did not finish: twice the last,

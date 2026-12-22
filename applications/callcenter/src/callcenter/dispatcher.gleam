@@ -69,6 +69,7 @@ import callcenter/dispatcher/timers
 import callcenter/dispatcher/view
 import callcenter/dispatcher/waiting
 import callcenter/dispatcher/worked
+import callcenter/metrics
 import callcenter/presence
 import callcenter/system
 import callcenter/types.{
@@ -77,6 +78,7 @@ import callcenter/types.{
 }
 import gleam/dict
 import gleam/dynamic.{type Dynamic}
+import gleam/erlang/atom
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -180,11 +182,20 @@ pub type Message {
   AgentChanged(agent_id: String)
   /// The timers.
   Tick
+  Dispatch
   /// The reconcile sweep wants the call ids of everybody waiting, so it can
   /// ask the switches whether their channels are still there.
   Waiting(done: Subject(List(String)))
   /// The live status of the account, or of one queue, for `status_resp`.
-  Status(queue_id: Option(String), done: Subject(List(Value)))
+  Status(queue_id: Option(String), done: Subject(#(List(Value), List(String))))
+  /// Counts-only status for admission checks: counts waiting members without
+  /// sorting or rendering, and reads agent activity only when `include_agents`
+  /// is `True`.
+  StatusCounts(
+    queue_id: Option(String),
+    include_agents: Bool,
+    done: Subject(List(Value)),
+  )
   /// What this dispatcher is doing, for `sup`.
   Report(done: Subject(Snapshot))
   /// The agents on a queue call here right now: an offer they answered that
@@ -240,9 +251,33 @@ pub fn start(
     }
     watch_activity()
     let listening = listen(config.account_id, self, process.self())
+    let gauges = case metrics.is_enabled() {
+      True -> {
+        let ep = metrics.epoch()
+        metrics.add_gauge(metrics.gauge_dispatchers_active, 1)
+        state.GaugeState(
+          epoch: ep,
+          active: True,
+          waiting: 0,
+          ringing: 0,
+          connected: 0,
+        )
+      }
+      False ->
+        state.GaugeState(
+          epoch: 0,
+          active: False,
+          waiting: 0,
+          ringing: 0,
+          connected: 0,
+        )
+    }
+    metrics.record_dispatcher_gauges(0, 0, 0)
     actor.initialised(State(
       config: config,
       ticks: ticks,
+      request_pass: fn() { process.send(self, Dispatch) },
+      pass_pending: False,
       replies: replies,
       start_offer: start_offer,
       waiting: dict.new(),
@@ -266,6 +301,8 @@ pub fn start(
       activities: state.Read(dict.new()),
       sync: state.Syncing(until: config.now() + view.sync_ceiling_s),
       watch_activity: watch_activity,
+      gauges: gauges,
+      eligible_us: dict.new(),
     ))
     |> actor.selecting(
       process.new_selector()
@@ -285,7 +322,37 @@ pub fn start(
 
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
   case message, state.config.fresh() {
-    Stop(_), _ | _, True -> act(state, message)
+    Stop(_), _ | _, True -> {
+      let flush = state.pass_pending && needs_pass(message)
+      let state = case flush {
+        True -> flush_pass(state)
+        False -> state
+      }
+      case act(state, message) {
+        Ok(after) -> {
+          let after = case flush || !is_read_only(message) {
+            True -> {
+              let #(w1, r1, c1) = call_counts(after)
+              metrics.record_dispatcher_gauges(w1, r1, c1)
+              case metrics.is_enabled() {
+                True -> sync_call_gauges(after)
+                False -> after
+              }
+            }
+            False -> after
+          }
+          actor.continue(after)
+        }
+        Error(Nil) -> {
+          metrics.clear_dispatcher_gauges()
+          case metrics.is_enabled() {
+            True -> drop_call_gauges(state)
+            False -> Nil
+          }
+          actor.stop()
+        }
+      }
+    }
     // The node stood still since this dispatcher started, and the shard it
     // dispatches for may be another node's now (`callcenter/stall`): what
     // it is handed is dropped, and nothing more is written, published or
@@ -295,20 +362,152 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
   }
 }
 
+/// One FIFO marker for the changes already queued. Each change still
+/// settles calls and updates agent state in order. The marker cannot be
+/// pushed back by later arrivals, even on a continuously busy account.
+fn schedule_pass(state: State) -> State {
+  case state.pass_pending {
+    True -> state
+    False -> {
+      state.request_pass()
+      State(..state, pass_pending: True)
+    }
+  }
+}
+
+// A later arrival may carry a higher priority. Commit offers for this
+// arrival before accepting another, independent of mailbox timing.
+fn dispatch_now(state: State) -> State {
+  pass.run(State(..state, pass_pending: False))
+}
+
+fn flush_pass(state: State) -> State {
+  case state.pass_pending {
+    False -> state
+    True -> dispatch_now(state)
+  }
+}
+
+// Reads and pickups must see all preceding dispatch decisions.
+fn needs_pass(message: Message) -> Bool {
+  case message {
+    PickUp(..) -> True
+    _ -> is_read_only(message)
+  }
+}
+
+fn is_read_only(message: Message) -> Bool {
+  case message {
+    Waiting(_) | Status(..) | StatusCounts(..) | Report(_) | OnQueueCall(_) ->
+      True
+    _ -> False
+  }
+}
+
+fn call_counts(state: State) -> #(Int, Int, Int) {
+  let waiting =
+    dict.fold(state.waiting, 0, fn(acc, call_id, _wait) {
+      case dict.has_key(state.offers, call_id) {
+        True -> acc
+        False -> acc + 1
+      }
+    })
+  let #(ringing, connected) =
+    dict.fold(state.offers, #(0, 0), fn(acc, _call_id, offer) {
+      let #(r, c) = acc
+      case offer.connected {
+        Some(_) -> #(r, c + 1)
+        None -> #(r + 1, c)
+      }
+    })
+  #(waiting, ringing, connected)
+}
+
+fn sync_call_gauges(after: State) -> State {
+  let ep = metrics.epoch()
+  let #(a0, w0, r0, c0) = case after.gauges.epoch == ep {
+    True -> #(
+      after.gauges.active,
+      after.gauges.waiting,
+      after.gauges.ringing,
+      after.gauges.connected,
+    )
+    False -> #(False, 0, 0, 0)
+  }
+  let #(w1, r1, c1) = call_counts(after)
+  case a0 {
+    False -> metrics.add_gauge(metrics.gauge_dispatchers_active, 1)
+    True -> Nil
+  }
+  case w1 != w0 {
+    True -> metrics.add_gauge(metrics.gauge_calls_waiting, w1 - w0)
+    False -> Nil
+  }
+  case r1 != r0 {
+    True -> metrics.add_gauge(metrics.gauge_calls_ringing, r1 - r0)
+    False -> Nil
+  }
+  case c1 != c0 {
+    True -> metrics.add_gauge(metrics.gauge_calls_connected, c1 - c0)
+    False -> Nil
+  }
+  State(
+    ..after,
+    gauges: state.GaugeState(
+      epoch: ep,
+      active: True,
+      waiting: w1,
+      ringing: r1,
+      connected: c1,
+    ),
+  )
+}
+
+fn drop_call_gauges(state: State) -> Nil {
+  let ep = metrics.epoch()
+  case state.gauges.epoch == ep {
+    False -> Nil
+    True -> {
+      case state.gauges.active {
+        True -> metrics.add_gauge(metrics.gauge_dispatchers_active, -1)
+        False -> Nil
+      }
+      case state.gauges.waiting > 0 {
+        True ->
+          metrics.add_gauge(metrics.gauge_calls_waiting, -state.gauges.waiting)
+        False -> Nil
+      }
+      case state.gauges.ringing > 0 {
+        True ->
+          metrics.add_gauge(metrics.gauge_calls_ringing, -state.gauges.ringing)
+        False -> Nil
+      }
+      case state.gauges.connected > 0 {
+        True ->
+          metrics.add_gauge(
+            metrics.gauge_calls_connected,
+            -state.gauges.connected,
+          )
+        False -> Nil
+      }
+    }
+  }
+}
+
 /// What the dispatcher does with a message while it may still act for its
-/// shard.
-fn act(state: State, message: Message) -> actor.Next(State, Message) {
+/// shard. Returns `Ok(next_state)` to continue, or `Error(Nil)` to stop.
+fn act(state: State, message: Message) -> Result(State, Nil) {
   case message {
     Arrived(member, done) -> {
       process.send(done, Nil)
-      actor.continue(arrival.arrived(state, member) |> pass.run)
+      Ok(arrival.arrived(state, member) |> dispatch_now)
     }
 
     HandedOver(member, recovered, digesting, digested) -> {
       digesting()
       let state = arrival.recovering(state, member, recovered)
       digested()
-      actor.continue(pass.run(state))
+      Ok(dispatch_now(state))
     }
 
     Cancelled(call_id, reason, done) -> {
@@ -331,9 +530,9 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
         // believed. Requirement 0.6: no ghost calls.
         True, False -> step(state, offers.leave(state, call_id, Hangup))
         // Being rung for: their actor says how it ends.
-        True, True -> actor.continue(state)
+        True, True -> Ok(state)
         // Nobody of ours: no pass for it.
-        False, _ -> actor.continue(state)
+        False, _ -> Ok(state)
       }
 
     Orphaned(member, agent_id, agent_call_id, answered_at, picked_up, ended) -> {
@@ -349,7 +548,7 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
         )
       // A pickup moves nobody's idle time, as its replies do not.
       case picked_up {
-        True -> actor.continue(pickup.prune(after) |> pass.run)
+        True -> Ok(pickup.prune(after) |> schedule_pass)
         False -> step(state, after)
       }
     }
@@ -363,7 +562,7 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
 
     Reply(offer, reply) ->
       case pickup.holds(state, offer) {
-        True -> actor.continue(pickup.replied(state, offer, reply) |> pass.run)
+        True -> Ok(pickup.replied(state, offer, reply) |> schedule_pass)
         False -> step(state, offers.replied(state, offer, reply))
       }
 
@@ -375,22 +574,22 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
     // published: closed here, an answered call was closed twice, once by
     // each holder.
     OfferDown(process.ProcessDown(pid: pid, reason: reason, ..)) ->
-      case shut_down(reason) {
+      case shut_down(reason, node_status) {
         True ->
           step(state, offers.let_go(state, pid) |> arrival.actor_shut_down(pid))
         False -> actor_ended(state, pid, reason)
       }
 
-    OfferDown(process.PortDown(..)) -> actor.continue(state)
+    OfferDown(process.PortDown(..)) -> Ok(state)
 
     QueueDeleted(queue_id) -> step(state, offers.queue_deleted(state, queue_id))
 
-    Changed -> actor.continue(view.heard_somebody(state) |> pass.run)
+    Changed -> Ok(view.heard_somebody(state) |> schedule_pass)
 
     // Either is the event a stand-down's write publishes, so the mark that
     // held the agent back while it was written has done its job.
     LoggedIn(agent_id) ->
-      actor.continue(
+      Ok(
         State(
           ..state,
           misses: dict.delete(state.misses, agent_id),
@@ -399,22 +598,27 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
         |> worked.logged_in(agent_id)
         |> view.heard(agent_id)
         |> relight(agent_id)
-        |> pass.run,
+        |> schedule_pass,
       )
 
     AgentChanged(agent_id) ->
-      actor.continue(
+      Ok(
         State(..state, stood_down: dict.delete(state.stood_down, agent_id))
         |> view.heard(agent_id)
         |> relight(agent_id)
-        |> pass.run,
+        |> schedule_pass,
       )
 
-    Tick -> step(state, State(..state, ticking: False) |> timers.tick)
+    Tick ->
+      step(
+        state,
+        State(..state, ticking: False) |> timers.tick |> arrival.retry_joins,
+      )
+    Dispatch -> Ok(flush_pass(state))
 
     Waiting(done) -> {
       process.send(done, dict.keys(state.waiting))
-      actor.continue(state)
+      Ok(state)
     }
 
     // Both read the activity again first: they can come long after the last
@@ -422,19 +626,31 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
     // queue on what `Status` says.
     Status(queue_id, done) -> {
       let state = view.read_activity(state)
-      process.send(done, status.queues(state, queue_id))
-      actor.continue(state)
+      process.send(done, #(status.queues(state, queue_id), on_queue_call(state)))
+      Ok(state)
+    }
+
+    StatusCounts(queue_id, include_agents, done) -> {
+      let state = case include_agents {
+        True -> view.read_activity(state)
+        False -> state
+      }
+      process.send(
+        done,
+        status.counts(state, queue_id, include_agents: include_agents),
+      )
+      Ok(state)
     }
 
     Report(done) -> {
       let state = view.read_activity(state)
       process.send(done, status.snapshot(state))
-      actor.continue(state)
+      Ok(state)
     }
 
     OnQueueCall(done) -> {
       process.send(done, on_queue_call(state))
-      actor.continue(state)
+      Ok(state)
     }
 
     ReleaseAgent(agent_id, done) -> {
@@ -444,7 +660,7 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
         Error(Nil) -> offers.release_agent(state, agent_id)
       }
       activity.clear(state.config.account_id, agent_id)
-      actor.continue(
+      Ok(
         State(
           ..state,
           // An agent whose ring is being called off stays in its offer
@@ -459,7 +675,7 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
           stood_down: dict.delete(state.stood_down, agent_id),
           misses: dict.delete(state.misses, agent_id),
         )
-        |> pass.run,
+        |> schedule_pass,
       )
     }
 
@@ -467,21 +683,22 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
       case monotonic_ms() > deadline_ms {
         True -> {
           process.send(done, pickup.TooLate)
-          actor.continue(state)
+          Ok(state)
         }
         // Answered when the ring is out or could not be, which may be a
         // reply of the offer's later: see `dispatcher/pickup`.
         False ->
-          pickup.start(state, request, state.config.now(), deadline_ms, done)
-          |> pass.run
-          |> actor.continue
+          Ok(
+            pickup.start(state, request, state.config.now(), deadline_ms, done)
+            |> schedule_pass,
+          )
       }
 
     Stop(done) -> {
       activity.release(state.config.account_id, process.self())
       deafen(state.listening)
       process.send(done, Nil)
-      actor.stop()
+      Error(Nil)
     }
   }
 }
@@ -489,8 +706,8 @@ fn act(state: State, message: Message) -> actor.Next(State, Message) {
 /// The end of a message that may have answered or ended offers: what the
 /// agents in them now are to the strategies (`dispatcher/worked`), then the
 /// pass.
-fn step(before: State, after: State) -> actor.Next(State, Message) {
-  actor.continue(worked.observe(before, after) |> pickup.prune |> pass.run)
+fn step(before: State, after: State) -> Result(State, Nil) {
+  Ok(worked.observe(before, after) |> pickup.prune |> schedule_pass)
 }
 
 @external(erlang, "callcenter_ffi", "monotonic_ms")
@@ -726,11 +943,10 @@ fn actor_ended(
   state: State,
   pid: Pid,
   reason: process.ExitReason,
-) -> actor.Next(State, Message) {
+) -> Result(State, Nil) {
   let crashed = reason != process.Normal
   case pickup.down(state, pid, string.inspect(reason)) {
-    Ok(after) ->
-      actor.continue(arrival.actor_down(after, pid, crashed) |> pass.run)
+    Ok(after) -> Ok(arrival.actor_down(after, pid, crashed) |> schedule_pass)
     Error(Nil) -> {
       let closed = case crashed {
         True -> offers.down(state, pid, string.inspect(reason))
@@ -745,13 +961,23 @@ fn actor_ended(
   }
 }
 
-/// Whether a process ended because its supervisor shut it down.
-fn shut_down(reason: process.ExitReason) -> Bool {
+/// During node shutdown a forced exit can reach us before our own supervisor
+/// stops us. Settling that offer would take the delivery away from the next
+/// holder. An individual actor killed on a live node still needs cleanup.
+@internal
+pub fn shut_down(
+  reason: process.ExitReason,
+  status: fn() -> #(atom.Atom, Dynamic),
+) -> Bool {
   case reason {
     process.Abnormal(reason) -> is_shutdown(reason)
-    process.Normal | process.Killed -> False
+    process.Killed -> status().0 == atom.create("stopping")
+    process.Normal -> False
   }
 }
+
+@external(erlang, "init", "get_status")
+fn node_status() -> #(atom.Atom, Dynamic)
 
 @external(erlang, "callcenter_ffi", "is_shutdown")
 fn is_shutdown(reason: Dynamic) -> Bool

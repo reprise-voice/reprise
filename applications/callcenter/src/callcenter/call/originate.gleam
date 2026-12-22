@@ -16,6 +16,7 @@ import gleam/erlang/reference.{type Reference}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/string
 import kazoo/call.{type Call}
 import kazoo/doc.{type Value}
 import kazoo/endpoints
@@ -120,6 +121,24 @@ pub fn legs_of(endpoints: List(Value)) -> Dict(String, String) {
 /// with it is not one of this offer's.
 pub fn leg_prefix(id: OfferId) -> String {
   prefix_of(id.serial)
+}
+
+/// Only names we generate for a specific outbound attempt can attest to
+/// that attempt during recovery. A shared prefix alone is insufficient.
+pub fn named_leg(prefix: String, leg: String) -> Bool {
+  case string.split_once(leg, "-") {
+    Ok(#(p, index)) if p == prefix ->
+      string.byte_size(p) == 24
+      && list.all(string.to_graphemes(p), fn(digit) {
+        string.contains("0123456789abcdef", digit)
+      })
+      && string.byte_size(index) <= 10
+      && case int.parse(index) {
+        Ok(i) if i > 0 -> int.to_string(i) == index
+        _ -> False
+      }
+    _ -> False
+  }
 }
 
 @external(erlang, "callcenter_ffi", "leg_prefix")
