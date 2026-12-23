@@ -141,7 +141,7 @@ Returns an empty success response.
 ## Request a new token while current token is still valid
 
 !!! note
-    This will fail if your password or User Signature Secret was reset.
+    This will fail if your password or User Signature Secret was reset, or if the user or the account has been disabled or deleted since the token was issued.
 
 > PUT /v2/auth
 
