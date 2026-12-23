@@ -97,6 +97,100 @@ external_methods_setting(Setting, Expected) ->
     ,?_assertEqual(Expected, crossbar_auth:external_auth_methods())
     }.
 
+%% A renewal asks what a login asks: are the account and the user enabled.
+-define(ACCOUNT_ID, <<"account0000000000000000000000001">>).
+-define(USER_ID, <<"user0000000000000000000000000001">>).
+-define(ADMIN_ACCOUNT_ID, <<"account0000000000000000000000002">>).
+-define(ADMIN_ID, <<"user0000000000000000000000000002">>).
+
+renewal_test_() ->
+    Disabled = kz_json:from_list([{<<"enabled">>, 'false'}]),
+    Off = kz_json:from_list([{<<"pvt_enabled">>, 'false'}]),
+    Deleted = kz_json:from_list([{<<"pvt_deleted">>, 'true'}]),
+    User = [{<<"owner_id">>, ?USER_ID}],
+    Impersonating = [{<<"original_account_id">>, ?ADMIN_ACCOUNT_ID}
+                    ,{<<"original_owner_id">>, ?ADMIN_ID}
+                     | User
+                    ],
+    [{"an enabled user in an enabled account may renew"
+     ,renewal('allowed', User, [])
+     }
+    ,{"a disabled user may not"
+     ,renewal(401, User, [{?USER_ID, {'ok', Disabled}}])
+     }
+    ,{"a user that was deleted may not"
+     ,renewal(401, User, [{?USER_ID, {'error', 'not_found'}}])
+     }
+    ,{"nor may one whose document is only marked as deleted, as in the cache of the node that did it"
+     ,renewal(401, User, [{?USER_ID, {'ok', Deleted}}])
+     }
+    ,{"nobody in a disabled account may"
+     ,renewal(401, User, [{?ACCOUNT_ID, {'ok', Off}}])
+     }
+    ,{"nor in a deleted one"
+     ,renewal(401, User, [{?ACCOUNT_ID, {'ok', Deleted}}])
+     }
+    ,{"a token that names no user goes by its account"
+     ,renewal('allowed', [], [])
+     }
+    ,{"a disabled account stops that one too"
+     ,renewal(401, [], [{?ACCOUNT_ID, {'ok', Off}}])
+     }
+    ,{"an admin may renew the token of the user they impersonate"
+     ,renewal('allowed', Impersonating, [])
+     }
+    ,{"a disabled admin may not"
+     ,renewal(401, Impersonating, [{?ADMIN_ID, {'ok', Disabled}}])
+     }
+    ,{"a database that does not answer is not a refusal"
+     ,renewal(503, User, [{?USER_ID, {'error', 'db_not_reachable'}}])
+     }
+    ,{"renewal that is off stays off"
+     ,renewal(405, User, [], 'false')
+     }
+    ].
+
+renewal(Expected, Claims, Docs) ->
+    renewal(Expected, Claims, Docs, 'true').
+
+%% `Docs' are the documents that are not plain enabled ones
+renewal(Expected, Claims, Docs, Renew) ->
+    {'setup'
+    ,fun() -> renewal_setup(Docs, Renew) end
+    ,fun cleanup/1
+    ,fun(_) ->
+             AuthDoc = kz_json:from_list([{<<"account_id">>, ?ACCOUNT_ID}
+                                         ,{<<"method">>, <<"cb_user_auth">>}
+                                          | Claims
+                                         ]),
+             Context = cb_context:set_auth_doc(cb_context:set_auth_account_id(cb_context:new(), ?ACCOUNT_ID), AuthDoc),
+             Result = crossbar_auth:validate_refresh_token(Context),
+             ?_assertEqual(Expected, renewal_result(Result, AuthDoc))
+     end
+    }.
+
+renewal_result(Context, AuthDoc) ->
+    case cb_context:resp_status(Context) of
+        'success' ->
+            ?assertEqual(AuthDoc, kz_json:get_json_value(<<"Claims">>, cb_context:doc(Context))),
+            'allowed';
+        'error' -> cb_context:resp_error_code(Context)
+    end.
+
+renewal_setup(Docs, Renew) ->
+    Config = kz_json:from_list_recursive([{<<"cb_user_auth">>, [{<<"renew">>, Renew}]}]),
+    _ = meck:new('kapps_config', []),
+    meck:expect('kapps_config', 'get_ne_binaries', fun(_, _, Default) -> Default end),
+    _ = meck:new('kapps_account_config', []),
+    meck:expect('kapps_account_config', 'get_hierarchy', fun(?ACCOUNT_ID, _, _, _) -> Config; (?ADMIN_ACCOUNT_ID, _, _, _) -> Config end),
+    _ = meck:new('kzd_accounts', ['passthrough']),
+    meck:expect('kzd_accounts', 'fetch', fun(AccountId) -> renewal_doc(AccountId, Docs) end),
+    _ = meck:new('kzd_users', ['passthrough']),
+    meck:expect('kzd_users', 'fetch', fun(_AccountId, UserId) -> renewal_doc(UserId, Docs) end).
+
+renewal_doc(Id, Docs) ->
+    props:get_value(Id, Docs, {'ok', kz_json:from_list([{<<"_id">>, Id}])}).
+
 setup() ->
     _ = meck:new('kz_datamgr', []),
     meck:expect('kz_datamgr', 'open_doc', fun(_, _) -> {'error', 'not_found'} end).

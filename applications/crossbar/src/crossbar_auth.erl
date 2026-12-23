@@ -576,8 +576,78 @@ validate_refresh_token(Context, 'undefined') ->
     crossbar_util:response('error', <<"invalid token for renew">>, 412, Context);
 validate_refresh_token(Context, Method) ->
     case is_auth_module_renew_enabled(Context) of
-        'true' -> allow_refresh_token(Context);
+        'true' -> maybe_allow_refresh_token(Context, Method, token_holders(cb_context:auth_doc(Context)));
         'false' -> deny_refresh_token(Context, Method)
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Who a token acts for: the account and user it names and, when it came
+%% from impersonating a user, the ones who asked for it.
+%% @end
+%%------------------------------------------------------------------------------
+-type token_holder() :: {kz_term:api_ne_binary(), kz_term:api_ne_binary()}.
+
+-spec token_holders(kz_json:object()) -> [token_holder()].
+token_holders(AuthDoc) ->
+    Holder = {kz_json:get_ne_binary_value(<<"account_id">>, AuthDoc)
+             ,kz_json:get_ne_binary_value(<<"owner_id">>, AuthDoc)
+             },
+    case kz_json:get_ne_binary_value(<<"original_account_id">>, AuthDoc) of
+        'undefined' -> [Holder];
+        OriginalId -> [Holder, {OriginalId, kz_json:get_ne_binary_value(<<"original_owner_id">>, AuthDoc)}]
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc A login is refused when the account or the user is disabled. A renewal
+%% has to ask again, or a token renewed in time would never stop working.
+%% @end
+%%------------------------------------------------------------------------------
+-spec maybe_allow_refresh_token(cb_context:context(), kz_term:ne_binary(), [token_holder()]) -> cb_context:context().
+maybe_allow_refresh_token(Context, _Method, []) ->
+    allow_refresh_token(Context);
+maybe_allow_refresh_token(Context, Method, [{AccountId, UserId}=Holder | Holders]) ->
+    case check_token_holder(Holder) of
+        'ok' -> maybe_allow_refresh_token(Context, Method, Holders);
+        {'disabled', Reason} ->
+            lager:info("denying renew for a '~s' token of user ~s in account ~s: ~s", [Method, UserId, AccountId, Reason]),
+            log_failed_auth(Method, <<"jwt_auth_token">>, Reason, Context, AccountId),
+            cb_context:add_system_error('invalid_credentials', Context);
+        {'error', Error} ->
+            lager:warning("unable to check user ~s in account ~s for a renew: ~p", [UserId, AccountId, Error]),
+            crossbar_doc:handle_datamgr_errors(Error, AccountId, Context)
+    end.
+
+-spec check_token_holder(token_holder()) -> 'ok' | {'disabled', kz_term:ne_binary()} | kz_datamgr:data_error().
+check_token_holder({AccountId, UserId}) ->
+    case kzd_accounts:fetch(AccountId) of
+        {'ok', AccountDoc} ->
+            %% the account document is returned when it is soft deleted too
+            case kzd_accounts:is_enabled(AccountDoc)
+                andalso not kz_doc:is_soft_deleted(AccountDoc)
+            of
+                'true' -> check_token_user(AccountId, UserId);
+                'false' -> {'disabled', <<"account is disabled">>}
+            end;
+        {'error', 'not_found'} -> {'disabled', <<"account does not exist">>};
+        {'error', _}=Error -> Error
+    end.
+
+%% a token made with an account's API key names no user
+-spec check_token_user(kz_term:ne_binary(), kz_term:api_ne_binary()) ->
+          'ok' | {'disabled', kz_term:ne_binary()} | kz_datamgr:data_error().
+check_token_user(_AccountId, 'undefined') -> 'ok';
+check_token_user(AccountId, UserId) ->
+    case kzd_users:fetch(AccountId, UserId) of
+        {'ok', UserDoc} ->
+            %% the node that soft deleted the user still has the document cached
+            case kzd_users:enabled(UserDoc)
+                andalso not kz_doc:is_soft_deleted(UserDoc)
+            of
+                'true' -> 'ok';
+                'false' -> {'disabled', <<"user is disabled">>}
+            end;
+        {'error', 'not_found'} -> {'disabled', <<"user does not exist">>};
+        {'error', _}=Error -> Error
     end.
 
 deny_refresh_token(Context, Method) ->

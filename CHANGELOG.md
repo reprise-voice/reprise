@@ -22,6 +22,10 @@ All notable changes to Reprise are recorded here. The format follows
 - Impersonating a user with a token that itself came from impersonating one
   keeps `original_account_id` and `original_owner_id` as they were, so they
   always name the user who logged in. They used to name the user in between.
+- `PUT /v2/auth` with the action `refresh_token` is refused with a 401 when the
+  user or the account has been disabled or deleted since the token was issued.
+  For an impersonated user the same goes for the user who logged in. Where
+  `renew` was on, a token renewed in time used to keep working after that.
 
 ## [5.4.2] - 2026-12-18
 
