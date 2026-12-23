@@ -203,6 +203,8 @@ curl -v -X POST \
 
 You can impersonate as another user in your sub account if you're already is logged in as an admin in your master account. This features a useful way to login as your customer to debug/test issues with the user system's point of view.
 
+The new token names the account and the user who logged in as `original_account_id` and `original_owner_id`. Impersonating another user with that token keeps them as they are, so they always name the one who logged in.
+
 > PUT /v2/accounts/{ACCOUNT_ID}/users/{USER_ID}/user_auth
 
 ```shell

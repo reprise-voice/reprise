@@ -34,6 +34,10 @@
 -define(RESET_ID_EXPIRY, kapps_config:get_integer(?CONFIG_CAT, <<"reset_id_expiry_s">>, ?SECONDS_IN_HOUR)).
 
 -define(SWITCH_USER, <<"impersonate_user">>).
+
+-ifdef(TEST).
+-export([original_auth/1]).
+-endif.
 -define(RECOVERY, <<"recovery">>).
 -define(RESET_ID, <<"reset_id">>).
 -define(RESET_ID_SIZE_DEFAULT, 137).
@@ -249,8 +253,9 @@ validate_action(Context, ?SWITCH_USER) ->
     ShouldCheck = should_check_originating_proxy(props:get_is_true(<<"should_check_originating_proxy">>, TokenClaims)
                                                 ,kz_term:is_true(cb_context:req_value(Context, <<"should_check_originating_proxy">>))
                                                 ),
-    ClaimsProp = props:filter_undefined([{<<"original_account_id">>, cb_context:auth_account_id(Context)}
-                                        ,{<<"original_owner_id">>, cb_context:auth_user_id(Context)}
+    {OriginalAccountId, OriginalOwnerId} = original_auth(Context),
+    ClaimsProp = props:filter_undefined([{<<"original_account_id">>, OriginalAccountId}
+                                        ,{<<"original_owner_id">>, OriginalOwnerId}
                                         ,{<<"owner_id">>, cb_context:user_id(Context)}
                                         ,{<<"account_id">>, cb_context:account_id(Context)}
                                         ,{<<"should_check_originating_proxy">>, ShouldCheck}
@@ -276,6 +281,22 @@ validate_action(Context, ?SWITCH_USER) ->
 validate_action(Context, _Action) ->
     lager:debug("unknown action ~s", [_Action]),
     cb_context:add_system_error(<<"action required">>, Context).
+
+%%------------------------------------------------------------------------------
+%% @doc Who is behind an impersonation: the account and user that logged in.
+%% A token that came from impersonating someone already names them, and that
+%% has to outlast the next impersonation. Naming only the user of the token at
+%% hand would lose the one who logged in, and with them the checks a renewal
+%% and the proxy list make on them.
+%% @end
+%%------------------------------------------------------------------------------
+-spec original_auth(cb_context:context()) -> {kz_term:api_ne_binary(), kz_term:api_ne_binary()}.
+original_auth(Context) ->
+    AuthDoc = cb_context:auth_doc(Context),
+    case kz_json:get_ne_binary_value(<<"original_account_id">>, AuthDoc) of
+        'undefined' -> {cb_context:auth_account_id(Context), cb_context:auth_user_id(Context)};
+        AccountId -> {AccountId, kz_json:get_ne_binary_value(<<"original_owner_id">>, AuthDoc)}
+    end.
 
 -spec validate(cb_context:context(), path_token()) -> cb_context:context().
 validate(Context, ?RECOVERY) ->

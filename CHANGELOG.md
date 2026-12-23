@@ -19,6 +19,9 @@ All notable changes to Reprise are recorded here. The format follows
   for a token that may not read it.
 - Crossbar no longer logs the values it adds to response metadata, which
   included the account's API key.
+- Impersonating a user with a token that itself came from impersonating one
+  keeps `original_account_id` and `original_owner_id` as they were, so they
+  always name the user who logged in. They used to name the user in between.
 
 ## [5.4.2] - 2026-12-18
 
