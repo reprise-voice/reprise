@@ -1,0 +1,133 @@
+%%%-----------------------------------------------------------------------------
+%%% @doc Which tokens are given an account's API key in the metadata of an
+%%% account response.
+%%%
+%%% This Source Code Form is subject to the terms of the Mozilla Public
+%%% License, v. 2.0. If a copy of the MPL was not distributed with this
+%%% file, You can obtain one at https://mozilla.org/MPL/2.0/.
+%%%
+%%% @end
+%%%-----------------------------------------------------------------------------
+-module(cb_accounts_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+-include("cb_token_restrictions_test.hrl").
+
+-define(THE_KEY, <<"the-api-key">>).
+
+-define(ACCOUNT_RULE, {?ARGS_SINGLE, ?HTTP_GET_ONLY}).
+-define(API_KEY_RULE(Verbs), {<<"*/api_key">>, Verbs}).
+
+api_key_metadata_test_() ->
+    WithoutRule = restrictions([?ACCOUNT_RULE]),
+    WithRule = restrictions([?ACCOUNT_RULE, ?API_KEY_RULE(?HTTP_GET_ONLY)]),
+    PutOnly = restrictions([?ACCOUNT_RULE, ?API_KEY_RULE([?HTTP_PUT])]),
+    NoAccounts = kz_json:from_list([{<<"devices">>, [endpoint(?ACCOUNTS_ANY, [{?ARGS_ANY, ?HTTP_ANY}])]}]),
+
+    Tokens = [{"unrestricted token gets the key", 'undefined', ?THE_KEY}
+             ,{"token with the api_key rule gets the key", WithRule, ?THE_KEY}
+             ,{"token allowed everything gets the key", ?ALLOW_ALL_RULE_RESTRICTIONS, ?THE_KEY}
+             ,{"token without the api_key rule gets no key", WithoutRule, 'undefined'}
+             ,{"token that can only PUT api_key gets no key", PutOnly, 'undefined'}
+             ,{"token without an accounts endpoint gets no key", NoAccounts, 'undefined'}
+             ],
+    [asked_for_assertions(Token) || Token <- Tokens].
+
+asked_for_assertions({Label, Restrictions, Expected}) ->
+    ByParameter = [{<<"include_api_key">>, <<"true">>}],
+    [{Label ++ ", include_api_key"
+     ,with_expose_api_key('false', ?_assertEqual(Expected, api_key(Restrictions, ByParameter)))
+     }
+    ,{Label ++ ", expose_api_key"
+     ,with_expose_api_key('true', ?_assertEqual(Expected, api_key(Restrictions, [])))
+     }
+    ].
+
+not_asked_for_test_() ->
+    with_expose_api_key('false'
+                       ,[{"an unrestricted token gets no key unless it is asked for"
+                         ,?_assertEqual('undefined', api_key('undefined', []))
+                         }
+                        ,{"nor does a token with the api_key rule"
+                         ,?_assertEqual('undefined', api_key(restrictions([?API_KEY_RULE(?HTTP_ANY)]), []))
+                         }
+                        ]
+                       ).
+
+%% The rules that count are the ones for the account whose key it is, whatever
+%% account and verb the request itself has.
+judged_by_the_accounts_key_path_test_() ->
+    Rules = [?ACCOUNT_RULE, ?API_KEY_RULE(?HTTP_GET_ONLY)],
+    OwnOnly = accounts_endpoint([endpoint(?ACCOUNTS_AUTH, Rules)
+                                ,endpoint(?ACCOUNTS_DESCENDANT, [?ACCOUNT_RULE])
+                                ]),
+    DescendantsOnly = accounts_endpoint([endpoint(?ACCOUNTS_AUTH, [?ACCOUNT_RULE])
+                                        ,endpoint(?ACCOUNTS_DESCENDANT, Rules)
+                                        ]),
+    Query = [{<<"include_api_key">>, <<"true">>}],
+    Setters = [{fun cb_context:set_account_id/2, ?AUTH_ACCOUNT_ID}
+              ,{fun cb_context:set_req_verb/2, ?HTTP_PUT}
+              ,{fun cb_context:set_req_nouns/2, [{<<"accounts">>, [?AUTH_ACCOUNT_ID]}]}
+              ],
+    with_expose_api_key('false'
+                       ,[?_assertEqual('undefined', api_key(OwnOnly, Query, Setters))
+                        ,?_assertEqual(?THE_KEY, api_key(DescendantsOnly, Query, Setters))
+                        ]
+                       ).
+
+%% The check is made on a copy of the context: the request being handled keeps
+%% its own account, verb and nouns.
+request_is_unchanged_test_() ->
+    Context = context(restrictions([?API_KEY_RULE(?HTTP_GET_ONLY)])
+                     ,[{<<"include_api_key">>, <<"true">>}]
+                     ,[{fun cb_context:set_req_verb/2, ?HTTP_PATCH}]
+                     ),
+    Request = fun(C) -> {cb_context:account_id(C), cb_context:req_verb(C), cb_context:req_nouns(C)} end,
+    with_expose_api_key('false'
+                       ,?_assertEqual(Request(Context), Request(cb_accounts:add_metadata_api_key(Context)))
+                       ).
+
+api_key(Restrictions, Query) ->
+    api_key(Restrictions, Query, []).
+
+api_key(Restrictions, Query, Setters) ->
+    Context = cb_accounts:add_metadata_api_key(context(Restrictions, Query, Setters)),
+    kz_json:get_value(<<"api_key">>, cb_context:get_metadata(Context)).
+
+context(Restrictions, Query, Setters) ->
+    AccountDoc = kzd_accounts:set_api_key(kz_doc:set_id(kz_json:new(), ?ACCOUNT_ID), ?THE_KEY),
+    AuthDoc = kz_json:from_list([{<<"restrictions">>, Restrictions}]),
+    cb_context:setters(cb_context:new()
+                      ,[{fun cb_context:set_auth_account_id/2, ?AUTH_ACCOUNT_ID}
+                       ,{fun cb_context:set_account_id/2, ?ACCOUNT_ID}
+                       ,{fun cb_context:set_req_verb/2, ?HTTP_GET}
+                       ,{fun cb_context:set_req_nouns/2, [{<<"accounts">>, [?ACCOUNT_ID]}]}
+                       ,{fun cb_context:set_query_string/2, kz_json:from_list(Query)}
+                       ,{fun cb_context:set_auth_doc/2, AuthDoc}
+                       ,{fun cb_context:set_doc/2, AccountDoc}
+                       | Setters
+                       ]
+                      ).
+
+restrictions(Rules) ->
+    accounts_endpoint([endpoint(?ACCOUNTS_ANY, Rules)]).
+
+accounts_endpoint(Endpoints) ->
+    kz_json:from_list([{<<"accounts">>, Endpoints}]).
+
+endpoint(AllowedAccounts, Rules) ->
+    kz_json:from_list([{<<"allowed_accounts">>, AllowedAccounts}
+                      ,{<<"rules">>, kz_json:from_list(Rules)}
+                      ]).
+
+with_expose_api_key(Expose, Tests) ->
+    {'setup'
+    ,fun() ->
+             _ = meck:new('kapps_config', []),
+             meck:expect('kapps_config', 'get_is_true'
+                        ,fun(<<"crossbar.accounts">>, <<"expose_api_key">>, 'false') -> Expose end
+                        )
+     end
+    ,fun(_) -> meck:unload('kapps_config') end
+    ,Tests
+    }.

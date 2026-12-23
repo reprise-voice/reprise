@@ -24,6 +24,8 @@
         ,delete/1
         ,authorize/1
 
+        ,is_request_allowed/4
+
         ,default_priv_level/0
         ,default_method_restrictions/0
         ,method_restrictions/1
@@ -149,6 +151,23 @@ authorize(Context) ->
                      ),
             {'stop', cb_context:add_system_error('forbidden', Cause, Context)}
     end.
+
+%%------------------------------------------------------------------------------
+%% @doc Whether the restrictions on the context's token would let it make a
+%% request other than the one being handled. For responses that can include
+%% data which also has a path of its own, so that a token denied that path does
+%% not get the data another way. `ReqNouns' is ordered as in
+%% {@link cb_context:req_nouns/1}: the endpoint the rules are looked up for
+%% comes first. A token without restrictions is allowed every request.
+%% @end
+%%------------------------------------------------------------------------------
+-spec is_request_allowed(cb_context:context(), kz_term:ne_binary(), http_method(), req_nouns()) -> boolean().
+is_request_allowed(Context, AccountId, ReqVerb, ReqNouns) ->
+    Setters = [{fun cb_context:set_account_id/2, AccountId}
+              ,{fun cb_context:set_req_verb/2, ReqVerb}
+              ,{fun cb_context:set_req_nouns/2, ReqNouns}
+              ],
+    not maybe_deny_access(cb_context:setters(Context, Setters)).
 
 -spec maybe_deny_access(cb_context:context()) -> boolean().
 maybe_deny_access(Context) ->
