@@ -668,6 +668,13 @@ curl -v -X GET \
 }
 ```
 
+Crossbar can also return the key as `api_key` in the `metadata` of the account itself:
+
+* for one request, by adding `include_api_key=true` to it: `GET /v2/accounts/{ACCOUNT_ID}?include_api_key=true`
+* for every request that returns the account, by setting `expose_api_key` in `system_config/crossbar.accounts` to `true` (the default is `false`)
+
+If the auth token has [token restrictions](token_restrictions.md), Crossbar adds the key only when they allow `GET` on the account's `api_key` endpoint. Otherwise it returns the account without the key.
+
 ## Re-create the account's API key
 
 If you think that your account's API key might be exposed you can create a new one with the `api_key` endpoint. Issuing a `PUT` request to this endpoint will generate a new API key for the account and will return the new key in response.

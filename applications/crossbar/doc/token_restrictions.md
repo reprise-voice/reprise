@@ -392,6 +392,26 @@ If endpoint matching fails to find a match, Crossbar will try to match the HTTP 
 
 List can contain any valid HTTP method ("GET", "PUT", "POST", "PATCH", "DELETE") or the "catch all" - `"_"`.
 
+#### Restricting access to an account's API key
+
+Anyone who has an API key can exchange it for an auth token through `api_auth`. The new token has the restrictions set for `cb_api_auth`, not those of the token that read the key. To keep the key from a token, leave `{ACCOUNT_ID}/api_key` out of the rules for the `accounts` endpoint. Patterns that match it, such as `*/api_key`, `*/*` and `#`, allow it too.
+
+These rules let a token read accounts but not their API keys:
+
+```json
+{
+  "accounts": [
+    {
+      "rules": {
+        "*": ["GET"]
+      }
+    }
+  ]
+}
+```
+
+The same rules decide whether Crossbar adds the key to the metadata of an account response, which it does when the request has `include_api_key=true` or `expose_api_key` is set in `system_config/crossbar.accounts`. Rules match the path and HTTP method, not the query string, so Crossbar does not deny a request with `include_api_key=true`. It returns the account without its key.
+
 #### Schema
 
 Schema for token restrictions

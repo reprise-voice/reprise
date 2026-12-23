@@ -6,6 +6,15 @@ All notable changes to Reprise are recorded here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- An account's API key is no longer added to the metadata of an account
+  response (`include_api_key=true`, or `expose_api_key` in
+  `crossbar.accounts`) when the token's restrictions deny
+  `GET /accounts/{id}/api_key`. See "Restricting access to an account's API
+  key" in
+  [applications/crossbar/doc/token_restrictions.md](applications/crossbar/doc/token_restrictions.md).
+
 ## [5.4.2] - 2026-12-18
 
 ### Added

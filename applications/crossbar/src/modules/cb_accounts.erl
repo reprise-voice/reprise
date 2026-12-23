@@ -31,6 +31,10 @@
 %% needed for API docs in cb_api_endpoints
 -export([allowed_methods_on_account/2]).
 
+-ifdef(TEST).
+-export([add_metadata_api_key/1]).
+-endif.
+
 -compile({'no_auto_import', [put/2]}).
 
 -include("crossbar.hrl").
@@ -690,10 +694,15 @@ add_metadata_superduper_admin(Context) ->
                                  ,kzd_accounts:is_superduper_admin(cb_context:doc(Context))
                                  ).
 
+%%------------------------------------------------------------------------------
+%% @doc Add the account's API key when the request or the system config asks for
+%% it, unless the token's restrictions deny it `GET /accounts/{id}/api_key'.
+%% @end
+%%------------------------------------------------------------------------------
 -spec add_metadata_api_key(cb_context:context()) -> cb_context:context().
 add_metadata_api_key(Context) ->
-    case kz_term:is_true(cb_context:req_value(Context, <<"include_api_key">>, 'false'))
-        orelse kapps_config:get_is_true(?ACCOUNTS_CONFIG_CAT, <<"expose_api_key">>, 'false')
+    case should_include_api_key(Context)
+        andalso is_api_key_allowed(Context)
     of
         'false' -> Context;
         'true' ->
@@ -702,6 +711,20 @@ add_metadata_api_key(Context) ->
                                          ,kzd_accounts:api_key(cb_context:doc(Context))
                                          )
     end.
+
+-spec should_include_api_key(cb_context:context()) -> boolean().
+should_include_api_key(Context) ->
+    kz_term:is_true(cb_context:req_value(Context, <<"include_api_key">>, 'false'))
+        orelse kapps_config:get_is_true(?ACCOUNTS_CONFIG_CAT, <<"expose_api_key">>, 'false').
+
+-spec is_api_key_allowed(cb_context:context()) -> boolean().
+is_api_key_allowed(Context) ->
+    AccountId = kz_doc:id(cb_context:doc(Context)),
+    cb_token_restrictions:is_request_allowed(Context
+                                            ,AccountId
+                                            ,?HTTP_GET
+                                            ,[{<<"accounts">>, [AccountId, ?API_KEY]}]
+                                            ).
 
 -spec add_metadata_created(cb_context:context()) -> cb_context:context().
 add_metadata_created(Context) ->
