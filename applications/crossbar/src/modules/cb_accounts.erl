@@ -32,7 +32,9 @@
 -export([allowed_methods_on_account/2]).
 
 -ifdef(TEST).
--export([add_metadata_api_key/1]).
+-export([add_metadata_api_key/1
+        ,set_api_key_etag/1
+        ]).
 -endif.
 
 -compile({'no_auto_import', [put/2]}).
@@ -59,6 +61,8 @@
 -define(ALLOW_DIRECT_CLIENTS
        ,kapps_config:get_is_true(?KZ_ACCOUNTS_DB, <<"allow_subaccounts_for_direct">>, 'true')
        ).
+
+-type api_key_access() :: 'not_requested' | 'allowed' | 'denied'.
 
 -spec init() -> 'ok'.
 init() ->
@@ -645,7 +649,12 @@ validate_delete_request(AccountId, _AuthAccountId, Context) ->
 
 -spec validate_patch_request(kz_term:ne_binary(), cb_context:context()) -> cb_context:context().
 validate_patch_request(AccountId, Context) ->
-    crossbar_doc:patch_and_validate(AccountId, Context, fun validate_request/2).
+    Context1 = crossbar_doc:patch_and_validate(AccountId, Context, fun validate_request/2),
+    case cb_context:resp_status(Context1) of
+        %% `If-Match' is checked against this ETag, so it must be the one a GET returns
+        'success' -> set_api_key_etag(Context1);
+        _Status -> Context1
+    end.
 
 %%------------------------------------------------------------------------------
 %% @doc Load an account document from the database
@@ -701,15 +710,48 @@ add_metadata_superduper_admin(Context) ->
 %%------------------------------------------------------------------------------
 -spec add_metadata_api_key(cb_context:context()) -> cb_context:context().
 add_metadata_api_key(Context) ->
-    case should_include_api_key(Context)
-        andalso is_api_key_allowed(Context)
-    of
-        'false' -> Context;
+    add_metadata_api_key(Context, api_key_access(Context)).
+
+-spec add_metadata_api_key(cb_context:context(), api_key_access()) -> cb_context:context().
+add_metadata_api_key(Context, 'allowed'=Access) ->
+    cb_context:add_metadata_value(set_api_key_etag(Context, Access)
+                                 ,<<"api_key">>
+                                 ,kzd_accounts:api_key(cb_context:doc(Context))
+                                 );
+add_metadata_api_key(Context, Access) ->
+    set_api_key_etag(Context, Access).
+
+%%------------------------------------------------------------------------------
+%% @doc The ETag is the account's revision, which does not say whether the key
+%% is in the response. When the key is asked for, add that to the ETag, so that a
+%% client never keeps a copy with the key for a token that may not read it, or
+%% one without the key for a token that may.
+%% @end
+%%------------------------------------------------------------------------------
+-spec set_api_key_etag(cb_context:context()) -> cb_context:context().
+set_api_key_etag(Context) ->
+    set_api_key_etag(Context, api_key_access(Context)).
+
+-spec set_api_key_etag(cb_context:context(), api_key_access()) -> cb_context:context().
+set_api_key_etag(Context, Access) ->
+    set_api_key_etag(Context, Access, cb_context:resp_etag(Context)).
+
+-spec set_api_key_etag(cb_context:context(), api_key_access(), cb_context:resp_etag()) -> cb_context:context().
+set_api_key_etag(Context, 'allowed', <<Revision/binary>>) ->
+    cb_context:set_resp_etag(Context, <<Revision/binary, "-with-api-key">>);
+set_api_key_etag(Context, 'denied', <<Revision/binary>>) ->
+    cb_context:set_resp_etag(Context, <<Revision/binary, "-without-api-key">>);
+set_api_key_etag(Context, _Access, _ETag) -> Context.
+
+-spec api_key_access(cb_context:context()) -> api_key_access().
+api_key_access(Context) ->
+    case should_include_api_key(Context) of
+        'false' -> 'not_requested';
         'true' ->
-            cb_context:add_metadata_value(Context
-                                         ,<<"api_key">>
-                                         ,kzd_accounts:api_key(cb_context:doc(Context))
-                                         )
+            case is_api_key_allowed(Context) of
+                'true' -> 'allowed';
+                'false' -> 'denied'
+            end
     end.
 
 -spec should_include_api_key(cb_context:context()) -> boolean().

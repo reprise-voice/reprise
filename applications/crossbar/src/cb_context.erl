@@ -1428,7 +1428,7 @@ get_metadata(#cb_context{metadata=Metadata}, 'undefined') ->
     kz_json:from_list(Metadata);
 get_metadata(#cb_context{metadata=Metadata}, Doc) ->
     ReadOnlyJObj = kz_doc:read_only(Doc),
-    lager:info("setting ~p on ~p", [Metadata, ReadOnlyJObj]),
+    lager:info("setting ~p on ~p", [props:get_keys(Metadata), kz_json:get_keys(ReadOnlyJObj)]),
     kz_json:set_values(Metadata, ReadOnlyJObj).
 
 -spec add_metadata_values(context(), kz_json:json_proplist()) -> context().
@@ -1439,6 +1439,7 @@ add_metadata_values(Context, Props) when is_list(Props) ->
                ).
 
 %% @doc add metadata for inclusion on the response envelope
+%% Values are not logged, they can be secrets (an account's API key, for one).
 -spec add_metadata_value(context(), kz_term:ne_binary(), kz_json:api_json_term() | 'null') -> context().
 add_metadata_value(Context, _Key, 'undefined') ->
     lager:info("not setting meta key ~s to undefined", [_Key]),
@@ -1447,5 +1448,5 @@ add_metadata_value(#cb_context{metadata=Metadata}=Context, Key, 'null') ->
     lager:info("removing meta key ~s", [Key]),
     Context#cb_context{metadata = props:delete(Key, Metadata)};
 add_metadata_value(#cb_context{metadata=Metadata}=Context, Key, Value) ->
-    lager:info("setting meta ~p: ~p", [Key, Value]),
+    lager:info("setting meta ~p", [Key]),
     Context#cb_context{metadata = props:set_value(Key, Value, Metadata)}.

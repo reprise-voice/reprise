@@ -675,6 +675,8 @@ Crossbar can also return the key as `api_key` in the `metadata` of the account i
 
 If the auth token has [token restrictions](token_restrictions.md), Crossbar adds the key only when they allow `GET` on the account's `api_key` endpoint. Otherwise it returns the account without the key.
 
+When the key is asked for either way, the response's `ETag` and `revision` are the account's revision followed by `-with-api-key` or `-without-api-key`, so a client does not reuse a cached copy of one for the other. To send that `ETag` in the `If-Match` of a `PATCH`, add `include_api_key=true` to the `PATCH` too if the `GET` had it.
+
 ## Re-create the account's API key
 
 If you think that your account's API key might be exposed you can create a new one with the `api_key` endpoint. Issuing a `PUT` request to this endpoint will generate a new API key for the account and will return the new key in response.

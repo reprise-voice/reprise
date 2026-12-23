@@ -14,6 +14,7 @@
 -include("cb_token_restrictions_test.hrl").
 
 -define(THE_KEY, <<"the-api-key">>).
+-define(REVISION, <<"5-c0ffee">>).
 
 -define(ACCOUNT_RULE, {?ARGS_SINGLE, ?HTTP_GET_ONLY}).
 -define(API_KEY_RULE(Verbs), {<<"*/api_key">>, Verbs}).
@@ -74,6 +75,56 @@ judged_by_the_accounts_key_path_test_() ->
                         ,?_assertEqual(?THE_KEY, api_key(DescendantsOnly, Query, Setters))
                         ]
                        ).
+
+%% A response with the key and one without it must not share an ETag, or a cached
+%% copy of one is served for the other. Neither may have the bare revision when
+%% the key was asked for: that is the ETag of every response before this was so.
+etag_test_() ->
+    Allowed = restrictions([?API_KEY_RULE(?HTTP_GET_ONLY)]),
+    Denied = restrictions([?ACCOUNT_RULE]),
+    Asked = [{<<"include_api_key">>, <<"true">>}],
+    With = <<?REVISION/binary, "-with-api-key">>,
+    Without = <<?REVISION/binary, "-without-api-key">>,
+    [with_expose_api_key('false'
+                        ,[{"asked for and allowed", ?_assertEqual(With, etag(Allowed, Asked, ?REVISION))}
+                         ,{"asked for and denied", ?_assertEqual(Without, etag(Denied, Asked, ?REVISION))}
+                         ,{"asked for by an unrestricted token", ?_assertEqual(With, etag('undefined', Asked, ?REVISION))}
+                         ,{"not asked for", ?_assertEqual(?REVISION, etag(Allowed, [], ?REVISION))}
+                         ,{"not asked for and denied", ?_assertEqual(?REVISION, etag(Denied, [], ?REVISION))}
+                         ,{"no ETag to change", ?_assertEqual('undefined', etag(Allowed, Asked, 'undefined'))}
+                         ,{"generated from the response", ?_assertEqual('automatic', etag(Allowed, Asked, 'automatic'))}
+                         ]
+                        )
+    ,with_expose_api_key('true'
+                        ,[{"exposed and allowed", ?_assertEqual(With, etag(Allowed, [], ?REVISION))}
+                         ,{"exposed and denied", ?_assertEqual(Without, etag(Denied, [], ?REVISION))}
+                         ]
+                        )
+    ].
+
+%% PATCH compares `If-Match' with the ETag set by `set_api_key_etag/1'.
+patch_etag_is_the_get_etag_test_() ->
+    [with_expose_api_key('true'
+                        ,?_assertEqual(etag(Restrictions, [], ?REVISION)
+                                      ,cb_context:resp_etag(
+                                         cb_accounts:set_api_key_etag(
+                                           context(Restrictions
+                                                  ,[]
+                                                  ,[{fun cb_context:set_req_verb/2, ?HTTP_PATCH}
+                                                   ,{fun cb_context:set_resp_etag/2, ?REVISION}
+                                                   ]
+                                                  )))
+                                      )
+                        )
+     || Restrictions <- ['undefined'
+                        ,restrictions([?ACCOUNT_RULE])
+                        ,restrictions([?API_KEY_RULE(?HTTP_GET_ONLY)])
+                        ]
+    ].
+
+etag(Restrictions, Query, ETag) ->
+    Context = context(Restrictions, Query, [{fun cb_context:set_resp_etag/2, ETag}]),
+    cb_context:resp_etag(cb_accounts:add_metadata_api_key(Context)).
 
 %% The check is made on a copy of the context: the request being handled keeps
 %% its own account, verb and nouns.

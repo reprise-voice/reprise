@@ -14,6 +14,11 @@ All notable changes to Reprise are recorded here. The format follows
   `GET /accounts/{id}/api_key`. See "Restricting access to an account's API
   key" in
   [applications/crossbar/doc/token_restrictions.md](applications/crossbar/doc/token_restrictions.md).
+  When the key is asked for, the `ETag` and `revision` of the account response
+  now say whether it is included, so a cached copy with the key is not reused
+  for a token that may not read it.
+- Crossbar no longer logs the values it adds to response metadata, which
+  included the account's API key.
 
 ## [5.4.2] - 2026-12-18
 
