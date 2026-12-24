@@ -116,6 +116,12 @@ pub fn an_override_comes_first_test() {
 
 fn views() -> List(fake.View) {
   [
+    fake.Fanout(name: agents.queues_by_agent, doc_type: "queue", keys: fn(q) {
+      doc.get_list(q, ["agents"])
+      |> result.unwrap([])
+      |> list.filter_map(doc.get_string(_, ["id"]))
+      |> list.map(fn(id) { doc.List([doc.String(id)]) })
+    }),
     fake.View(
       name: "callcenter/agents",
       doc_type: records.agent_type,
@@ -127,7 +133,7 @@ fn views() -> List(fake.View) {
       name: agents.listing,
       doc_type: "user",
       key: fn(user) {
-        case agents.is_agent(user) {
+        case agents.has_settings(user) {
           True -> doc.get_string(user, ["_id"]) |> result.map(doc.String)
           False -> Error(Nil)
         }
@@ -224,6 +230,25 @@ pub fn the_table_test() {
   // Carl is not an agent, and nobody's extension is a lamp.
   assert lamp_probe.resolve(read, "*22103", realm) == None
   assert lamp_probe.resolve(read, "102", realm) == None
+}
+
+/// An agent who is on a queue and has no settings of their own has a lamp
+/// at their extension like any other.
+pub fn an_agent_with_no_settings_has_a_lamp_test() {
+  let f = an_account()
+  fake.put_doc(
+    f,
+    kazoo.account_db(account),
+    doc.object([
+      #("_id", doc.String("support")),
+      #("pvt_type", doc.String("queue")),
+      #("agents", doc.List([doc.object([#("id", doc.String("carl"))])])),
+    ]),
+  )
+  agent_doc(f, "carl", "available", None)
+  let assert Some(read) = lamp_probe.load(fake.kazoo(f), realm)
+  assert lamp_probe.resolve(read, "*22103", realm) == Some("carl")
+  assert lamp_probe.resolve(read, "*22102", realm) == Some("bob")
 }
 
 /// The prefix is the account's, from `configs_callcenter`.

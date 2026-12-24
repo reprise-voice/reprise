@@ -4,6 +4,7 @@
 | -------- | --------- | ----------- |
 | `ack_member/2` | `(Account_id,Call_id)` | `release_member` under its older name |
 | `agents/1` | `(Account_id)` | Every agent of an account, with the availability they chose and the activity this node derives. The activity is complete only on the node dispatching the account, which `status` shows |
+| `agents_lines/3` | `(Kz,Account_id,Derived)` | Exported for the test suite (`agents` against a given datastore); not for `sup` |
 | `cancel_member/2` | `(Account_id,Call_id)` | Publish a cancel (a caller hanging up) for a member, which settles the delivery the shard holds for it. The other half of `publish_member` |
 | `cancel_member_message/4` | `(Account_id,Call_id,Node,At)` | Exported for the test suite (builds the cancel `cancel_member` publishes); not for `sup` |
 | `drain_records/0` |  | Flush queued writes and retry held records on this node. Reports `ok` only after a clean drain |

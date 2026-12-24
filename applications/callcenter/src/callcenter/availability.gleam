@@ -129,7 +129,7 @@ pub fn login_id(
 /// One agent's availability.
 ///
 /// An agent with no document is logged out, which is the same answer as a
-/// user who was never made an agent; nothing is written to say so.
+/// user who is not an agent; nothing is written to say so.
 pub fn get(
   kz: Kazoo,
   account_id: String,

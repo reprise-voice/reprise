@@ -2,7 +2,11 @@
 
 #### About Agents
 
-An agent is a user of the account with a `call_center` object on their user document; a user without one is not an agent and this API does not answer for them. That object holds the settings that belong to the person rather than to a queue: the login id and PIN for the `*23` feature code, how long their phones ring on an offer, how many offers they may miss before they are stood down, the delays after a reject, a busy or a no answer, their wrap-up time and whether their leg is recorded. It is edited through the `users` API like any other part of a user; this API is about what the agent is doing.
+An agent is a user of the account who is on a queue, or who has a `call_center` object on their user document, or both. Adding a user to a queue is all it takes; there is nothing to turn on first. This API answers for no other user.
+
+Being an agent is not being logged in. Somebody added to a queue starts `logged_out`, and gets callers once they log in: from a feature code on their phone, or by a change of status here, which is theirs or an administrator's to make. There is one login for a person and not one for each queue, so it covers every queue they are on. An agent taken off their last queue, with no settings of their own, is no longer an agent and is logged out five minutes after the last change to any queue of the account. Put on another queue before then, they stay as they were.
+
+The `call_center` object is optional and holds the settings that belong to the person rather than to a queue: the login id and PIN for the `*23` feature code, how long their phones ring on an offer, how many offers they may miss before they are stood down, the delays after a reject, a busy or a no answer, their wrap-up time and whether their leg is recorded. It is edited through the `users` API like any other part of a user; this API is about what the agent is doing.
 
 An agent has two values, and they are independent.
 
@@ -26,7 +30,7 @@ An agent is a user of the account, so this API has no document of its own. An ag
 
 > GET /v2/accounts/{ACCOUNT_ID}/agents
 
-Every user of the account with a `call_center` object, with their availability and activity as of now, and the queues they are an agent in.
+Every user of the account who is on a queue or has a `call_center` object, with their availability and activity as of now, and the queues they are an agent in.
 
 ```shell
 curl -v -X GET \

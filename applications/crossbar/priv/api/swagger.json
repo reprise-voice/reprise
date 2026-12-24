@@ -22588,7 +22588,7 @@
                     "type": "object"
                 },
                 "call_center": {
-                    "description": "Call center agent attributes, which make this user an agent; a user who is not an agent has no call_center object at all",
+                    "description": "Call center agent settings. A user with any is an agent; so is a user on a queue, with or without them",
                     "properties": {
                         "agent_id": {
                             "description": "Login id for the agent feature code, when it differs from the user id",

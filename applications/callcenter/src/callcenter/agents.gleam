@@ -1,10 +1,13 @@
 //// The account's agents, as documents rather than as state.
 ////
-//// An agent is a user of the account with a `call_center` object, so there
-//// is no agent document: the directory is a view over the users, the tiers
-//// are entries in the queues' own `agents` lists, and what is live about an
-//// agent -- their availability and their activity -- comes from
-//// `callcenter/agent_state`.
+//// An agent is a user of the account who has a tier in a queue, or a
+//// `call_center` object of their own, or both. Being put on a queue is all
+//// it takes; the object holds the settings that belong to the person, and
+//// somebody with one is an agent before they are on any queue. There is no
+//// agent document: the directory is a view over the users and one over the
+//// queues, the tiers are entries in the queues' own `agents` lists, and what
+//// is live about an agent -- their availability and their activity -- comes
+//// from `callcenter/agent_state`.
 ////
 //// Both edges read this: the Crossbar modules for their listings, and the
 //// `callcenter_agent` callflow action for the `*23` login, which is a lookup
@@ -13,10 +16,12 @@
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/set
 import kazoo/doc.{type Value}
 import kazoo/kazoo.{type Error, type Kazoo}
 
-/// The users of the account who are agents, keyed by user id.
+/// The users of the account with agent settings, keyed by user id. The
+/// agents who have none and are only on a queue are `queues_by_agent`'s.
 pub const listing = "agents/crossbar_listing"
 
 /// The users of the account keyed by the id they type into `*23`.
@@ -30,17 +35,16 @@ pub const queues_by_agent = "callcenter/queues_by_agent"
 
 /// The users of the account the agent listing lists, keyed by user id, with
 /// what the do-not-disturb sweep weighs of each and nothing more: whether
-/// they are an agent, enabled, and on do-not-disturb (`Standing`).
+/// they are enabled and on do-not-disturb (`Standing`).
 ///
-/// The same users as `listing`, deleted ones left out alike, so that a user
-/// absent from both is deleted or gone.
+/// The same users as `listing`, deleted ones left out alike. An agent with
+/// no settings of their own is in neither; `standing_among` reads those.
 pub const standing_view = "callcenter/agent_users"
 
 /// A user as the do-not-disturb sweep weighs them, off `standing_view` or
-/// off their document: `agent` is `is_agent`, `enabled` is `is_enabled` and
-/// `dnd` is `is_dnd`.
+/// off their document: `enabled` is `is_enabled` and `dnd` is `is_dnd`.
 pub type Standing {
-  Standing(user_id: String, agent: Bool, enabled: Bool, dnd: Bool)
+  Standing(user_id: String, enabled: Bool, dnd: Bool)
 }
 
 /// One agent's tier in one queue.
@@ -48,14 +52,42 @@ pub type Tier {
   Tier(queue_id: String, queue_name: Option(String), level: Int, position: Int)
 }
 
-/// Every agent of the account, as their user documents.
+/// Every agent of the account, as their user documents: the users with
+/// settings, then those who are only on a queue.
 pub fn all(kz: Kazoo, account_id: String) -> Result(List(Value), Error) {
   use rows <- result.try(kz.datamgr.get_results(
     kazoo.account_db(account_id),
     listing,
     kazoo.view_options() |> kazoo.with_docs,
   ))
-  Ok(list.filter_map(rows, document))
+  let listed = list.filter_map(rows, document)
+  use members <- result.map(members_beyond(
+    kz,
+    account_id,
+    list.filter_map(listed, doc.get_string(_, ["_id"])),
+  ))
+  list.append(listed, members)
+}
+
+/// The users with a tier in a queue who are not among `known`, as their
+/// documents. A tier naming a user who is deleted or gone names nobody.
+fn members_beyond(
+  kz: Kazoo,
+  account_id: String,
+  known: List(String),
+) -> Result(List(Value), Error) {
+  use on_queues <- result.try(tiered(kz, account_id))
+  let known = set.from_list(known)
+  on_queues
+  |> list.filter(fn(user_id) { !set.contains(known, user_id) })
+  |> list.try_fold([], fn(users, user_id) {
+    case fetch(kz, account_id, user_id) {
+      Ok(user) -> Ok([user, ..users])
+      Error(kazoo.NotFound) -> Ok(users)
+      Error(reason) -> Error(reason)
+    }
+  })
+  |> result.map(list.reverse)
 }
 
 /// Every user of the account the listing lists, as the do-not-disturb sweep
@@ -77,21 +109,36 @@ fn standing_row(row: Value) -> Result(Standing, Nil) {
   let value = doc.get(row, ["value"]) |> result.unwrap(doc.Null)
   Ok(Standing(
     user_id: user_id,
-    agent: doc.get_bool(value, ["agent"]) == Ok(True),
     enabled: doc.get_bool(value, ["enabled"]) |> result.unwrap(True),
     dnd: doc.get_bool(value, ["do_not_disturb"]) |> result.unwrap(False),
   ))
 }
 
+/// The standing of the users named, off their documents: those `standing`
+/// leaves out because they have no settings of their own. A user who is
+/// deleted, gone or cannot be read is left out.
+///
+/// Read from the database and not the document cache, as the view is. The
+/// sweep is there for an edit whose notice was lost, and the same notice is
+/// what empties the cache; reading a cached document every sweep would also
+/// keep it from ever expiring.
+pub fn standing_among(
+  kz: Kazoo,
+  account_id: String,
+  user_ids: List(String),
+) -> List(Standing) {
+  list.filter_map(user_ids, fn(user_id) {
+    kz.datamgr.open_doc(kazoo.account_db(account_id), user_id)
+    |> result.try(a_user)
+    |> result.replace_error(Nil)
+    |> result.try(standing_of)
+  })
+}
+
 /// A user's standing off their document, when it has an id.
 pub fn standing_of(user: Value) -> Result(Standing, Nil) {
   use user_id <- result.try(doc.get_string(user, ["_id"]))
-  Ok(Standing(
-    user_id: user_id,
-    agent: is_agent(user),
-    enabled: is_enabled(user),
-    dnd: is_dnd(user),
-  ))
+  Ok(Standing(user_id: user_id, enabled: is_enabled(user), dnd: is_dnd(user)))
 }
 
 /// One agent, as their user document, when the user is one at all.
@@ -108,8 +155,12 @@ pub fn fetch(
     kazoo.account_db(account_id),
     user_id,
   ))
-  case doc.get_string(user, ["pvt_type"]), is_deleted(user) {
-    Ok("user"), False -> Ok(user)
+  a_user(user)
+}
+
+fn a_user(document: Value) -> Result(Value, Error) {
+  case doc.get_string(document, ["pvt_type"]), is_deleted(document) {
+    Ok("user"), False -> Ok(document)
     _, _ -> Error(kazoo.NotFound)
   }
 }
@@ -208,12 +259,33 @@ pub fn unfit_to_string(unfit: Unfit) -> String {
   }
 }
 
-/// Whether a user document is an agent.
+/// Whether a user is an agent: they have settings of their own, or a tier
+/// in any queue. The queues are only asked about somebody with no settings.
+pub fn is_agent(
+  kz: Kazoo,
+  account_id: String,
+  user: Value,
+) -> Result(Bool, Error) {
+  case has_settings(user), doc.get_string(user, ["_id"]) {
+    True, _ -> Ok(True)
+    False, Error(Nil) -> Ok(False)
+    False, Ok(user_id) -> {
+      use rows <- result.map(kz.datamgr.get_results(
+        kazoo.account_db(account_id),
+        queues_by_agent,
+        kazoo.view_options() |> kazoo.with_key(doc.List([doc.String(user_id)])),
+      ))
+      rows != []
+    }
+  }
+}
+
+/// Whether a user document carries agent settings, which makes them an
+/// agent whether or not they are on a queue.
 ///
-/// The `call_center` object is what makes one, and it has to say something:
-/// an empty object is a user nobody has made an agent, which is what a
+/// The `call_center` object has to say something: an empty one is what a
 /// document written before the object had any meaning looks like.
-pub fn is_agent(user: Value) -> Bool {
+pub fn has_settings(user: Value) -> Bool {
   case settings(user) {
     doc.Object(_) as settings -> doc.members(settings) != []
     _ -> False
@@ -277,27 +349,58 @@ pub fn by_id(
 }
 
 /// The agent whose user `presence_id` -- their extension -- is this, which
-/// is who `*22<extension>` toggles. Read off the agent listing, whose rows
-/// carry the presence id, so a user who is not an agent is never found.
-/// `NotFound` when nobody has it, and the first when two do.
+/// is who `*22<extension>` toggles. Read among the agents alone, so a user
+/// who is not one is never found. `NotFound` when nobody has it, and the
+/// first when two do.
 pub fn by_presence_id(
   kz: Kazoo,
   account_id: String,
   presence_id: String,
 ) -> Result(String, Error) {
+  use agents <- result.try(presence_ids(kz, account_id))
+  agents
+  |> list.find_map(fn(agent) {
+    case agent {
+      #(user_id, found) if found == presence_id -> Ok(user_id)
+      _ -> Error(Nil)
+    }
+  })
+  |> result.replace_error(kazoo.NotFound)
+}
+
+/// The agents' user ids, each with their user's presence id; an agent with
+/// none is left out. The listing's rows carry it, and it is read off the
+/// user for an agent who is only on a queue.
+pub fn presence_ids(
+  kz: Kazoo,
+  account_id: String,
+) -> Result(List(#(String, String)), Error) {
   use rows <- result.try(kz.datamgr.get_results(
     kazoo.account_db(account_id),
     listing,
     kazoo.view_options(),
   ))
-  rows
-  |> list.find_map(fn(row) {
-    case doc.get_string(row, ["value", "presence_id"]) {
-      Ok(found) if found == presence_id -> doc.get_string(row, ["id"])
-      _ -> Error(Nil)
-    }
-  })
-  |> result.replace_error(kazoo.NotFound)
+  use members <- result.map(members_beyond(
+    kz,
+    account_id,
+    list.filter_map(rows, doc.get_string(_, ["id"])),
+  ))
+  list.append(
+    list.filter_map(rows, presence_of(_, ["id"], ["value", "presence_id"])),
+    list.filter_map(members, presence_of(_, ["_id"], ["presence_id"])),
+  )
+}
+
+fn presence_of(
+  from: Value,
+  id: List(String),
+  presence_id: List(String),
+) -> Result(#(String, String), Nil) {
+  case doc.get_string(from, id), doc.get_string(from, presence_id) {
+    Ok(_), Ok("") -> Error(Nil)
+    Ok(user_id), Ok(presence_id) -> Ok(#(user_id, presence_id))
+    _, _ -> Error(Nil)
+  }
 }
 
 /// Whether a user is an administrator of their account: `priv_level`
