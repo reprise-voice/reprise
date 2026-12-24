@@ -68,6 +68,13 @@ unchanged_test_() ->
      }
     ].
 
+%% The merge drops a stored null, which the client did not ask for.
+stored_null_test() ->
+    Context = context(?SETTINGS_ONLY, [{<<"presence_id">>, <<"1001">>}]),
+    User = kz_json:set_value(<<"email">>, 'null', cb_context:doc(Context)),
+    Checked = cb_users:check_sign_in_fields(?USER_ID, cb_context:set_doc(Context, User)),
+    ?assertEqual('success', cb_context:resp_status(Checked)).
+
 %% The system that manages a user keeps its notes in ui_metadata.
 metadata_test_() ->
     Metadata = fun(Props) -> [{<<"ui_metadata">>, kz_json:from_list(Props)}] end,
@@ -89,6 +96,15 @@ metadata_test_() ->
      }
     ,{"or remove them all"
      ,?_assertEqual(Refused, refusal(?SETTINGS_ONLY, [{<<"ui_metadata">>, 'null'}]))
+     }
+    ,{"nor with an empty object, which replaces the one it is merged with"
+     ,?_assertEqual(Refused, refusal(?SETTINGS_ONLY, Metadata([])))
+     }
+    ,{"nor with something that is not an object"
+     ,?_assertEqual(Refused, refusal(?SETTINGS_ONLY, [{<<"ui_metadata">>, []}]))
+     }
+    ,{"removing one that is not there changes nothing"
+     ,?_assertEqual('success', status(?SETTINGS_ONLY, Metadata([{<<"synced_at">>, 'null'}])))
      }
     ,{"a token that may also POST changes a note"
      ,?_assertEqual('success', status([{?ARGS_SINGLE, [?HTTP_PATCH, ?HTTP_POST]}], Metadata([{<<"origin">>, 'null'}])))

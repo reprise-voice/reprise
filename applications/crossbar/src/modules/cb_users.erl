@@ -921,26 +921,37 @@ check_sign_in_fields(UserId, Context) ->
             end
     end.
 
+%% Compares the user with what the PATCH makes of it, not with the request: an
+%% empty object in a request, for one, removes every key of the object it is
+%% merged with.
 -spec changed_sign_in_fields(cb_context:context()) -> kz_term:ne_binaries().
 changed_sign_in_fields(Context) ->
-    ReqData = cb_context:req_data(Context),
-    Current = cb_context:doc(Context),
-    [Field || Field <- ?SIGN_IN_FIELDS, is_changed(Field, ReqData, Current)]
-        ++ [?UI_METADATA || is_metadata_changed(ReqData, Current)].
+    %% a merge also drops the nulls a user was stored with
+    Current = crossbar_doc:patch_the_doc(kz_json:new(), cb_context:doc(Context)),
+    Patched = crossbar_doc:patch_the_doc(cb_context:req_data(Context), Current),
+    [Field || Field <- [?UI_METADATA | ?SIGN_IN_FIELDS]
+                  ,not kz_json:are_equal(sign_in_field(Field, Patched), sign_in_field(Field, Current))
+    ].
 
--spec is_changed(kz_json:get_key(), kz_json:object(), kz_json:object()) -> boolean().
-is_changed(Key, ReqData, Current) ->
-    kz_json:is_defined(Key, ReqData)
-        andalso kz_json:get_value(Key, ReqData) =/= kz_json:get_value(Key, Current).
+%% The field as an object of its own, without what any client may change in it.
+-spec sign_in_field(kz_term:ne_binary(), kz_json:object()) -> kz_json:object().
+sign_in_field(?UI_METADATA, Doc) ->
+    ClientKeys = [[?UI_METADATA, Key] || Key <- ?CLIENT_METADATA],
+    sign_in_field_value(?UI_METADATA, kz_json:delete_keys(ClientKeys, Doc));
+sign_in_field(Field, Doc) ->
+    sign_in_field_value(Field, Doc).
 
--spec is_metadata_changed(kz_json:object(), kz_json:object()) -> boolean().
-is_metadata_changed(ReqData, Current) ->
-    case kz_json:get_json_value(?UI_METADATA, ReqData) of
-        'undefined' -> is_changed(?UI_METADATA, ReqData, Current);
-        Metadata ->
-            lists:any(fun(Key) -> is_changed([?UI_METADATA, Key], ReqData, Current) end
-                     ,kz_json:get_keys(Metadata) -- ?CLIENT_METADATA
-                     )
+-spec sign_in_field_value(kz_term:ne_binary(), kz_json:object()) -> kz_json:object().
+sign_in_field_value(Field, Doc) ->
+    case kz_json:get_value(Field, Doc) of
+        'undefined' -> kz_json:new();
+        Value ->
+            case kz_json:is_json_object(Value)
+                andalso kz_json:is_empty(Value)
+            of
+                'true' -> kz_json:new();
+                'false' -> kz_json:from_list([{Field, Value}])
+            end
     end.
 
 %%------------------------------------------------------------------------------
