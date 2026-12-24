@@ -6,6 +6,13 @@ All notable changes to Reprise are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `callcenter`: a `wallboards` Crossbar API, which stores the settings of the
+  screens that show live queues to a room: the queues, the numbers and the
+  limits at which they change colour. See
+  [applications/crossbar/doc/wallboards.md](applications/crossbar/doc/wallboards.md).
+
 ### Security
 
 - An account's API key is no longer added to the metadata of an account

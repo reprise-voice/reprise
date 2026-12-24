@@ -19,6 +19,9 @@ it are in [applications/callcenter/README.md](../../applications/callcenter/READ
 - **The `callcenter` callflow action**, which puts a caller in a queue, and
   `callcenter_agent`, one action carrying the agent feature codes
   (`toggle_login`, `toggle_break`).
+- **Wallboards**: the settings of screens that show live queues to a room,
+  kept with the `wallboards` API
+  ([applications/crossbar/doc/wallboards.md](../../applications/crossbar/doc/wallboards.md)).
 - Live state over the API and blackhole, eavesdrop, whisper and pickup for
   administrators.
 

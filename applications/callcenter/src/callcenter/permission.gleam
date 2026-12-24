@@ -2,10 +2,10 @@
 ////
 //// An account administrator or a superduper administrator. The user
 //// document has no supervisor role, so `priv_level` is the whole of it.
-//// They alone create, change and remove queues, add, move and remove an
-//// agent's tier, eavesdrop and pick up, and change another agent's
-//// availability. Anybody else with a token for the account may read all of
-//// it, and change their own availability.
+//// They alone create, change and remove queues and wallboards, add, move
+//// and remove an agent's tier, eavesdrop and pick up, and change another
+//// agent's availability. Anybody else with a token for the account may read
+//// all of it, and change their own availability.
 ////
 //// The check is made in a noun's `validate` and not in an `Authorize`
 //// binding: Crossbar takes a `true` from a noun's binding as permission when

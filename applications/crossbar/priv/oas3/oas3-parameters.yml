@@ -753,6 +753,16 @@
   'required': true
   'schema':
     'type': string
+'WALLBOARD_ID':
+  'description': request WALLBOARD_ID parameter
+  'in': path
+  'name': WALLBOARD_ID
+  'required': true
+  'schema':
+    'maxLength': 32
+    'minLength': 32
+    'pattern': '^[0-9a-f]+$'
+    'type': string
 'WEBHOOK_ID':
   'description': request WEBHOOK_ID parameter
   'in': path

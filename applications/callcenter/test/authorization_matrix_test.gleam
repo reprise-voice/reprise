@@ -1,10 +1,10 @@
 //// Who may do what to the call center, as one table: every verb on every
-//// path of `queues` and `agents`, asked by a user of the account who is not
-//// an administrator, by an account administrator and by a superduper
-//// administrator.
+//// path of `queues`, `agents` and `wallboards`, asked by a user of the account
+//// who is not an administrator, by an account administrator and by a
+//// superduper administrator.
 ////
 //// Reading is anybody's with a token for the account. Running the call
-//// center -- the queues, their tiers, eavesdrop and pickup, and anybody's
+//// center -- the queues, their tiers, the wallboards, eavesdrop and pickup, and anybody's
 //// availability but one's own -- is an administrator's
 //// (`callcenter/permission`). A refusal is a 403 said before anything else
 //// about the request, or, for an availability change, a `forbidden`
@@ -23,10 +23,13 @@ import kazoo/testing/fake
 
 import cb_agents
 import cb_queues
+import cb_wallboards
 
 const account = "4b1f0c2d7e8a9b0c1d2e3f4051627384"
 
 const queue = "37139638ff5b68f155d8445178524df1"
+
+const wallboard = "9d2c4e6f8a0b1c3d5e7f9a1b3c5d7e9f"
 
 /// Jane is an agent and nobody's administrator.
 const jane = "f2a1c66b6d2e1f6a4dcd6fa2b45c5a91"
@@ -72,6 +75,7 @@ pub type Noun {
   Queues
   Tiers
   Agents
+  Wallboards
 }
 
 pub type Row {
@@ -115,6 +119,25 @@ fn table(role: Role) -> List(Row) {
     Row(Agents, "PATCH", [john, "status"], available("ui"), AdminOnly),
     Row(Agents, "PATCH", [john, "status"], available("supervisor"), AdminOnly),
     Row(Agents, "PATCH", [own, "status"], available("supervisor"), AdminOnly),
+    // /wallboards
+    Row(Wallboards, "GET", [], [], Anybody),
+    Row(Wallboards, "PUT", [], [#("name", doc.String("Floor"))], AdminOnly),
+    Row(Wallboards, "GET", [wallboard], [], Anybody),
+    Row(
+      Wallboards,
+      "POST",
+      [wallboard],
+      [#("name", doc.String("Floor"))],
+      AdminOnly,
+    ),
+    Row(
+      Wallboards,
+      "PATCH",
+      [wallboard],
+      [#("name", doc.String("Floor"))],
+      AdminOnly,
+    ),
+    Row(Wallboards, "DELETE", [wallboard], [], AdminOnly),
   ]
 }
 
@@ -191,6 +214,11 @@ pub fn the_matrix_is_every_method_test() {
       })
     },
   )
+  list.each([[], [wallboard]], fn(tokens) {
+    list.each(cb_wallboards.allowed_methods(tokens), fn(verb) {
+      assert covered(Wallboards, tokens, verb)
+    })
+  })
 }
 
 /// `allowed_methods` answers for a path length, not a noun: `/agents` and
@@ -246,6 +274,10 @@ fn ask(role: Role, row: Row) -> crossbar.Context {
       context
       |> with_nouns([#("agents", row.tokens), #("accounts", [account])])
       |> cb_agents.validate_with(datastore(), _, row.tokens)
+    Wallboards ->
+      context
+      |> crossbar.set_resp_status_success
+      |> cb_wallboards.validate(row.tokens)
   }
 }
 
