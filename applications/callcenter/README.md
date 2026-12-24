@@ -397,6 +397,7 @@ subscriptions). The AMQP API is `kapi_callcenter`.
 | `callcenter/records`, `callcenter/records/backlog`, `callcenter/recording` | `queue_call` and `agent_status_change` documents, the writes held while the database is away, and queue call recording |
 | `callcenter/reconcile`, `callcenter/closed` | the reconciliation sweep |
 | `callcenter/status`, `callcenter/status_query`, `callcenter/pickup` | live status and pickup requests answered by the shard holder |
+| `callcenter/today` | a queue's totals since the account's midnight, counted from the `queue_call` documents |
 | `callcenter/supervisor_actions`, `callcenter/permission` | eavesdrop and pickup in Crossbar, and who may use the API |
 | `callcenter/announce`, `callcenter/caller` | the waiting caller's announcements, clocks and exit keys |
 | `cf_callcenter`, `cf_callcenter_agent` | the callflow actions for callers and for agent feature codes |

@@ -37,6 +37,10 @@
 -export([outbound_caller_id_number/1, outbound_caller_id_number/2, set_outbound_caller_id_number/2]).
 -export([record/1, record/2, set_record/2]).
 -export([ring_simultaneously/1, ring_simultaneously/2, set_ring_simultaneously/2]).
+-export([service_level/1, service_level/2, set_service_level/2]).
+-export([service_level_answer_within/1, service_level_answer_within/2, set_service_level_answer_within/2]).
+-export([service_level_goal/1, service_level_goal/2, set_service_level_goal/2]).
+-export([service_level_ignore_abandoned_within/1, service_level_ignore_abandoned_within/2, set_service_level_ignore_abandoned_within/2]).
 -export([skip_agents_with_external_calls/1, skip_agents_with_external_calls/2, set_skip_agents_with_external_calls/2]).
 -export([strategy/1, strategy/2, set_strategy/2]).
 -export([tier_rules/1, tier_rules/2, set_tier_rules/2]).
@@ -381,6 +385,54 @@ ring_simultaneously(Doc, Default) ->
 -spec set_ring_simultaneously(doc(), integer()) -> doc().
 set_ring_simultaneously(Doc, RingSimultaneously) ->
     kz_json:set_value([<<"ring_simultaneously">>], RingSimultaneously, Doc).
+
+-spec service_level(doc()) -> kz_json:object().
+service_level(Doc) ->
+    service_level(Doc, kz_json:new()).
+
+-spec service_level(doc(), Default) -> kz_json:object() | Default.
+service_level(Doc, Default) ->
+    kz_json:get_json_value([<<"service_level">>], Doc, Default).
+
+-spec set_service_level(doc(), kz_json:object()) -> doc().
+set_service_level(Doc, ServiceLevel) ->
+    kz_json:set_value([<<"service_level">>], ServiceLevel, Doc).
+
+-spec service_level_answer_within(doc()) -> integer().
+service_level_answer_within(Doc) ->
+    service_level_answer_within(Doc, 20).
+
+-spec service_level_answer_within(doc(), Default) -> integer() | Default.
+service_level_answer_within(Doc, Default) ->
+    kz_json:get_integer_value([<<"service_level">>, <<"answer_within">>], Doc, Default).
+
+-spec set_service_level_answer_within(doc(), integer()) -> doc().
+set_service_level_answer_within(Doc, ServiceLevelAnswerWithin) ->
+    kz_json:set_value([<<"service_level">>, <<"answer_within">>], ServiceLevelAnswerWithin, Doc).
+
+-spec service_level_goal(doc()) -> integer().
+service_level_goal(Doc) ->
+    service_level_goal(Doc, 80).
+
+-spec service_level_goal(doc(), Default) -> integer() | Default.
+service_level_goal(Doc, Default) ->
+    kz_json:get_integer_value([<<"service_level">>, <<"goal">>], Doc, Default).
+
+-spec set_service_level_goal(doc(), integer()) -> doc().
+set_service_level_goal(Doc, ServiceLevelGoal) ->
+    kz_json:set_value([<<"service_level">>, <<"goal">>], ServiceLevelGoal, Doc).
+
+-spec service_level_ignore_abandoned_within(doc()) -> integer().
+service_level_ignore_abandoned_within(Doc) ->
+    service_level_ignore_abandoned_within(Doc, 5).
+
+-spec service_level_ignore_abandoned_within(doc(), Default) -> integer() | Default.
+service_level_ignore_abandoned_within(Doc, Default) ->
+    kz_json:get_integer_value([<<"service_level">>, <<"ignore_abandoned_within">>], Doc, Default).
+
+-spec set_service_level_ignore_abandoned_within(doc(), integer()) -> doc().
+set_service_level_ignore_abandoned_within(Doc, ServiceLevelIgnoreAbandonedWithin) ->
+    kz_json:set_value([<<"service_level">>, <<"ignore_abandoned_within">>], ServiceLevelIgnoreAbandonedWithin, Doc).
 
 -spec skip_agents_with_external_calls(doc()) -> boolean().
 skip_agents_with_external_calls(Doc) ->

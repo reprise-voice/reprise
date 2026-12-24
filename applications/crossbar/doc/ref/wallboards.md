@@ -18,8 +18,8 @@ Key | Description | Type | Default | Required | Support Level
 `limits.waiting.warn` | Callers waiting at which the number turns amber; left out, it never does | `integer(1..)` |   | `false` |  
 `limits.waiting` | Limits on the callers waiting | `object()` |   | `false` |  
 `limits` | When a number changes colour. A number left out has the limits of the client drawing the board, and one given as an empty object has none | `object()` |   | `false` |  
-`metrics.[]` |   | `string('waiting' \| 'longest_wait' \| 'free' \| 'on_call' \| 'on_break')` |   | `false` |  
-`metrics` | The numbers to show, in order: callers waiting, the longest wait among them, and the agents who are free, on a call and on a break | `array(string('waiting' \| 'longest_wait' \| 'free' \| 'on_call' \| 'on_break'))` | `["waiting", "longest_wait", "free", "on_call", "on_break"]` | `false` |  
+`metrics.[]` |   | `string('waiting' \| 'longest_wait' \| 'free' \| 'on_call' \| 'on_break' \| 'answered' \| 'abandoned' \| 'average_wait' \| 'service_level')` |   | `false` |  
+`metrics` | The numbers to show, in order: callers waiting, the longest wait among them, and the agents who are free, on a call and on a break; then, for today, the calls answered and abandoned, the average wait and the service level | `array(string('waiting' \| 'longest_wait' \| 'free' \| 'on_call' \| 'on_break' \| 'answered' \| 'abandoned' \| 'average_wait' \| 'service_level'))` | `["waiting", "longest_wait", "free", "on_call", "on_break"]` | `false` |  
 `name` | A friendly name for the wallboard | `string(1..128)` |   | `true` |  
 `queues.[]` |   | `string(1..)` |   | `false` |  
 `queues` | IDs of the queues to show. Empty shows every queue of the account, ones added later included; the agents layout takes exactly one | `array(string(1..))` | `[]` | `false` |  

@@ -5,10 +5,12 @@
 ////
 //// - `status`, which is not a database read at all: it asks the node holding
 ////   the account's shard what is waiting and who is being tried.
+//// - `stats`, what the queue has done since the account's day began, counted
+////   from the month database. See `callcenter/today`.
 //// - `eavesdrop` and `pickup`, which start a call rather than change one.
 ////   See `callcenter/supervisor_actions`.
 ////
-//// Anybody with a token for the account may read a queue and its status.
+//// Anybody with a token for the account may read a queue, its status and its stats.
 //// Every other verb here -- creating, changing and removing a queue,
 //// eavesdrop and pickup -- is an account administrator's, or a superduper
 //// administrator's, and anybody else is a 403. The check is made first in
@@ -34,6 +36,7 @@ import kazoo/amqp
 import kazoo/crossbar.{type Context}
 import kazoo/doc.{type Value}
 import kazoo/kazoo.{type Kazoo}
+import kazoo/modb
 
 import callcenter/metrics
 import callcenter/permission
@@ -41,6 +44,7 @@ import callcenter/status_query
 import callcenter/supervisor_actions
 import callcenter/system
 import callcenter/tier_check
+import callcenter/today
 
 /// The `pvt_type` of a queue document, which is what keeps this noun from
 /// reading another one's documents.
@@ -70,7 +74,7 @@ pub fn allowed_methods(tokens: List(String)) -> List(String) {
     [_queue_id] -> ["GET", "POST", "PATCH", "DELETE"]
     [_queue_id, token] ->
       case token {
-        "status" -> ["GET"]
+        "status" | "stats" -> ["GET"]
         "eavesdrop" | "pickup" -> ["PUT"]
         _ -> []
       }
@@ -118,6 +122,7 @@ fn validate_read(context: Context, tokens: List(String)) -> Context {
       metrics.time(metrics.hist_queue_status_us, fn() {
         status(context, queue_id)
       })
+    [queue_id, "stats"] -> stats(context, queue_id)
     _ -> crossbar.add_system_error(context, "invalid_method")
   }
 }
@@ -338,5 +343,45 @@ fn status(context: Context, queue_id: String) -> Context {
             Some(entry) -> crossbar.respond(loaded, status_query.to_api(entry))
           }
       }
+  }
+}
+
+//
+// Today's totals
+//
+
+fn stats(context: Context, queue_id: String) -> Context {
+  let loaded = load(context, queue_id)
+  case crossbar.is_success(loaded), crossbar.account_id(context) {
+    False, _ -> loaded
+    _, None -> crossbar.add_system_error(loaded, "bad_identifier")
+    True, Some(account_id) -> {
+      let now = modb.now()
+      stats_with(
+        today.live(account_id),
+        loaded,
+        account_id,
+        queue_id,
+        today.day(account_id, now),
+        now,
+      )
+    }
+  }
+}
+
+/// The answer for a loaded queue, with its passages read through `read`.
+pub fn stats_with(
+  read: today.Read,
+  loaded: Context,
+  account_id: String,
+  queue_id: String,
+  day: today.Day,
+  now: Int,
+) -> Context {
+  let target = today.target(crossbar.doc(loaded))
+  case today.totals(read, account_id, queue_id, target, day.from, now) {
+    Ok(totals) ->
+      crossbar.respond(loaded, today.to_api(queue_id, day, target, totals))
+    Error(_) -> crossbar.add_system_error(loaded, "datastore_unreachable")
   }
 }

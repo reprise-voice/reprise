@@ -3,13 +3,16 @@
 import gleam/list
 import kazoo/crossbar
 import kazoo/doc
+import kazoo/kazoo
 
+import callcenter/today
 import cb_queues
 
 pub fn allowed_methods_test() {
   assert cb_queues.allowed_methods([]) == ["GET", "PUT"]
   assert cb_queues.allowed_methods(["q1"]) == ["GET", "POST", "PATCH", "DELETE"]
   assert cb_queues.allowed_methods(["q1", "status"]) == ["GET"]
+  assert cb_queues.allowed_methods(["q1", "stats"]) == ["GET"]
   assert cb_queues.allowed_methods(["q1", "eavesdrop"]) == ["PUT"]
   assert cb_queues.allowed_methods(["q1", "pickup"]) == ["PUT"]
 
@@ -140,4 +143,60 @@ pub fn an_administrator_changes_a_queue_test() {
     let answer = cb_queues.validate(request(who, "PATCH"), [queue])
     assert doc.get_string(crossbar.doc(answer), ["pvt_type"]) == Ok("queue")
   })
+}
+
+// --- Today's totals -----------------------------------------------------------
+
+const noon = 63_965_332_800
+
+fn day() -> today.Day {
+  today.Day(from: noon - 43_200, timezone: "Etc/UTC")
+}
+
+/// The queue's own service level is what its calls are held to.
+pub fn stats_answer_the_queue_as_it_is_set_test() {
+  let queue =
+    doc.set(found(), ["service_level", "answer_within"], doc.Int(10))
+    |> doc.set(["service_level", "goal"], doc.Int(90))
+  let row =
+    doc.object([
+      #(
+        "value",
+        doc.object([
+          #("joined", doc.Int(noon)),
+          #("answered", doc.Int(noon + 15)),
+        ]),
+      ),
+    ])
+  let answer =
+    request(User, "GET")
+    |> crossbar.set_doc(queue)
+    |> cb_queues.stats_with(
+      fn(_, _) { Ok([row]) },
+      _,
+      "a1",
+      "set",
+      day(),
+      noon + 60,
+    )
+  assert crossbar.is_success(answer)
+  let data = crossbar.resp_data(answer)
+  assert doc.get_int(data, ["answered"]) == Ok(1)
+  assert doc.get_int(data, ["service_level", "percent"]) == Ok(0)
+  assert doc.get_int(data, ["service_level", "goal"]) == Ok(90)
+}
+
+/// A database that did not answer is an error, not a day without calls.
+pub fn stats_that_could_not_be_read_are_an_error_test() {
+  let answer =
+    cb_queues.stats_with(
+      fn(_, _) { Error(kazoo.Unavailable) },
+      request(User, "GET"),
+      "a1",
+      "unread",
+      day(),
+      noon,
+    )
+  assert system_error(answer) == Ok("datastore_unreachable")
+  assert !crossbar.is_success(answer)
 }

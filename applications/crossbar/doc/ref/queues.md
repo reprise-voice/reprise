@@ -40,6 +40,10 @@ Key | Description | Type | Default | Required | Support Level
 `outbound_caller_id` | Caller ID for agent legs to contacts outside the account | `object()` | `{}` | `false` |  
 `record` | Record queue calls, through the account's own recording storage | `boolean()` | `false` | `false` |  
 `ring_simultaneously` | The number of agents to try in parallel when connecting a caller | `integer(1..)` | `1` | `false` |  
+`service_level.answer_within` | Seconds within which a caller should be answered | `integer(1..)` | `20` | `false` |  
+`service_level.goal` | Percentage of callers who should be answered within answer_within seconds | `integer(1..100)` | `80` | `false` |  
+`service_level.ignore_abandoned_within` | Callers who hang up within this many seconds are not counted against the service level, 0 to count every one | `integer(0..)` | `5` | `false` |  
+`service_level` | When the queue is doing well: the share of its callers an agent should answer, and how soon | `object()` | `{}` | `false` |  
 `skip_agents_with_external_calls` | Do not offer callers to an agent who is on a call that did not come from a queue | `boolean()` | `true` | `false` |  
 `strategy` | How the queue picks which agent to offer a caller to | `string('ring_all' \| 'longest_idle' \| 'round_robin' \| 'least_talk_time' \| 'fewest_calls' \| 'sequential' \| 'most_idle')` | `longest_idle` | `false` |  
 `tier_rules.apply` | Add levels as the caller waits rather than offering every level at once | `boolean()` | `false` | `false` |  
@@ -149,6 +153,16 @@ curl -v -X PATCH \
 curl -v -X DELETE \
     -H "X-Auth-Token: {AUTH_TOKEN}" \
     http://{SERVER}:8000/v2/accounts/{ACCOUNT_ID}/queues/{QUEUE_ID}/agents/{USER_ID}
+```
+
+## Fetch
+
+> GET /v2/accounts/{ACCOUNT_ID}/queues/{QUEUE_ID}/stats
+
+```shell
+curl -v -X GET \
+    -H "X-Auth-Token: {AUTH_TOKEN}" \
+    http://{SERVER}:8000/v2/accounts/{ACCOUNT_ID}/queues/{QUEUE_ID}/stats
 ```
 
 ## Fetch
