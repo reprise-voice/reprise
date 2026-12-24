@@ -171,7 +171,14 @@ pub fn stats_answer_the_queue_as_it_is_set_test() {
   let answer =
     request(User, "GET")
     |> crossbar.set_doc(queue)
-    |> cb_queues.stats_with(fn(_, _) { Ok([row]) }, _, "set", day(), noon + 60)
+    |> cb_queues.stats_with(
+      fn(_, _) { Ok([row]) },
+      _,
+      "a1",
+      "set",
+      day(),
+      noon + 60,
+    )
   assert crossbar.is_success(answer)
   let data = crossbar.resp_data(answer)
   assert doc.get_int(data, ["answered"]) == Ok(1)
@@ -185,6 +192,7 @@ pub fn stats_that_could_not_be_read_are_an_error_test() {
     cb_queues.stats_with(
       fn(_, _) { Error(kazoo.Unavailable) },
       request(User, "GET"),
+      "a1",
       "unread",
       day(),
       noon,

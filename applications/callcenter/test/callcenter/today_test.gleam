@@ -76,9 +76,9 @@ pub fn a_short_abandon_is_not_held_against_the_queue_test() {
 /// Callers nobody answered count against the queue, and ones the call
 /// center moved or dropped itself are in no number.
 pub fn the_other_ways_out_test() {
-  let gave_up = ["timeout", "no_agent_timeout", "exit_key", "queue_full"]
+  let gave_up = ["timeout", "no_agent_timeout", "exit_key"]
   assert count(list.map(gave_up, left(1, _)), target)
-    == Totals(..today.none, left: 4, counted: 4)
+    == Totals(..today.none, left: 3, counted: 3)
   let moved = ["transfer", "queue_deleted", "quarantined"]
   assert count(list.map(moved, left(60, _)), target) == today.none
 }
@@ -157,7 +157,7 @@ pub fn a_count_is_kept_for_a_moment_test() {
   }
   let ask = fn(target) {
     let assert Ok(totals) =
-      today.totals(read, "kept", target, new_year, new_year + 60)
+      today.totals(read, "a1", "kept", target, new_year, new_year + 60)
     totals
   }
   assert ask(target).in_time == 1
@@ -167,9 +167,35 @@ pub fn a_count_is_kept_for_a_moment_test() {
   assert list.length(drain(log, [])) == 1
 }
 
+/// Two accounts can have a queue with the same ID, and neither is shown the
+/// other's calls.
+pub fn a_count_is_kept_for_its_own_account_test() {
+  let ask = fn(account_id, rows) {
+    let assert Ok(totals) =
+      today.totals(
+        fn(_, _) { Ok(rows) },
+        account_id,
+        "shared",
+        target,
+        new_year,
+        new_year + 60,
+      )
+    totals.answered
+  }
+  assert ask("a1", [answered(1)]) == 1
+  assert ask("a2", [answered(1), answered(2)]) == 2
+}
+
 pub fn an_error_is_not_kept_test() {
   let ask = fn(answer) {
-    today.totals(fn(_, _) { answer }, "failed", target, new_year, new_year + 60)
+    today.totals(
+      fn(_, _) { answer },
+      "a1",
+      "failed",
+      target,
+      new_year,
+      new_year + 60,
+    )
   }
   assert ask(Error(kazoo.Unavailable)) == Error(kazoo.Unavailable)
   let assert Ok(totals) = ask(Ok([answered(1)]))

@@ -355,14 +355,14 @@ Field | What it counts
 ----- | --------------
 `answered` | Callers an agent answered, or a supervisor picked up
 `abandoned` | Callers who hung up while they waited
-`left` | Callers who left the queue unanswered in another way: a timeout, an exit key, or a full queue
+`left` | Callers who left the queue unanswered in another way: a timeout or an exit key
 `wait_time_s` | Seconds waited by the callers who were answered, added up
 `average_wait_s` | The same, for each of them; `null` when nobody has been answered
 `service_level.calls` | The callers the service level is a share of
 `service_level.in_time` | Those of them who were answered within `answer_within` seconds
 `service_level.percent` | `in_time` as a percentage of `calls`; `null` when `calls` is 0
 
-`service_level.calls` is `answered`, `abandoned` and `left` together, less the callers who hung up within `ignore_abandoned_within` seconds. A caller who was put in another queue is counted in that one, and callers sent out because the queue was deleted are not counted.
+`service_level.calls` is `answered`, `abandoned` and `left` together, less the callers who hung up within `ignore_abandoned_within` seconds. A caller who was put in another queue is counted in that one, and callers sent out because the queue was deleted are not counted. Nor are callers who never joined, because the queue was full or, with `enter_when_empty` off, had nobody to take them: the callflow goes on at `queue_full` or `no_agents`, and there is no `queue_call` document for them.
 
 `answer_within`, `goal` and `ignore_abandoned_within` are the queue's own `service_level`, or its defaults. Changing them changes the answer for the whole day, because nothing is stored but the calls.
 

@@ -14,11 +14,15 @@
 //// The share of callers an agent answered within the queue's
 //// `service_level.answer_within` seconds, out of the callers who were there
 //// to be answered. Those are the ones who were answered, however late, the
-//// ones who hung up, and the ones who left on a timeout, on an exit key or
-//// because the queue was full. Left out are callers who hung up within
-//// `ignore_abandoned_within` seconds, before an agent had a fair chance, and
-//// passages that ended for a reason of the call center's own: the caller was
-//// put in another queue, or the queue was deleted.
+//// ones who hung up, and the ones who left on a timeout or on an exit key.
+//// Left out are callers who hung up within `ignore_abandoned_within` seconds,
+//// before an agent had a fair chance, and passages that ended for a reason of
+//// the call center's own: the caller was put in another queue, or the queue
+//// was deleted.
+////
+//// A caller turned away at the door, because the queue was full or had nobody
+//// to take them, never joined it. `cf_callcenter` sends them on without a
+//// passage, so they are in none of the numbers.
 
 import gleam/int
 import gleam/list
@@ -58,7 +62,7 @@ pub type Totals {
     answered: Int,
     /// The caller hung up.
     abandoned: Int,
-    /// The caller left on a timeout or an exit key, or the queue was full.
+    /// The caller left on a timeout or an exit key.
     left: Int,
     /// Seconds waited by the callers who were answered, added up.
     wait_s: Int,
@@ -108,12 +112,13 @@ pub fn live(account_id: String) -> Read {
 /// it, and is not kept.
 pub fn totals(
   read: Read,
+  account_id: String,
   queue_id: String,
   target: Target,
   from: Int,
   now: Int,
 ) -> Result(Totals, kazoo.Error) {
-  let key = key_of(queue_id, target, from)
+  let key = key_of(account_id, queue_id, target, from)
   case cache.get_fresh(table, key, fresh_ms) {
     Ok(totals) -> Ok(totals)
     Error(Nil) -> {
@@ -128,10 +133,18 @@ pub fn totals(
   }
 }
 
-/// What a count depends on. The goal is not in it: it is what the count is
-/// compared with.
-fn key_of(queue_id: String, target: Target, from: Int) -> String {
-  queue_id
+/// What a count depends on. The account is in it because a queue's ID is only
+/// its own within one: `allow_onboarding_setting_id` lets a client choose it.
+/// The goal is not: it is what the count is compared with.
+fn key_of(
+  account_id: String,
+  queue_id: String,
+  target: Target,
+  from: Int,
+) -> String {
+  account_id
+  <> "/"
+  <> queue_id
   <> "/"
   <> int.to_string(from)
   <> "/"
@@ -198,10 +211,7 @@ fn add(totals: Totals, row: Value, target: Target) -> Totals {
             },
           )
         }
-        Ok("timeout")
-        | Ok("no_agent_timeout")
-        | Ok("exit_key")
-        | Ok("queue_full") ->
+        Ok("timeout") | Ok("no_agent_timeout") | Ok("exit_key") ->
           Totals(..totals, left: totals.left + 1, counted: totals.counted + 1)
         _ -> totals
       }

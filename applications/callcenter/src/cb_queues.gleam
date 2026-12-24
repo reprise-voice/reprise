@@ -360,6 +360,7 @@ fn stats(context: Context, queue_id: String) -> Context {
       stats_with(
         today.live(account_id),
         loaded,
+        account_id,
         queue_id,
         today.day(account_id, now),
         now,
@@ -372,12 +373,13 @@ fn stats(context: Context, queue_id: String) -> Context {
 pub fn stats_with(
   read: today.Read,
   loaded: Context,
+  account_id: String,
   queue_id: String,
   day: today.Day,
   now: Int,
 ) -> Context {
   let target = today.target(crossbar.doc(loaded))
-  case today.totals(read, queue_id, target, day.from, now) {
+  case today.totals(read, account_id, queue_id, target, day.from, now) {
     Ok(totals) ->
       crossbar.respond(loaded, today.to_api(queue_id, day, target, totals))
     Error(_) -> crossbar.add_system_error(loaded, "datastore_unreachable")
