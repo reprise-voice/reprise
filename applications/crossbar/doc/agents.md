@@ -22,7 +22,7 @@ Any user of the account may read everything here. The one write is an agent's av
 
 #### Schema
 
-An agent is a user of the account, so this API has no document of its own. An agent's own settings, when they have any, are the `call_center` object on the user, and their tier in a queue is an entry in that queue's `agents` list.
+An agent is a user of the account, so this API has no document of its own. An agent's own settings are the `call_center` object on the user, and their tier in a queue is an entry in that queue's `agents` list.
 
 
 
