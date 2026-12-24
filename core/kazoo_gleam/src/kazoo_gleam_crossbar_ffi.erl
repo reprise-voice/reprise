@@ -40,6 +40,7 @@
         ,set_doc/2
         ,resp_data/1
         ,set_resp_data/2
+        ,tag_by_content/1
         ,resp_status/1
         ,set_resp_status/2
         ,set_content_types_provided/2
@@ -200,6 +201,19 @@ resp_data(Context) -> to_map_value(read(Context, 'resp_data', #{})).
 set_resp_data(?FAKE(Map), Json) ->
     ?FAKE(Map#{<<"resp_data">> => json:decode(Json)});
 set_resp_data(Context, Json) -> write(Context, 'set_resp_data', decode_any(Json)).
+
+%% @doc Have Crossbar make the `ETag' from the response itself, where loading
+%% a document set it to that document's revision. A response with no `ETag'
+%% stays without one.
+-spec tag_by_content(context()) -> context().
+tag_by_content(?FAKE(#{<<"resp_etag">> := _Tag}=Map)) ->
+    ?FAKE(Map#{<<"resp_etag">> => 'automatic'});
+tag_by_content(?FAKE(_Map)=Context) -> Context;
+tag_by_content(Context) ->
+    case read(Context, 'resp_etag', 'undefined') of
+        'undefined' -> Context;
+        _Tag -> write(Context, 'set_resp_etag', 'automatic')
+    end.
 
 %% @doc `success', `error', `fatal' or `stop'. Crossbar only renders a
 %% response body for `success'.

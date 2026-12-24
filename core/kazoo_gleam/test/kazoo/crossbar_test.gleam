@@ -142,6 +142,25 @@ pub fn answering_test() {
   assert crossbar.resp_data(crossbar.set_resp_data(context, rows)) == rows
 }
 
+@external(erlang, "resp_etag_ffi", "with_etag")
+fn with_etag(context: crossbar.Context, tag: String) -> crossbar.Context
+
+@external(erlang, "resp_etag_ffi", "etag")
+fn etag(context: crossbar.Context) -> Result(String, Nil)
+
+/// A document's revision does not tell whether other data is current, so an
+/// answer that replaces a loaded document does not keep its tag.
+pub fn answer_is_not_tagged_with_the_loaded_document_test() {
+  let loaded = crossbar.new() |> with_etag("3-abc")
+  let answered =
+    crossbar.respond(loaded, doc.object([#("waiting", doc.Int(3))]))
+  assert etag(answered) == Ok("automatic")
+  assert crossbar.is_success(answered)
+
+  // Nothing was loaded, so there was no tag to correct.
+  assert etag(crossbar.respond(crossbar.new(), doc.List([]))) == Error(Nil)
+}
+
 pub fn document_test() {
   let document = doc.object([#("name", doc.String("Support"))])
   let context = crossbar.new() |> crossbar.set_doc(document)
