@@ -1,0 +1,96 @@
+paths:
+  /accounts/{ACCOUNT_ID}/wallboards:
+    get:
+      operationId: GetAccountsAccountIdWallboards
+      parameters:
+        - $ref: '../oas3-parameters.yml#/auth_token_header'
+        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
+      responses:
+        200:
+          description: Successful operation
+      summary: Get all wallboards
+      tags:
+        - wallboards
+    put:
+      operationId: PutAccountsAccountIdWallboards
+      parameters:
+        - $ref: '../oas3-parameters.yml#/auth_token_header'
+        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '../oas3-schemas.yml#/wallboards'
+      responses:
+        200:
+          description: Successful operation
+        403:
+          description: Not an account administrator or a superduper administrator
+      summary: Add an instance of wallboards
+      tags:
+        - wallboards
+  /accounts/{ACCOUNT_ID}/wallboards/{WALLBOARD_ID}:
+    delete:
+      operationId: DeleteAccountsAccountIdWallboardsWallboardId
+      parameters:
+        - $ref: '../oas3-parameters.yml#/auth_token_header'
+        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
+        - $ref: '../oas3-parameters.yml#/WALLBOARD_ID'
+      responses:
+        200:
+          description: Successful operation
+        403:
+          description: Not an account administrator or a superduper administrator
+      summary: Delete an instance of wallboards
+      tags:
+        - wallboards
+    get:
+      operationId: GetAccountsAccountIdWallboardsWallboardId
+      parameters:
+        - $ref: '../oas3-parameters.yml#/auth_token_header'
+        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
+        - $ref: '../oas3-parameters.yml#/WALLBOARD_ID'
+      responses:
+        200:
+          description: Successful operation
+      summary: Get a wallboards by ID
+      tags:
+        - wallboards
+    patch:
+      operationId: PatchAccountsAccountIdWallboardsWallboardId
+      parameters:
+        - $ref: '../oas3-parameters.yml#/auth_token_header'
+        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
+        - $ref: '../oas3-parameters.yml#/WALLBOARD_ID'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '../oas3-schemas.yml#/wallboards'
+      responses:
+        200:
+          description: Successful operation
+        403:
+          description: Not an account administrator or a superduper administrator
+      summary: Patch specific fields of wallboards
+      tags:
+        - wallboards
+    post:
+      operationId: PostAccountsAccountIdWallboardsWallboardId
+      parameters:
+        - $ref: '../oas3-parameters.yml#/auth_token_header'
+        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
+        - $ref: '../oas3-parameters.yml#/WALLBOARD_ID'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '../oas3-schemas.yml#/wallboards'
+      responses:
+        200:
+          description: Successful operation
+        403:
+          description: Not an account administrator or a superduper administrator
+      summary: Update an instance of wallboards
+      tags:
+        - wallboards

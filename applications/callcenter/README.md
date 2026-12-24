@@ -355,6 +355,7 @@ See also [doc/ref/maintenance.md](doc/ref/maintenance.md).
 | Document | Database |
 |---|---|
 | `queue` | account |
+| `wallboard`: the settings of a screen that shows queues; nothing in the application reads one | account |
 | `callcenter_agent-<user_id>`: availability, counters, break end, lamp address | account |
 | `queue_call`, one per passage, id `<call_id>-<queue_id>-<joined>` | the month database of the second the passage joined |
 | `agent_status_change`, one per availability change | month database |
@@ -399,7 +400,7 @@ subscriptions). The AMQP API is `kapi_callcenter`.
 | `callcenter/supervisor_actions`, `callcenter/permission` | eavesdrop and pickup in Crossbar, and who may use the API |
 | `callcenter/announce`, `callcenter/caller` | the waiting caller's announcements, clocks and exit keys |
 | `cf_callcenter`, `cf_callcenter_agent` | the callflow actions for callers and for agent feature codes |
-| `cb_queues`, `cb_agents` | the Crossbar endpoints |
+| `cb_queues`, `cb_agents`, `cb_wallboards` | the Crossbar endpoints |
 | `callcenter_maintenance` | the `sup` commands |
 | `kapi_callcenter.erl` | the AMQP event family |
 | `bh_callcenter.erl`, `webhooks_callcenter.erl` | blackhole and webhooks integration |

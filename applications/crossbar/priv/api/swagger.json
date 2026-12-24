@@ -23350,6 +23350,106 @@
             "minLength": 1,
             "type": "string"
         },
+        "wallboards": {
+            "description": "Wallboards - the settings of a screen that shows live call queues to a room",
+            "properties": {
+                "layout": {
+                    "default": "queues",
+                    "description": "How the board is laid out: queues is a row for each queue, agents is one queue with what each of its agents is doing",
+                    "enum": [
+                        "queues",
+                        "agents"
+                    ],
+                    "type": "string"
+                },
+                "limits": {
+                    "description": "When a number changes colour. A number left out has the limits of the client drawing the board, and one given as an empty object has none",
+                    "properties": {
+                        "longest_wait": {
+                            "description": "Limits on the longest wait",
+                            "properties": {
+                                "bad": {
+                                    "description": "Seconds waited at which the number turns red; left out, it never does",
+                                    "minimum": 1,
+                                    "type": "integer"
+                                },
+                                "warn": {
+                                    "description": "Seconds waited at which the number turns amber; left out, it never does",
+                                    "minimum": 1,
+                                    "type": "integer"
+                                }
+                            },
+                            "type": "object"
+                        },
+                        "waiting": {
+                            "description": "Limits on the callers waiting",
+                            "properties": {
+                                "bad": {
+                                    "description": "Callers waiting at which the number turns red; left out, it never does",
+                                    "minimum": 1,
+                                    "type": "integer"
+                                },
+                                "warn": {
+                                    "description": "Callers waiting at which the number turns amber; left out, it never does",
+                                    "minimum": 1,
+                                    "type": "integer"
+                                }
+                            },
+                            "type": "object"
+                        }
+                    },
+                    "type": "object"
+                },
+                "metrics": {
+                    "default": [
+                        "waiting",
+                        "longest_wait",
+                        "free",
+                        "on_call",
+                        "on_break"
+                    ],
+                    "description": "The numbers to show, in order: callers waiting, the longest wait among them, and the agents who are free, on a call and on a break",
+                    "items": {
+                        "enum": [
+                            "waiting",
+                            "longest_wait",
+                            "free",
+                            "on_call",
+                            "on_break"
+                        ],
+                        "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                },
+                "name": {
+                    "description": "A friendly name for the wallboard",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                },
+                "queues": {
+                    "default": [],
+                    "description": "IDs of the queues to show. Empty shows every queue of the account, ones added later included; the agents layout takes exactly one",
+                    "items": {
+                        "minLength": 1,
+                        "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                },
+                "show_agent_names": {
+                    "default": true,
+                    "description": "Show the agents by name; false shows them without",
+                    "type": "boolean"
+                }
+            },
+            "required": [
+                "name"
+            ],
+            "type": "object"
+        },
         "webhook_attempts": {
             "description": "Log of an attempt to send a webhook to a third-party server",
             "properties": {

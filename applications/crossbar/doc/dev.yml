@@ -108,6 +108,7 @@
     - 'applications/crossbar/doc/user_authentication.md'
     - 'applications/crossbar/doc/users.md'
     - 'applications/crossbar/doc/voicemail.md'
+    - 'applications/crossbar/doc/wallboards.md'
     - 'applications/crossbar/doc/webhooks.md'
     - 'applications/crossbar/doc/websites.md'
     - 'applications/crossbar/doc/websockets.md'
