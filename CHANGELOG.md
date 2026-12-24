@@ -31,6 +31,27 @@ All notable changes to Reprise are recorded here. The format follows
   When the key is asked for, the `ETag` and `revision` of the account response
   now say whether it is included, so a cached copy with the key is not reused
   for a token that may not read it.
+- A token whose restrictions allow `PATCH` but not `POST` on a user can no
+  longer change how that user signs in: the username, email, password, level
+  and the like. It used to be able to set a password, sign in with it and get
+  a token without its own restrictions. Rules that are meant to allow this
+  need `POST` as well. See "Letting a token change a user's settings but not
+  how they sign in" in
+  [applications/crossbar/doc/token_restrictions.md](applications/crossbar/doc/token_restrictions.md).
+  Users who signed in with their own password may still change it. Such a token
+  can no longer change `ui_metadata` either, apart from `ui` and `version`.
+- `/users/{USER_ID}` now answers 404 when the id belongs to a document that is
+  not a user. It used to open, and with a `PATCH` or `POST` save, any document
+  of the account by its id, whatever the token's restrictions said about that
+  kind of document.
+- A user that another application signs in can no longer reset their password
+  in Crossbar and get a token without the restrictions for that application's
+  method. These are the users whose `ui_metadata.origin` is `example` when
+  `cb_example_auth` is in `external_auth_methods`. See "Password Recovery" in
+  [applications/crossbar/doc/user_authentication.md](applications/crossbar/doc/user_authentication.md).
+- `notifications` webhooks no longer send the link of a password reset, or the
+  password of a new user, which only version 1 hooks still sent. An integration
+  that took either from a webhook has to get it another way.
 - Crossbar no longer logs the values it adds to response metadata, which
   included the account's API key.
 - Impersonating a user with a token that itself came from impersonating one

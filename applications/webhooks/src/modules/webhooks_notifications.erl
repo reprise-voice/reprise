@@ -145,7 +145,7 @@ handle_account_notification(Notification, EventName) ->
 handle_account_notification(_Notification, _EventName, _AccountId, []) ->
     lager:debug("no hooks to handle ~s for ~s", [_EventName, _AccountId]);
 handle_account_notification(Notification, EventName, _AccountId, Hooks) ->
-    Event = kz_json:normalize(Notification),
+    Event = kz_json:normalize(webhooks_util:remove_secrets(Notification)),
     V2Event = format_v2_event(Notification, EventName),
     Filtered = [Hook || Hook <- Hooks, match_action_type(Hook, EventName)],
 

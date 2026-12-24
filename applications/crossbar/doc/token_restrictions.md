@@ -412,6 +412,32 @@ These rules let a token read accounts but not their API keys:
 
 The same rules decide whether Crossbar adds the key to the metadata of an account response, which it does when the request has `include_api_key=true` or `expose_api_key` is set in `system_config/crossbar.accounts`. Rules match the path and HTTP method, not the query string, so Crossbar does not deny a request with `include_api_key=true`. It returns the account without its key.
 
+#### Letting a token change a user's settings but not how they sign in
+
+Anyone who can set a user's password can sign in as that user. The new token has the restrictions set for `cb_user_auth`, not those of the token that set the password. So Crossbar reads the rules for the `users` endpoint in two steps:
+
+- `PATCH` on a user lets a token change the user's settings, such as `caller_id` and `call_forward`.
+- `POST` on the same user is needed as well to change a sign-in field with a `PATCH`: `credentials`, `email`, `enabled`, `password`, `priv_level`, `require_password_update`, `scope_restrictions` or `username`. The same goes for `ui_metadata`, except its `ui` and `version` keys, because a system that manages the user keeps its notes there.
+
+These rules let a token read users and change their settings only:
+
+```json
+{
+  "users": [
+    {
+      "rules": {
+        "*": ["GET", "PATCH"],
+        "#": ["GET"]
+      }
+    }
+  ]
+}
+```
+
+A `PATCH` that changes a sign-in field with such a token is refused with a 403 that names the fields, and nothing in it is saved. Sending a field with the value the user already has is not a change. Tokens without restrictions are not affected.
+
+Users who signed in with their own password (`cb_user_auth`) may change their own `email`, `password`, `require_password_update` and `username` with `PATCH` alone. Signing in again gives them a token with the same restrictions.
+
 #### Schema
 
 Schema for token restrictions

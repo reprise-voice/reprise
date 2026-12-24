@@ -36,7 +36,11 @@
 -define(SWITCH_USER, <<"impersonate_user">>).
 
 -ifdef(TEST).
--export([original_auth/1]).
+-export([original_auth/1
+        ,maybe_load_user_doc_by_username/2
+        ,maybe_load_user_doc_via_reset_id/1
+        ,reset_id/1
+        ]).
 -endif.
 -define(RECOVERY, <<"recovery">>).
 -define(RESET_ID, <<"reset_id">>).
@@ -667,7 +671,7 @@ maybe_load_user_doc_by_username(Account, Context) ->
     ViewOptions = [{'key', Username}
                   ,'include_docs'
                   ],
-    case kz_datamgr:get_results(AccountDb, ?LIST_BY_USERNAME, ViewOptions) of
+    case find_user_with_password(AccountDb, ViewOptions) of
         {'ok', [User]} ->
             case kz_json:is_false([<<"doc">>, <<"enabled">>], JObj) of
                 'false' ->
@@ -693,6 +697,38 @@ maybe_load_user_doc_by_username(Account, Context) ->
             Reason = kz_term:to_binary(io_lib:format("The provided user name ~s was not found", [Username])),
             crossbar_auth:log_failed_auth(?MODULE, AuthType, Reason, Context, Account),
             crossbar_doc:handle_json_success(kz_json:new(), Context)
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Find the user to send a password reset to. One who signs in elsewhere
+%% is not found, and the response is the one for an unknown username.
+%% @end
+%%------------------------------------------------------------------------------
+-spec find_user_with_password(kz_term:ne_binary(), kz_term:proplist()) -> kz_datamgr:get_results_return().
+find_user_with_password(AccountDb, ViewOptions) ->
+    case kz_datamgr:get_results(AccountDb, ?LIST_BY_USERNAME, ViewOptions) of
+        {'ok', Users} ->
+            {'ok', [User || User <- Users, not signs_in_elsewhere(kz_json:get_json_value(<<"doc">>, User))]};
+        {'error', _}=Error -> Error
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Whether another application signs this user in. Its tokens have a method
+%% listed in `system_config/crossbar.auth' `external_auth_methods', and the
+%% users it manages have the name in that method as their `ui_metadata.origin':
+%% `example' for `cb_example_auth'.
+%%
+%% Such a user gets no password reset. It would end in a `cb_user_auth' token,
+%% which the restrictions for the other method do not apply to.
+%% @end
+%%------------------------------------------------------------------------------
+-spec signs_in_elsewhere(kz_term:api_object()) -> boolean().
+signs_in_elsewhere('undefined') -> 'false';
+signs_in_elsewhere(UserDoc) ->
+    case kz_json:get_ne_binary_value([<<"ui_metadata">>, <<"origin">>], UserDoc) of
+        'undefined' -> 'false';
+        Origin ->
+            lists:member(<<"cb_", Origin/binary, "_auth">>, crossbar_auth:external_auth_methods())
     end.
 
 -spec save_reset_id_then_send_email(cb_context:context(), kz_term:ne_binary()) ->
@@ -743,7 +779,7 @@ maybe_load_user_doc_via_reset_id(Context) ->
             maybe_load_user_doc_via_reset_id(Context1
                                             ,AccountId
                                             ,ResetId
-                                            ,cb_context:resp_status(Context1)
+                                            ,reset_user_status(Context1)
                                             ,is_resetid_expired(ResetIdDoc)
                                             );
         {'error', _Reason} ->
@@ -755,6 +791,17 @@ maybe_load_user_doc_via_reset_id(Context) ->
                     ]),
             crossbar_auth:log_failed_auth(?MODULE, AuthType, Reason, Context),
             cb_context:add_validation_error(<<"user">>, <<"not_found">>, Msg, Context)
+    end.
+
+%% A reset sent before the user was handed to another application is void.
+reset_user_status(Context) ->
+    case cb_context:resp_status(Context) of
+        'success' ->
+            case signs_in_elsewhere(cb_context:doc(Context)) of
+                'true' -> 'error';
+                'false' -> 'success'
+            end;
+        Status -> Status
     end.
 
 is_resetid_expired(Doc) ->
