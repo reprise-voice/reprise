@@ -27,6 +27,14 @@ All notable changes to Reprise are recorded here. The format follows
   For an impersonated user the same goes for the user who logged in. Where
   `renew` was on, a token renewed in time used to keep working after that.
 
+### Fixed
+
+- `GET /v2/accounts/{id}/queues/{id}/status` no longer answers `304 Not
+  Modified` when the queue's callers or agents have changed. Its `ETag` was the
+  revision of the queue document, so a browser that had cached one answer kept
+  showing it until somebody edited the queue. The same goes for a queue's tiers
+  and the names of the agents in them.
+
 ## [5.4.2] - 2026-12-18
 
 ### Added

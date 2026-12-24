@@ -307,8 +307,16 @@ pub fn set_resp_status_success(context: Context) -> Context {
 
 /// Answer `data` with a success status, which is what a read does at the end
 /// of `validate`.
+///
+/// Loading a document tags the response with that document's revision. `data`
+/// can change while the document does not, as a queue's live state does, and
+/// a client that sent the tag back would be told its old copy is current. So
+/// a tagged response is tagged by what it answers instead.
 pub fn respond(context: Context, data: Value) -> Context {
-  context |> set_resp_data(data) |> set_resp_status_success
+  context
+  |> set_resp_data(data)
+  |> ffi_tag_by_content
+  |> set_resp_status_success
 }
 
 /// Say the request was taken but is not finished: a `202`. What a verb that
@@ -501,6 +509,9 @@ fn ffi_resp_data(context: Context) -> Dynamic
 
 @external(erlang, "kazoo_gleam_crossbar_ffi", "set_resp_data")
 fn ffi_set_resp_data(context: Context, json: String) -> Context
+
+@external(erlang, "kazoo_gleam_crossbar_ffi", "tag_by_content")
+fn ffi_tag_by_content(context: Context) -> Context
 
 @external(erlang, "kazoo_gleam_crossbar_ffi", "set_resp_status")
 fn ffi_set_resp_status(context: Context, status: String) -> Context
