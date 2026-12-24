@@ -129,7 +129,7 @@ set_limits_waiting_warn(Doc, LimitsWaitingWarn) ->
 
 -spec metrics(doc()) -> kz_term:ne_binaries().
 metrics(Doc) ->
-    metrics(Doc, waitinglongest_waitfreeon_callon_break).
+    metrics(Doc, [<<"waiting">>, <<"longest_wait">>, <<"free">>, <<"on_call">>, <<"on_break">>]).
 
 -spec metrics(doc(), Default) -> kz_term:ne_binaries() | Default.
 metrics(Doc, Default) ->
