@@ -118,8 +118,9 @@ The application serves two Crossbar endpoints:
 
 - `queues`: a queue is an account document. See
   [applications/crossbar/doc/queues.md](../crossbar/doc/queues.md).
-- `agents`: an agent is a user with a `call_center` object, so there is no
-  agent document of its own and no `PUT`. A queue's tiers, at
+- `agents`: an agent is a user who is on a queue, or who has a
+  `call_center` object with settings of their own, so there is no agent
+  document and no `PUT`. A queue's tiers, at
   `/accounts/{id}/queues/{qid}/agents`, are served here too. See
   [applications/crossbar/doc/agents.md](../crossbar/doc/agents.md).
 
@@ -247,7 +248,11 @@ holds the agent logged out, and clearing it restores what they were. A
 disabled user is logged out and keeps their tiers. A deleted user is taken
 out of every queue's tiers, logged out, and their `callcenter_agent`
 document deleted. These follow user edits, and the reconciliation sweep
-catches any edit that was missed. The dispatcher never offers a caller to
+catches any edit that was missed. Somebody who is no longer an agent, off
+their last queue and with no settings of their own, is logged out too, five
+minutes after the last change to any queue of the account, so that moving
+them from one queue to another does not log them out on the way. The
+dispatcher never offers a caller to
 an agent whose user is disabled, deleted or on do-not-disturb.
 
 **Deleting a queue** with callers in it sends every waiting caller out on

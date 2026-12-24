@@ -20,6 +20,18 @@ All notable changes to Reprise are recorded here. The format follows
   new numbers. See "Fetch a queue's totals for today" in
   [applications/crossbar/doc/queues.md](applications/crossbar/doc/queues.md).
 
+### Changed
+
+- `callcenter`: a user on a queue is an agent. They used to need a
+  `call_center` object on their user document as well, and without one the
+  `agents` API did not list them or let them log in, and do-not-disturb did
+  not log them out. The object is now only for settings of their own, such as
+  a PIN or a ring time. Nobody needs to change existing queues. A user taken
+  off their last queue who has no settings is no longer an agent and is
+  logged out five minutes after the last change to the account's queues. See
+  "About Agents" in
+  [applications/crossbar/doc/agents.md](applications/crossbar/doc/agents.md).
+
 ### Security
 
 - An account's API key is no longer added to the metadata of an account

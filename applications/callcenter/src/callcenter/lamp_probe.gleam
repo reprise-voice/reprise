@@ -198,25 +198,10 @@ pub fn table(kz: Kazoo, account_id: String) -> Option(Table) {
   }
 }
 
-/// The agents' user presence ids, off the agent listing, whose rows carry
-/// them.
+/// The agents' user presence ids, by user id.
 fn presence_ids(kz: Kazoo, account_id: String) -> Dict(String, String) {
-  kz.datamgr.get_results(
-    kazoo.account_db(account_id),
-    agents.listing,
-    kazoo.view_options(),
-  )
+  agents.presence_ids(kz, account_id)
   |> result.unwrap([])
-  |> list.filter_map(fn(row) {
-    case
-      doc.get_string(row, ["id"]),
-      doc.get_string(row, ["value", "presence_id"])
-    {
-      Ok(user_id), Ok(presence_id) if presence_id != "" ->
-        Ok(#(user_id, presence_id))
-      _, _ -> Error(Nil)
-    }
-  })
   |> dict.from_list
 }
 

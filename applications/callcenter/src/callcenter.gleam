@@ -135,7 +135,7 @@ fn children(
       |> list.append([status.supervised(count)])
       |> list.append([pickup.supervised(count)])
       |> list.append(lamp_probe.supervised(kz, count))
-      |> list.append(dnd.supervised(kz))
+      |> list.append(dnd.supervised(kz, count))
       |> list.append(placement.supervised(count, start_offer(kz, count)))
   }
 }

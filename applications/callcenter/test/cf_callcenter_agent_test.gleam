@@ -49,7 +49,7 @@ fn views() -> List(View) {
       name: agents.listing,
       doc_type: "user",
       key: fn(user) {
-        case agents.is_agent(user) {
+        case agents.has_settings(user) {
           True -> doc.get_string(user, ["_id"]) |> result.map(doc.String)
           False -> Error(Nil)
         }

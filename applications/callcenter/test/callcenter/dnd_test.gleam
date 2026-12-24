@@ -297,20 +297,18 @@ pub fn what_disagrees_test() {
   assert !dnd.disagrees(False, state(Available, None, "dnd"))
 }
 
-/// Only agents are looked at, by user id, and an agent with no availability
-/// document is logged out: in step with do-not-disturb on.
+/// An agent with no availability document is logged out: in step with
+/// do-not-disturb on.
 pub fn the_agents_that_disagree_test() {
   let ann = doc.set(a_user(True, True), ["_id"], doc.String("ann"))
   let bob = doc.set(a_user(False, True), ["_id"], doc.String("bob"))
   let cat = doc.set(a_user(True, True), ["_id"], doc.String("cat"))
-  let dan = doc.set(a_user(True, False), ["_id"], doc.String("dan"))
   let states =
     dict.from_list([
       #("ann", state(Available, None, "ui")),
       #("bob", state(Available, None, "ui")),
-      #("dan", state(Available, None, "ui")),
     ])
-  assert dnd.disagreeing([ann, bob, cat, dan], states) == ["ann"]
+  assert dnd.disagreeing([ann, bob, cat], states) == ["ann"]
 }
 
 /// The users' standing, as `callcenter/agent_users` emits it: every user
@@ -327,7 +325,7 @@ fn agent_users_view() -> fake.View {
     },
     value: fn(d) {
       doc.object([
-        #("agent", doc.Bool(agents.is_agent(d))),
+        #("agent", doc.Bool(agents.has_settings(d))),
         #("enabled", doc.get(d, ["enabled"]) |> result.unwrap(doc.Null)),
         #(
           "do_not_disturb",
@@ -600,6 +598,148 @@ pub fn a_lost_deletion_or_disable_is_followed_by_the_sweep_test() {
 
   // Followed once.
   assert dnd.reconcile(kz, account) == []
+}
+
+/// An agent who is on a queue and has no settings of their own is followed
+/// like any other: the edit and the sweep both stand them down for
+/// do-not-disturb and put them back after it.
+pub fn an_agent_with_no_settings_is_followed_test() {
+  let f = with_every_view()
+  let kz = fake.kazoo(f)
+  let db = kazoo.account_db(account)
+  fake.put_doc(f, db, a_queue(queue_one, [jane]))
+  fake.put_doc(f, db, a_user(False, False))
+  let assert Ok(_) =
+    agent_state.set(kz, account, jane, to: Available, source: agent_state.ui)
+  assert dnd.reconcile(kz, account) == []
+
+  fake.put_doc(f, db, a_user(True, False))
+  assert dnd.apply(kz, account, jane) == Force
+  fake.put_doc(f, db, a_user(False, False))
+  assert dnd.apply(kz, account, jane) == Restore(Available)
+
+  fake.put_doc(f, db, a_user(True, False))
+  assert dnd.reconcile(kz, account) == [#(jane, Force)]
+  fake.put_doc(f, db, a_user(False, False))
+  assert dnd.reconcile(kz, account) == [#(jane, Restore(Available))]
+  assert dnd.reconcile(kz, account) == []
+}
+
+/// Taken off their last queue, an agent with no settings is one no longer
+/// and is logged out, so that being put on a queue months later does not
+/// start their phone ringing. Off one queue of two, they stay logged in, and
+/// so does somebody with settings. The sweep's own pass does not do it: a
+/// supervisor may be moving them (see the waits below).
+pub fn off_the_last_queue_is_logged_out_test() {
+  let f = with_every_view()
+  let kz = fake.kazoo(f)
+  let db = kazoo.account_db(account)
+  let bob = doc.set(a_user(False, True), ["_id"], doc.String("bob"))
+  fake.put_doc(f, db, a_queue(queue_one, [jane, "bob"]))
+  fake.put_doc(f, db, a_queue(queue_two, [jane]))
+  fake.put_doc(f, db, a_user(False, False))
+  fake.put_doc(f, db, bob)
+  list.each([jane, "bob"], fn(user_id) {
+    let assert Ok(_) =
+      agent_state.set(
+        kz,
+        account,
+        user_id,
+        to: Available,
+        source: agent_state.ui,
+      )
+  })
+
+  fake.put_doc(f, db, a_queue(queue_one, []))
+  assert dnd.stand_down_all(kz, account) == []
+
+  fake.put_doc(f, db, a_queue(queue_two, []))
+  assert dnd.reconcile(kz, account) == []
+  assert agent_state.availability_of(kz, account, jane) == Available
+  assert dnd.stand_down_all(kz, account) == [jane]
+  assert agent_state.availability_of(kz, account, jane) == LoggedOut
+  assert agent_state.availability_of(kz, account, "bob") == Available
+  assert dnd.stand_down_all(kz, account) == []
+}
+
+/// Held out by do-not-disturb when they left their last queue, they are not
+/// logged back in when it is cleared.
+pub fn off_the_last_queue_on_do_not_disturb_stays_out_test() {
+  let f = with_every_view()
+  let kz = fake.kazoo(f)
+  let db = kazoo.account_db(account)
+  fake.put_doc(f, db, a_queue(queue_one, [jane]))
+  fake.put_doc(f, db, a_user(False, False))
+  let assert Ok(_) =
+    agent_state.set(kz, account, jane, to: Available, source: agent_state.ui)
+  fake.put_doc(f, db, a_user(True, False))
+  assert dnd.apply(kz, account, jane) == Force
+
+  fake.put_doc(f, db, a_queue(queue_one, []))
+  assert dnd.stand_down_all(kz, account) == [jane]
+  fake.put_doc(f, db, a_user(False, False))
+  assert dnd.apply(kz, account, jane) == Leave
+  assert agent_state.availability_of(kz, account, jane) == LoggedOut
+}
+
+/// A supervisor who takes somebody off one queue and puts them on another a
+/// few minutes later does not log them out on the way: every change to a
+/// queue starts the wait over, and one timer sees it out.
+pub fn a_change_to_a_queue_starts_the_wait_over_test() {
+  let changed = dnd.QueuesChanged(account)
+  let assert #(due, True) = dnd.wait(dict.new(), account, changed, now)
+  let assert #(due, False) = dnd.wait(due, account, changed, now + 200)
+
+  // The timer fires when the first wait would have been over.
+  assert dnd.waited(due, account, now + dnd.left_after_s) == Error(200)
+  let assert Ok(due) = dnd.waited(due, account, now + 200 + dnd.left_after_s)
+  assert due == dict.new()
+}
+
+/// The sweep passes every thirty seconds. It starts a wait where there is
+/// none and never puts one off, or none would ever end.
+pub fn a_sweep_does_not_put_the_wait_off_test() {
+  let swept = dnd.Swept(account)
+  let assert #(due, True) = dnd.wait(dict.new(), account, swept, now)
+  let assert #(due, False) = dnd.wait(due, account, swept, now + 30)
+  let assert Ok(_) = dnd.waited(due, account, now + dnd.left_after_s)
+}
+
+/// Every node waits, so every node hears the queues change, on a queue of
+/// its own and not the one the user edits are shared out from.
+pub fn every_node_hears_the_queues_change_test() {
+  let spec = listener.to_spec(dnd.queues_consumer())
+  let assert Ok(queue) = dict.get(spec, "queue") |> result.map(string.inspect)
+  assert !string.contains(queue, dnd.queue_name)
+  let assert Ok(bindings) =
+    dict.get(spec, "bindings") |> result.map(string.inspect)
+  assert string.contains(bindings, "\"queue\"")
+}
+
+/// The notice of an edit that is lost is also what empties the document
+/// cache, so the sweep does not weigh an agent by their cached document.
+pub fn a_stale_cache_does_not_hide_a_lost_edit_test() {
+  let f = with_every_view()
+  let live = fake.kazoo(f)
+  let db = kazoo.account_db(account)
+  let before = a_user(False, False)
+  let kz =
+    kazoo.Kazoo(
+      ..live,
+      datamgr: kazoo.Datamgr(..live.datamgr, open_cache_doc: fn(db, id) {
+        case id == jane {
+          True -> Ok(before)
+          False -> live.datamgr.open_cache_doc(db, id)
+        }
+      }),
+    )
+  fake.put_doc(f, db, a_queue(queue_one, [jane]))
+  fake.put_doc(f, db, before)
+  let assert Ok(_) =
+    agent_state.set(kz, account, jane, to: Available, source: agent_state.ui)
+
+  fake.put_doc(f, db, a_user(True, False))
+  assert dnd.reconcile(kz, account) == [#(jane, Force)]
 }
 
 /// Deletions come off the same shared queue as edits, so that one node

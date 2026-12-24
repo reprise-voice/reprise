@@ -26,7 +26,7 @@ Key | Description | Type | Default | Required | Support Level
 `call_center.reject_delay` | Seconds before this agent is offered another caller after their phone rejected one | `integer(0..)` | `0` | `false` |  
 `call_center.ring_timeout` | Seconds this agent's phones ring on an offer, overriding the queue's agent_ring_timeout | `integer(1..)` |   | `false` |  
 `call_center.wrapup_time` | Seconds this agent is left alone after a queue call, overriding the queue's agent_wrapup_time | `integer(0..)` |   | `false` |  
-`call_center` | Call center agent attributes, which make this user an agent; a user who is not an agent has no call_center object at all | `object()` |   | `false` |  
+`call_center` | Call center agent settings. A user with any is an agent; so is a user on a queue, with or without them | `object()` |   | `false` |  
 `call_failover` | The device call failover parameters, to replace the device with an extension/phone number when device is offline. | [#/definitions/call_failover](#call_failover) |   | `false` |  
 `call_forward` | Call forward settings | [#/definitions/call_forward](#call_forward) |   | `false` |  
 `call_limits` | Schema for call limits | [#/definitions/call_limits](#call_limits) |   | `false` |  

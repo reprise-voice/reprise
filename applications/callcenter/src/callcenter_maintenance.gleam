@@ -33,7 +33,7 @@ import gleam/result
 import gleam/string
 import kazoo/amqp
 import kazoo/doc.{type Value}
-import kazoo/kazoo
+import kazoo/kazoo.{type Kazoo}
 import kazoo/modb
 
 /// What `sup` reads as "printed already".
@@ -174,35 +174,51 @@ fn dispatcher_lines(snapshot: dispatcher.Snapshot) -> List(String) {
 /// this node is dispatching for; run it on the node `status` shows the
 /// account on.
 pub fn agents(account_id: String) -> Done {
-  let kz = system.live()
-  let derived = activity.agents(account_id)
-  case availability.all(kz, account_id) {
-    Error(reason) ->
-      report([
-        "could not read the agents of "
-        <> account_id
+  report(agents_lines(system.live(), account_id, activity.agents(account_id)))
+}
+
+/// `agents` against the datastore it is given: everybody with an
+/// availability document, then the agents who have none because they have
+/// never logged in.
+pub fn agents_lines(
+  kz: Kazoo,
+  account_id: String,
+  derived: List(#(String, types.Activity)),
+) -> List(String) {
+  let everybody = {
+    use states <- result.try(availability.all(kz, account_id))
+    use users <- result.map(agents.all(kz, account_id))
+    users
+    |> list.filter_map(doc.get_string(_, ["_id"]))
+    |> list.filter(fn(user_id) { list.key_find(states, user_id) == Error(Nil) })
+    |> list.map(fn(user_id) { #(user_id, availability.logged_out()) })
+    |> list.append(states, _)
+  }
+  case everybody {
+    Error(reason) -> [
+      "could not read the agents of "
+      <> account_id
+      <> ": "
+      <> kazoo_error(reason),
+    ]
+    Ok([]) -> ["no agents in account " <> account_id]
+    Ok(agents) -> [
+      "agents of account " <> account_id,
+      ..list.map(agents, fn(entry) {
+        let #(agent_id, current) = entry
+        "  "
+        <> agent_id
         <> ": "
-        <> kazoo_error(reason),
-      ])
-    Ok([]) -> report(["no agents in account " <> account_id])
-    Ok(agents) ->
-      report([
-        "agents of account " <> account_id,
-        ..list.map(agents, fn(entry) {
-          let #(agent_id, current) = entry
-          "  "
-          <> agent_id
-          <> ": "
-          <> availability.to_string(current.availability)
-          <> " ("
-          <> availability.source_to_string(current.source)
-          <> "), "
-          <> case list.key_find(derived, agent_id) {
-            Ok(what) -> activity.to_string(what)
-            Error(_) -> "idle"
-          }
-        })
-      ])
+        <> availability.to_string(current.availability)
+        <> " ("
+        <> availability.source_to_string(current.source)
+        <> "), "
+        <> case list.key_find(derived, agent_id) {
+          Ok(what) -> activity.to_string(what)
+          Error(_) -> "idle"
+        }
+      })
+    ]
   }
 }
 

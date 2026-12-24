@@ -1,9 +1,9 @@
 //// The Crossbar module `agents`: `/v2/accounts/{id}/agents`.
 ////
-//// An agent is a user with a `call_center` object, so this noun has no
-//// document of its own and no `PUT` or `DELETE`: making somebody an agent is
-//// an edit of their user document through `/users`. What is here is what an
-//// agent is doing and has done.
+//// An agent is a user with a tier in a queue or a `call_center` object of
+//// their own (`agents.is_agent`), so this noun has no document of its own
+//// and no `PUT` or `DELETE`: putting somebody on a queue makes them one.
+//// What is here is what an agent is doing and has done.
 ////
 //// - the listing and one agent, each with the availability they chose and
 ////   the activity derived from their phones. A disabled user is listed,
@@ -248,11 +248,12 @@ fn agent(
     Error(kazoo.NotFound) -> Error("bad_identifier")
     Error(_) -> Error("datastore_unreachable")
     Ok(user) ->
-      case agents.is_agent(user) {
-        // A user without the object is not an agent, and this noun does not
-        // answer for users.
-        False -> Error("bad_identifier")
-        True -> Ok(user)
+      case agents.is_agent(kz, account_id, user) {
+        // Somebody on no queue and with no settings is not an agent, and
+        // this noun does not answer for users.
+        Ok(False) -> Error("bad_identifier")
+        Ok(True) -> Ok(user)
+        Error(_) -> Error("datastore_unreachable")
       }
   }
 }

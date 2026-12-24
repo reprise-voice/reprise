@@ -3,6 +3,8 @@
 
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/result
+import gleam/string
 import kazoo/crossbar
 import kazoo/doc
 import kazoo/kazoo.{type Kazoo}
@@ -11,6 +13,7 @@ import kazoo/testing/fake
 import callcenter/agent_state
 import callcenter/agents
 import callcenter/types.{Available, LoggedOut, OnBreak}
+import callcenter_maintenance
 import cb_agents
 
 const jane = "f2a1c66b6d2e1f6a4dcd6fa2b45c5a91"
@@ -20,8 +23,8 @@ const john = "8bd2ec3c8c8c9b58f7db4c9d1b2e6d3a"
 /// The methods of a path length, which is all this phase can say: it is
 /// given the tokens and not the context, so `/agents` and
 /// `/queues/{id}/agents` are one path length to it and the verbs are the
-/// union of both. There is no `PUT` or `DELETE` of an agent: making somebody
-/// one is an edit of their user document, through `/users`.
+/// union of both. There is no `PUT` or `DELETE` of an agent: a tier in a
+/// queue is what makes somebody one, or settings on their user document.
 pub fn allowed_methods_test() {
   assert cb_agents.allowed_methods([]) == ["GET", "PUT"]
   assert cb_agents.allowed_methods(["u1"]) == ["GET", "PATCH", "DELETE"]
@@ -654,6 +657,125 @@ fn bob_on_dnd(kz: Kazoo) -> Nil {
       ),
     )
   Nil
+}
+
+// --- On a queue, with no settings ----------------------------------------------
+
+/// The listing's view and the queues', as CouchDB builds them.
+fn agent_views() -> List(fake.View) {
+  [
+    fake.View(name: agents.listing, doc_type: "user", key: fn(user) {
+      case agents.has_settings(user) {
+        True -> doc.get_string(user, ["_id"]) |> result.map(doc.String)
+        False -> Error(Nil)
+      }
+    }),
+    fake.Fanout(name: agents.queues_by_agent, doc_type: "queue", keys: fn(q) {
+      doc.get_list(q, ["agents"])
+      |> result.unwrap([])
+      |> list.filter_map(doc.get_string(_, ["id"]))
+      |> list.map(fn(id) { doc.List([doc.String(id)]) })
+    }),
+  ]
+}
+
+/// Jane has settings and is on no queue; Bob is on one and has none; John
+/// is on neither. The queue also names somebody who is gone.
+fn with_a_queue() -> #(fake.Fake, Kazoo) {
+  let f = fake.new_with_views(agent_views())
+  let put = fn(user_id, fields) {
+    fake.put_doc(
+      f,
+      kazoo.account_db(account),
+      doc.object([
+        #("_id", doc.String(user_id)),
+        #("pvt_type", doc.String("user")),
+        ..fields
+      ]),
+    )
+  }
+  put(jane, [#("call_center", doc.object([#("pin", doc.String("4321"))]))])
+  put(bob, [#("first_name", doc.String("Bob"))])
+  put(john, [])
+  staff(f, [bob, "somebody-gone"])
+  #(f, fake.kazoo(f))
+}
+
+fn staff(f: fake.Fake, user_ids: List(String)) -> Nil {
+  fake.put_doc(
+    f,
+    kazoo.account_db(account),
+    doc.object([
+      #("_id", doc.String("support")),
+      #("pvt_type", doc.String("queue")),
+      #("name", doc.String("Support")),
+      #(
+        "agents",
+        doc.List(list.map(user_ids, fn(id) { cb_agents.tier(id, 1, 1) })),
+      ),
+    ]),
+  )
+}
+
+fn listed(kz: Kazoo) -> List(String) {
+  let context =
+    asking(Admin, "GET", [])
+    |> with_nouns([#("agents", []), #("accounts", [account])])
+  let answer = cb_agents.validate_with(kz, context, [])
+  assert crossbar.is_success(answer)
+  let assert doc.List(entries) = crossbar.resp_data(answer)
+  list.filter_map(entries, doc.get_string(_, ["id"]))
+}
+
+/// Being put on a queue is all it takes to be an agent: Bob, who has no
+/// settings, is listed, answered for by id with his queue, and logs in.
+pub fn a_user_on_a_queue_is_an_agent_test() {
+  let #(_f, kz) = with_a_queue()
+  assert listed(kz) == [jane, bob]
+
+  let answer = read_agent(kz, bob)
+  assert crossbar.is_success(answer)
+  let assert Ok([queue]) = doc.get_list(crossbar.resp_data(answer), ["queues"])
+  assert doc.get_string(queue, ["queue_name"]) == Ok("Support")
+  assert doc.get_string(crossbar.resp_data(answer), ["availability"])
+    == Ok("logged_out")
+
+  assert crossbar.is_success(change_status(
+    kz,
+    Superduper,
+    of: bob,
+    to: "available",
+  ))
+  assert agent_state.availability_of(kz, account, bob) == Available
+}
+
+/// Off their last queue, a user with no settings is no agent; one with
+/// settings still is, and somebody who has neither never was.
+pub fn off_the_last_queue_is_no_agent_test() {
+  let #(f, kz) = with_a_queue()
+  assert system_error(read_agent(kz, john)) == Ok("bad_identifier")
+
+  staff(f, [])
+  assert listed(kz) == [jane]
+  assert system_error(read_agent(kz, bob)) == Ok("bad_identifier")
+  assert crossbar.is_success(read_agent(kz, jane))
+}
+
+/// Somebody with settings who is also on a queue is listed once.
+pub fn settings_and_a_queue_are_one_agent_test() {
+  let #(f, kz) = with_a_queue()
+  staff(f, [jane, bob])
+  assert listed(kz) == [jane, bob]
+}
+
+/// The console lists every agent, one who has never logged in included.
+pub fn the_console_lists_agents_who_never_logged_in_test() {
+  let #(_f, kz) = with_a_queue()
+  let assert [heading, first, second] =
+    callcenter_maintenance.agents_lines(kz, account, [])
+  assert heading == "agents of account " <> account
+  assert string.contains(first, jane)
+  assert string.contains(second, bob <> ": logged_out")
 }
 
 /// A user on do-not-disturb is refused as a disabled one is: a login, on

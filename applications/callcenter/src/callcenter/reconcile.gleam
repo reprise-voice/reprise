@@ -350,7 +350,7 @@ fn follow_dnd(state: State) -> State {
         process.spawn_unlinked(fn() {
           list.each(accounts, fn(account_id) {
             let _followed_and_ended = dnd.sweep(kz, account_id)
-            Nil
+            dnd.swept(account_id)
           })
         })
       State(..state, following: Some(pid))
