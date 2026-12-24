@@ -100,6 +100,7 @@ fn table(role: Role) -> List(Row) {
     Row(Queues, "PATCH", [queue], [#("name", doc.String("Sales"))], AdminOnly),
     Row(Queues, "DELETE", [queue], [], AdminOnly),
     Row(Queues, "GET", [queue, "status"], [], Anybody),
+    Row(Queues, "GET", [queue, "stats"], [], Anybody),
     Row(Queues, "PUT", [queue, "eavesdrop"], supervise(), AdminOnly),
     Row(Queues, "PUT", [queue, "pickup"], supervise(), AdminOnly),
     // /queues/{id}/agents
@@ -194,7 +195,14 @@ pub fn the_matrix_is_every_method_test() {
     })
   }
   list.each(
-    [[], [queue], [queue, "status"], [queue, "eavesdrop"], [queue, "pickup"]],
+    [
+      [],
+      [queue],
+      [queue, "status"],
+      [queue, "stats"],
+      [queue, "eavesdrop"],
+      [queue, "pickup"],
+    ],
     fn(tokens) {
       list.each(cb_queues.allowed_methods(tokens), fn(verb) {
         assert covered(Queues, tokens, verb)

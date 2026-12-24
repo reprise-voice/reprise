@@ -12,6 +12,13 @@ All notable changes to Reprise are recorded here. The format follows
   screens that show live queues to a room: the queues, the numbers and the
   limits at which they change colour. See
   [applications/crossbar/doc/wallboards.md](applications/crossbar/doc/wallboards.md).
+- `callcenter`: `GET /v2/accounts/{id}/queues/{id}/stats` answers what a queue
+  has done since midnight in the account's timezone: the calls answered and
+  abandoned, the average wait and the service level. A queue's new
+  `service_level` setting says how soon a caller should be answered and how
+  often, 80% within 20 seconds unless it is changed. A wallboard can show the
+  new numbers. See "Fetch a queue's totals for today" in
+  [applications/crossbar/doc/queues.md](applications/crossbar/doc/queues.md).
 
 ### Security
 

@@ -9161,6 +9161,30 @@
       'description': The number of agents to try in parallel when connecting a caller
       'minimum': 1
       'type': integer
+    'service_level':
+      'default': {}
+      'description': |-
+        When the queue is doing well: the share of its callers an agent should answer, and how soon
+      'properties':
+        'answer_within':
+          'default': 20
+          'description': Seconds within which a caller should be answered
+          'minimum': 1
+          'type': integer
+        'goal':
+          'default': 80
+          'description': |-
+            Percentage of callers who should be answered within answer_within seconds
+          'maximum': 100
+          'minimum': 1
+          'type': integer
+        'ignore_abandoned_within':
+          'default': 5
+          'description': |-
+            Callers who hang up within this many seconds are not counted against the service level, 0 to count every one
+          'minimum': 0
+          'type': integer
+      'type': object
     'skip_agents_with_external_calls':
       'default': true
       'description': |-
@@ -18660,7 +18684,7 @@
         - on_call
         - on_break
       'description': |-
-        The numbers to show, in order: callers waiting, the longest wait among them, and the agents who are free, on a call and on a break
+        The numbers to show, in order: callers waiting, the longest wait among them, and the agents who are free, on a call and on a break; then, for today, the calls answered and abandoned, the average wait and the service level
       'items':
         'enum':
           - waiting
@@ -18668,6 +18692,10 @@
           - free
           - on_call
           - on_break
+          - answered
+          - abandoned
+          - average_wait
+          - service_level
         'type': string
       'minItems': 1
       'type': array

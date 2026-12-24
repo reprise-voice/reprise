@@ -8,7 +8,7 @@ The agents in a queue are users of the same account. Each one has a tier in the 
 
 A queue written whole, by create, change or patch, may list a user in `agents` only once, and every user it adds to the list has to exist in the account and be enabled; users already in the queue are not checked again. The schema does not say either: both are checked in code.
 
-Any user of the account may read its queues, their tiers and their live state. Everything else here is running the call center, and only an account administrator (`priv_level` `admin`) or a superduper administrator may do it: creating, changing, patching and removing a queue, adding, changing and removing a tier, eavesdrop and pickup. Anybody else gets a `403`, before the body or the queue is looked at, and nothing is changed.
+Any user of the account may read its queues, their tiers, their live state and today's totals. Everything else here is running the call center, and only an account administrator (`priv_level` `admin`) or a superduper administrator may do it: creating, changing, patching and removing a queue, adding, changing and removing a tier, eavesdrop and pickup. Anybody else gets a `403`, before the body or the queue is looked at, and nothing is changed.
 
 There are six strategies. `ring_all` rings every eligible agent at once and cancels the rest on the first answer. The other five work down an ordered list, `ring_simultaneously` agents at a time: `longest_idle`, the default, tries whoever has been idle longest since their last queue call; `round_robin` carries on from the agent this queue tried last and wraps around, so the callers are shared out evenly; `sequential` starts at the top of the tier order for every caller, so the agent at `level` 1, `position` 1 takes them all while they are free and the rest are the overflow; `fewest_calls` and `least_talk_time` take the agent with the fewest answered calls, or the least time spent on them, since they logged in. `most_idle` is the old spelling of `longest_idle` and is kept only so existing documents still validate.
 
@@ -54,6 +54,10 @@ Key | Description | Type | Default | Required | Support Level
 `outbound_caller_id` | Caller ID for agent legs to contacts outside the account | `object()` | `{}` | `false` |  
 `record` | Record queue calls, through the account's own recording storage | `boolean()` | `false` | `false` |  
 `ring_simultaneously` | The number of agents to try in parallel when connecting a caller | `integer(1..)` | `1` | `false` |  
+`service_level.answer_within` | Seconds within which a caller should be answered | `integer(1..)` | `20` | `false` |  
+`service_level.goal` | Percentage of callers who should be answered within answer_within seconds | `integer(1..100)` | `80` | `false` |  
+`service_level.ignore_abandoned_within` | Callers who hang up within this many seconds are not counted against the service level, 0 to count every one | `integer(0..)` | `5` | `false` |  
+`service_level` | When the queue is doing well: the share of its callers an agent should answer, and how soon | `object()` | `{}` | `false` |  
 `skip_agents_with_external_calls` | Do not offer callers to an agent who is on a call that did not come from a queue | `boolean()` | `true` | `false` |  
 `strategy` | How the queue picks which agent to offer a caller to | `string('ring_all' \| 'longest_idle' \| 'round_robin' \| 'least_talk_time' \| 'fewest_calls' \| 'sequential' \| 'most_idle')` | `longest_idle` | `false` |  
 `tier_rules.apply` | Add levels as the caller waits rather than offering every level at once | `boolean()` | `false` | `false` |  
@@ -128,6 +132,11 @@ curl -v -X PUT \
         "outbound_caller_id": {},
         "record": false,
         "ring_simultaneously": 1,
+        "service_level": {
+            "answer_within": 20,
+            "goal": 80,
+            "ignore_abandoned_within": 5
+        },
         "skip_agents_with_external_calls": true,
         "strategy": "longest_idle",
         "tier_rules": {
@@ -326,6 +335,67 @@ curl -v -X GET \
                 "position": 1
             }
         ]
+    },
+    "request_id": "{REQUEST_ID}",
+    "revision": "{REVISION}",
+    "status": "success"
+}
+```
+
+
+#### Fetch a queue's totals for today
+
+> GET /v2/accounts/{ACCOUNT_ID}/queues/{QUEUE_ID}/stats
+
+What the queue has done since midnight in the account's timezone. `from` is that midnight and `timezone` the timezone it was read in. An account without a timezone has its parent's, and then the system's default; one the system does not know is read as `Etc/UTC`, and `timezone` says so.
+
+The numbers are counted from the `queue_call` documents. A call belongs to the day the caller joined the queue on, and a caller who is still waiting is in none of the numbers.
+
+Field | What it counts
+----- | --------------
+`answered` | Callers an agent answered, or a supervisor picked up
+`abandoned` | Callers who hung up while they waited
+`left` | Callers who left the queue unanswered in another way: a timeout, an exit key, or a full queue
+`wait_time_s` | Seconds waited by the callers who were answered, added up
+`average_wait_s` | The same, for each of them; `null` when nobody has been answered
+`service_level.calls` | The callers the service level is a share of
+`service_level.in_time` | Those of them who were answered within `answer_within` seconds
+`service_level.percent` | `in_time` as a percentage of `calls`; `null` when `calls` is 0
+
+`service_level.calls` is `answered`, `abandoned` and `left` together, less the callers who hung up within `ignore_abandoned_within` seconds. A caller who was put in another queue is counted in that one, and callers sent out because the queue was deleted are not counted.
+
+`answer_within`, `goal` and `ignore_abandoned_within` are the queue's own `service_level`, or its defaults. Changing them changes the answer for the whole day, because nothing is stored but the calls.
+
+`average_wait_s` and `percent` are rounded down. To show several queues as one, add up the counts and divide again.
+
+A node keeps a count for five seconds, so a call that has just ended can take that long to show. To follow a queue, ask again some seconds after a `member_result` or `agent_answered` event for it. When the month's database does not answer, the answer is a `503` and not a day without calls.
+
+```shell
+curl -v -X GET \
+    -H "X-Auth-Token: {AUTH_TOKEN}" \
+    http://{SERVER}:8000/v2/accounts/{ACCOUNT_ID}/queues/{QUEUE_ID}/stats
+```
+
+```json
+{
+    "auth_token": "{AUTH_TOKEN}",
+    "data": {
+        "abandoned": 4,
+        "answered": 57,
+        "average_wait_s": 16,
+        "from": 63965307600,
+        "left": 1,
+        "queue_id": "37139638ff5b68f155d8445178524df1",
+        "service_level": {
+            "answer_within": 20,
+            "calls": 60,
+            "goal": 80,
+            "ignore_abandoned_within": 5,
+            "in_time": 49,
+            "percent": 81
+        },
+        "timezone": "America/New_York",
+        "wait_time_s": 963
     },
     "request_id": "{REQUEST_ID}",
     "revision": "{REVISION}",
