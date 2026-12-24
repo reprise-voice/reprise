@@ -255,9 +255,10 @@ apps: core
 # this tree; `make $(KAST)` clones kazoo-ast into applications/ast (ignored)
 # (pinned: the reprise branch of the fork, upstream master as of 2026-11-21
 # plus the fixes this tree needs: OTP 28, applications it does not carry,
-# year-independent kzd templates, hand-written maintenance descriptions)
+# year-independent kzd templates, list defaults in them, hand-written
+# maintenance descriptions)
 KAZOO_AST_REPO ?= $(REPRISE_GIT_BASE)/kazoo-ast
-KAZOO_AST_REF ?= 05b9c135514baa5ed1e07797c7383cf990467cfe
+KAZOO_AST_REF ?= 70d8da111e138e40222a02436d7daf3adcca093b
 
 .PHONY: kazoo
 kazoo: deps apps $(TAGS)
