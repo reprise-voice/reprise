@@ -34,6 +34,7 @@ db_dependant() ->
     ,e911_removed()
     ,e911_provisioning()
     ,e911_provisioning_failed()
+    ,e911_pending_failed()
     ,e911_refused()
     ,e911_unclear_reply()
     ,e911_not_carried()
@@ -441,6 +442,95 @@ e911_provisioning_failed() ->
      ,?_assertEqual([<<"address1">>], ChangeAddresses)
      }
     ].
+
+%%------------------------------------------------------------------------------
+%% @doc A change may fail after the save that made it. The number is left
+%% without a working address then, so if the next change fails as well, it has to
+%% get back the last address that worked.
+%% @end
+%%------------------------------------------------------------------------------
+e911_pending_failed() ->
+    OnlyFirstWorks = fun(<<"address1">>) -> [<<"active">>];
+                        (_) -> [<<"provisioning-failed">>]
+                     end,
+    Refusal = errors(422, [[{<<"title">>, <<"Invalid address">>}]]),
+
+    Pending = pending_then_failed(),
+    telnyx_update(#{on_arm => OnlyFirstWorks}),
+    {'error', Retry} = save(Pending),
+    RetryHeld = telnyx_held(),
+    RetryAddresses = telnyx_get(addresses),
+    telnyx_update(#{on_arm => [<<"active">>]}),
+    {'ok', Registered} = save(Pending),
+    RegisteredAddresses = telnyx_get(addresses),
+
+    Corrected = reset_doc(pending_then_failed(), e911_doc(marina())),
+    telnyx_update(#{create => Refusal, on_arm => OnlyFirstWorks}),
+    {'error', Refused} = save(Corrected),
+    RefusedHeld = telnyx_held(),
+
+    PendingOnce = pending_then_failed(),
+    {'ok', PendingTwice} = save(PendingOnce),
+    telnyx_settle(<<"provisioning-failed">>),
+    telnyx_update(#{on_arm => OnlyFirstWorks}),
+    {'error', _} = save(PendingTwice),
+    TwiceHeld = telnyx_held(),
+
+    telnyx(#{on_arm => [<<"provisioning">>]}),
+    {'ok', Never} = save(in_service(e911_doc(marina()))),
+    telnyx_settle(<<"provisioning-failed">>),
+    telnyx_update(#{create => Refusal}),
+    {'error', NeverRegistered} = save(Never),
+
+    [{"Verify a failed retry says what 911 calls carry"
+     ,?_assertEqual({500, <<"fault by carrier: Telnyx could not register the E911 address."
+                            " The previous address is still in use">>}
+                   ,code_and_message(Retry)
+                   )
+     }
+    ,{"Verify it puts the last working address back"
+     ,?_assertEqual({<<"active">>, <<"address1">>}, RetryHeld)
+     }
+    ,{"Verify it deletes only the address it created"
+     ,?_assertEqual([<<"address1">>, <<"address2">>], RetryAddresses)
+     }
+    ,{"Verify the change can still be made after that"
+     ,?_assert(kz_json:are_equal(market(), e911_feature(Registered)))
+     }
+    ,{"Verify the addresses before it are deleted then"
+     ,?_assertEqual([address_id(Registered)], RegisteredAddresses)
+     }
+    ,{"Verify nothing is left pending"
+     ,?_assertEqual([<<"address_id">>], kz_json:get_keys(knm_phone_number:carrier_data(Registered)))
+     }
+    ,{"Verify a refused correction gives the reason and what 911 calls carry"
+     ,?_assertEqual({400, <<"Telnyx refused the change to this number's E911 address:"
+                            " Invalid address. The previous address is still in use">>}
+                   ,code_and_message(Refused)
+                   )
+     }
+    ,{"Verify it puts the last working address back too"
+     ,?_assertEqual({<<"active">>, <<"address1">>}, RefusedHeld)
+     }
+    ,{"Verify the last working address is remembered over several failed changes"
+     ,?_assertEqual({<<"active">>, <<"address1">>}, TwiceHeld)
+     }
+    ,{"Verify a number that never had one says so"
+     ,?_assertEqual({400, <<"Telnyx refused the change to this number's E911 address:"
+                            " Invalid address. 911 calls from this number may carry no location">>}
+                   ,code_and_message(NeverRegistered)
+                   )
+     }
+    ].
+
+%% A number whose change from `address1' to `address2' was still being
+%% activated when it was saved, and failed at Telnyx after that.
+pending_then_failed() ->
+    PN = registered(marina()),
+    telnyx_update(#{on_arm => [<<"provisioning">>]}),
+    {'ok', Pending} = save(reset_doc(PN, e911_doc(market()))),
+    telnyx_settle(<<"provisioning-failed">>),
+    Pending.
 
 %%------------------------------------------------------------------------------
 %% @doc The user has to be told why Telnyx turned an address down.

@@ -37,6 +37,8 @@
 %% Keys in the number's carrier data
 -define(ADDRESS_ID, <<"address_id">>).
 -define(REPLACED_ADDRESS_IDS, <<"replaced_address_ids">>).
+%% The last address that was active, while `address_id' is one that is pending
+-define(REGISTERED_ADDRESS_ID, <<"registered_address_id">>).
 -define(PENDING_E911, [?PENDING_FEATURES, ?FEATURE_E911]).
 
 -define(CARRIER, 'knm_telnyx2').
@@ -180,7 +182,7 @@ register_address(PN, E911, Address, Number) ->
             PN;
         {_, <<"provisioning">>} -> busy(PN);
         {_, <<"deprovisioning">>} -> busy(PN);
-        _ -> replace_address(PN, id(Number), E911, Address)
+        _ -> replace_address(PN, Number, E911, Address)
     end.
 
 -spec find_number(knm_phone_number:pn_record()) -> kz_term:api_object().
@@ -217,56 +219,70 @@ busy(PN) ->
                 " Try again in a few minutes">>,
     knm_errors:invalid_e911(PN, Message).
 
--spec replace_address(knm_phone_number:pn_record(), kz_term:ne_binary(), kz_json:object(), kz_json:object()) ->
+-spec replace_address(knm_phone_number:pn_record(), kz_json:object(), kz_json:object(), kz_json:object()) ->
           knm_phone_number:pn_record().
-replace_address(PN, Id, E911, Address) ->
-    AddressId = create_address(PN, Address),
-    case arm(Id, AddressId) of
-        'active' ->
-            registered(set_address_id(PN, AddressId), E911);
-        'waiting' ->
-            lager:warning("telnyx accepted e911 for ~s but has not activated it"
-                         ,[knm_phone_number:number(PN)]
-                         ),
-            pending(set_address_id(PN, AddressId), E911);
-        'failed' ->
-            Outcome = restore_address(PN, Id),
-            delete_addresses([AddressId]),
-            failed(PN, {'provisioning_failed'
-                       ,<<"Telnyx could not register the E911 address. ", Outcome/binary>>
-                       });
-        {'refused', Failure} ->
-            delete_addresses([AddressId]),
-            refused(PN, Failure);
-        {'unknown', Failure} ->
-            lager:error("address ~s may be in use by ~s, leaving it at telnyx"
-                       ,[AddressId, knm_phone_number:number(PN)]
-                       ),
-            failed(PN, Failure)
+replace_address(PN, Number, E911, Address) ->
+    case create_address(Address) of
+        {'ok', AddressId} -> replace_address(PN, Number, E911, AddressId, arm(id(Number), AddressId));
+        {'error', Failure} -> not_replaced(PN, Number, Failure)
     end.
 
--spec create_address(knm_phone_number:pn_record(), kz_json:object()) -> kz_term:ne_binary().
-create_address(PN, Address) ->
+-spec replace_address(knm_phone_number:pn_record(), kz_json:object(), kz_json:object(), kz_term:ne_binary(), armed()) ->
+          knm_phone_number:pn_record().
+replace_address(PN, _Number, E911, AddressId, 'active') ->
+    registered(set_address_id(PN, AddressId), E911);
+replace_address(PN, _Number, E911, AddressId, 'waiting') ->
+    lager:warning("telnyx accepted e911 for ~s but has not activated it"
+                 ,[knm_phone_number:number(PN)]
+                 ),
+    pending(set_address_id(PN, AddressId), E911);
+replace_address(PN, Number, _E911, AddressId, 'failed') ->
+    Outcome = restore_address(PN, id(Number)),
+    delete_addresses([AddressId]),
+    failed(PN, {'provisioning_failed'
+               ,<<"Telnyx could not register the E911 address. ", Outcome/binary>>
+               });
+replace_address(PN, Number, _E911, AddressId, {'refused', Failure}) ->
+    delete_addresses([AddressId]),
+    not_replaced(PN, Number, Failure);
+replace_address(PN, _Number, _E911, AddressId, {'unknown', Failure}) ->
+    lager:error("address ~s may be in use by ~s, leaving it at telnyx"
+               ,[AddressId, knm_phone_number:number(PN)]
+               ),
+    failed(PN, Failure).
+
+%% @doc Telnyx changed nothing, so the number holds what it held before. That is
+%% no working address if an earlier change failed after the save that made it.
+-spec not_replaced(knm_phone_number:pn_record(), kz_json:object(), failure()) -> no_return().
+not_replaced(PN, Number, {Code, Reason}=Failure) ->
+    case emergency_status(Number) of
+        <<"provisioning-failed">> ->
+            Outcome = restore_address(PN, id(Number)),
+            refused(PN, {Code, <<Reason/binary, ". ", Outcome/binary>>});
+        _Status -> refused(PN, Failure)
+    end.
+
+-spec create_address(kz_json:object()) -> {'ok', kz_term:ne_binary()} | {'error', failure()}.
+create_address(Address) ->
     case knm_telnyx2_util:try_req('post', ["addresses"], Address) of
-        {'error', Failure} -> refused(PN, Failure);
+        {'error', _}=Error -> Error;
         {'ok', Rep} ->
             case id(data(Rep)) of
                 'undefined' ->
-                    failed(PN, {'empty_response', <<"Telnyx did not return an address">>});
+                    {'error', {'empty_response', <<"Telnyx did not return an address">>}};
                 AddressId ->
                     lager:debug("created address ~s", [AddressId]),
-                    AddressId
+                    {'ok', AddressId}
             end
     end.
 
-%% @doc After a failed change the number may hold neither address. Put the one
-%% it had back, and say what 911 calls will carry now.
+%% @doc After a failed change the number may hold neither address. Put the last
+%% one that worked back, and say what 911 calls will carry now.
 -spec restore_address(knm_phone_number:pn_record(), kz_term:ne_binary()) -> kz_term:ne_binary().
 restore_address(PN, Id) ->
-    case 'undefined' =/= knm_phone_number:feature(PN, ?FEATURE_E911)
-        andalso address_id(PN)
-    of
-        AddressId when is_binary(AddressId) ->
+    case registered_address_id(PN) of
+        'undefined' -> <<"911 calls from this number may carry no location">>;
+        AddressId ->
             case arm(Id, AddressId) of
                 'active' -> <<"The previous address is still in use">>;
                 _Armed ->
@@ -275,8 +291,7 @@ restore_address(PN, Id) ->
                                   ),
                     <<"The previous address could not be confirmed either:"
                       " 911 calls from this number may carry no location">>
-            end;
-        _NoAddress -> <<"911 calls from this number may carry no location">>
+            end
     end.
 
 %%------------------------------------------------------------------------------
@@ -482,7 +497,7 @@ in_background(Fun) ->
 registered(PN, E911) ->
     lager:info("telnyx registered the e911 address of ~s", [knm_phone_number:number(PN)]),
     delete_addresses(replaced_address_ids(PN)),
-    CarrierData = kz_json:delete_keys([?REPLACED_ADDRESS_IDS, ?PENDING_E911]
+    CarrierData = kz_json:delete_keys([?REPLACED_ADDRESS_IDS, ?REGISTERED_ADDRESS_ID, ?PENDING_E911]
                                      ,knm_phone_number:carrier_data(PN)
                                      ),
     knm_providers:activate_feature(set_carrier_data(PN, CarrierData), {?FEATURE_E911, E911}).
@@ -495,6 +510,16 @@ pending(PN, E911) ->
 -spec address_id(knm_phone_number:pn_record()) -> kz_term:api_ne_binary().
 address_id(PN) ->
     kz_json:get_ne_binary_value(?ADDRESS_ID, knm_phone_number:carrier_data(PN)).
+
+%% @doc The last address that was active on the number, which it does not
+%% necessarily hold now: a pending change takes the feature off.
+-spec registered_address_id(knm_phone_number:pn_record()) -> kz_term:api_ne_binary().
+registered_address_id(PN) ->
+    case knm_phone_number:feature(PN, ?FEATURE_E911) of
+        'undefined' ->
+            kz_json:get_ne_binary_value(?REGISTERED_ADDRESS_ID, knm_phone_number:carrier_data(PN));
+        _E911 -> address_id(PN)
+    end.
 
 -spec replaced_address_ids(knm_phone_number:pn_record()) -> kz_term:ne_binaries().
 replaced_address_ids(PN) ->
@@ -510,6 +535,7 @@ address_ids(PN) ->
 set_address_id(PN, AddressId) ->
     CarrierData = kz_json:set_values([{?ADDRESS_ID, AddressId}
                                      ,{?REPLACED_ADDRESS_IDS, address_ids(PN)}
+                                      | [{?REGISTERED_ADDRESS_ID, Id} || Id <- [registered_address_id(PN)], Id =/= 'undefined']
                                      ]
                                     ,knm_phone_number:carrier_data(PN)
                                     ),
@@ -517,7 +543,7 @@ set_address_id(PN, AddressId) ->
 
 -spec forget_addresses(knm_phone_number:pn_record()) -> knm_phone_number:pn_record().
 forget_addresses(PN) ->
-    CarrierData = kz_json:delete_keys([?ADDRESS_ID, ?REPLACED_ADDRESS_IDS, ?PENDING_E911]
+    CarrierData = kz_json:delete_keys([?ADDRESS_ID, ?REPLACED_ADDRESS_IDS, ?REGISTERED_ADDRESS_ID, ?PENDING_E911]
                                      ,knm_phone_number:carrier_data(PN)
                                      ),
     set_carrier_data(PN, CarrierData).
