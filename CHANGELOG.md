@@ -79,6 +79,12 @@ All notable changes to Reprise are recorded here. The format follows
   user or the account has been disabled or deleted since the token was issued.
   For an impersonated user the same goes for the user who logged in. Where
   `renew` was on, a token renewed in time used to keep working after that.
+- Requests to number carriers check the server's certificate and its host name.
+  Bandwidth, Simwood, Telnyx, VoIP Innovations, Voxbone and Dash E911 accepted
+  any certificate, so somebody who intercepted the connection could read the
+  carrier credentials and the E911 addresses of customers. If a carrier URL in
+  `system_config` points at your own proxy, add the CA of its certificate to
+  the system's CA bundle. The proxy has to speak TLS 1.2.
 
 ### Fixed
 
@@ -95,6 +101,11 @@ All notable changes to Reprise are recorded here. The format follows
   `e911_provider` names a module that does not exist, which includes the
   default. See "E911 through the Telnyx API v2" in
   [core/kazoo_numbers/doc/README.md](core/kazoo_numbers/doc/README.md).
+- Telnyx API v1 (`knm_telnyx`): a failed connection gives the carrier error
+  `no_response` instead of a crash. When an E911 address could not be assigned
+  or removed, any error from Telnyx was a crash, and is now reported too.
+- Bandwidth v2 (`knm_bandwidth2`): a failed connection while a number is
+  ordered gives a carrier error instead of a crash.
 
 ## [5.4.2] - 2026-12-18
 

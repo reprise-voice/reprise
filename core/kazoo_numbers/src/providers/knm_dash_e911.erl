@@ -14,6 +14,10 @@
 -export([save/1]).
 -export([delete/1]).
 
+-ifdef(TEST).
+-export([http_options/0]).
+-endif.
+
 -include("knm.hrl").
 
 -define(MOD_CONFIG_CAT, <<(?KNM_CONFIG_CAT)/binary, ".dash_e911">>).
@@ -301,14 +305,9 @@ emergency_provisioning_request(Verb, Props) ->
               ,{"User-Agent", ?KNM_USER_AGENT}
               ,{"Content-Type", "text/xml"}
               ],
-    HTTPOptions = [{'ssl', [{'verify', 'verify_none'}]}
-                  ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
-                  ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
-                  ,{'basic_auth', {?AUTH_USERNAME, ?AUTH_PASSWORD}}
-                  ],
     lager:debug("making ~s request to upstream ~s", [Verb, URL]),
     ?DEBUG("Request:~n~s ~s~n~s~n", ['post', URL, Body]),
-    case kz_http:post(kz_term:to_list(URL), Headers, Body, HTTPOptions) of
+    case kz_http:post(kz_term:to_list(URL), Headers, Body, http_options()) of
         {'ok', 401, _, _Response} ->
             ?DEBUG("Response:~n401~n~s~n", [_Response]),
             lager:debug("request error: 401 (unauthenticated)"),
@@ -343,6 +342,14 @@ emergency_provisioning_request(Verb, Props) ->
             lager:debug("request error: ~p", [_Reason]),
             {'error', 'unreachable'}
     end.
+
+-spec http_options() -> kz_term:proplist().
+http_options() ->
+    [{'ssl', kz_ssl:https_opts()}
+    ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
+    ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
+    ,{'basic_auth', {?AUTH_USERNAME, ?AUTH_PASSWORD}}
+    ].
 
 %%------------------------------------------------------------------------------
 %% @doc

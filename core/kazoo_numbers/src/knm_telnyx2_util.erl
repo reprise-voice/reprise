@@ -35,6 +35,8 @@
 -define(CARRIER, 'knm_telnyx2').
 
 -ifdef(TEST).
+-export([http_options/0]).
+
 -define(DEBUG_APPEND(_Format, _Args), 'ok').
 -else.
 %% The request headers carry the token, so they stay out of this.
@@ -254,12 +256,14 @@ http_headers(BodyJObj) ->
      | [{"Content-Type", "application/json"} || not kz_json:is_empty(BodyJObj)]
     ].
 
+-endif.
+
+-spec http_options() -> kz_term:proplist().
 http_options() ->
-    [{'ssl', [{'verify', 'verify_none'}]}
+    [{'ssl', kz_ssl:https_opts()}
     ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
     ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
     ].
--endif.
 
 %%% Internals
 

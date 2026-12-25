@@ -21,6 +21,8 @@
 -define(CARRIER, 'knm_telnyx').
 
 -ifdef(TEST).
+-export([http_options/0]).
+
 -define(DEBUG_WRITE(_Format, _Args), 'ok').
 -define(DEBUG_APPEND(_Format, _Args), 'ok').
 -else.
@@ -65,21 +67,30 @@ req(Method, Path) ->
 
 -ifdef(TEST).
 
+%% A test can answer for Telnyx itself by putting a fun in the process
+%% dictionary; otherwise the fixtures below do.
 -spec req(atom(), [nonempty_string()], kz_json:object()) -> kz_json:object().
-req('post', ["number_searches"], JObj) ->
+req(Method, Path, JObj) ->
+    case get('telnyx_http') of
+        'undefined' -> fixture(Method, Path, JObj);
+        Fun -> rep(Fun(Method, Path, JObj))
+    end.
+
+-spec fixture(atom(), [nonempty_string()], kz_json:object()) -> kz_json:object().
+fixture('post', ["number_searches"], JObj) ->
     case kz_json:get_integer_value([<<"search_type">>], JObj) of
         ?SEARCH_TYPE_NPA -> rep_fixture("telnyx_npa_search.json");
         ?SEARCH_TYPE_INTERNATIONAL -> rep_fixture("telnyx_international_search.json");
         ?SEARCH_TYPE_TOLEFREE -> rep_fixture("telnyx_tollfree_search.json")
     end;
-req('post', ["e911_addresses"], Body) ->
+fixture('post', ["e911_addresses"], Body) ->
     <<"301 MARINA BLVD">> = kz_json:get_value(<<"line_1">>, Body),
     rep_fixture("telnyx_create_e911.json");
-req('post', ["number_orders"], _) ->
+fixture('post', ["number_orders"], _) ->
     rep_fixture("telnyx_order.json");
-req('put', ["numbers", "%2B1"++_, "e911_settings"], _) ->
+fixture('put', ["numbers", "%2B1"++_, "e911_settings"], _) ->
     rep_fixture("telnyx_activate_e911.json");
-req('put', ["numbers", "%2B1"++_], Body) ->
+fixture('put', ["numbers", "%2B1"++_], Body) ->
     EnableCNAM = <<"enable_caller_id_name">>,
     case kz_json:is_true(EnableCNAM, Body) of
         'false' -> rep({'ok', 200, [], kz_json:encode(kz_json:from_list([{EnableCNAM, 'false'}]))});
@@ -89,7 +100,7 @@ req('put', ["numbers", "%2B1"++_], Body) ->
                 _ -> rep_fixture("telnyx_activate_cnam_outbound.json")
             end
     end;
-req('delete', ["e911_addresses", "421570676474774685"], _) ->
+fixture('delete', ["e911_addresses", "421570676474774685"], _) ->
     rep_fixture("telnyx_delete_e911.json").
 
 rep_fixture(Fixture) ->
@@ -127,12 +138,14 @@ http_headers(BodyJObj) ->
     | [{"Content-Type", "application/json"} || not kz_json:is_empty(BodyJObj)]
     ].
 
+-endif.
+
+-spec http_options() -> kz_term:proplist().
 http_options() ->
-    [{'ssl', [{'verify', 'verify_none'}]}
+    [{'ssl', kz_ssl:https_opts()}
     ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
     ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
     ].
--endif.
 
 %%% Internals
 
@@ -154,7 +167,9 @@ rep({'ok', Code, _Headers, _Response}) ->
     knm_errors:by_carrier(?CARRIER, Reason, 'undefined');
 rep({'error', R}=_E) ->
     lager:warning("request error: ~p", [_E]),
-    knm_errors:by_carrier(?CARRIER, kz_term:to_binary(R), 'undefined').
+    %% most reasons for a failed connection are tuples
+    Reason = kz_term:safe_cast(R, <<"no_response">>, fun kz_term:to_binary/1),
+    knm_errors:by_carrier(?CARRIER, Reason, 'undefined').
 
 -spec http_code(pos_integer()) -> atom().
 http_code(400) -> 'bad_request';

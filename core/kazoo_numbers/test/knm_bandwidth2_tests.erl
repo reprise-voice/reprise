@@ -26,6 +26,7 @@ api_test_() ->
              [find_numbers(Options)
              ,find_tollfree_numbers(Options)
              ,acquire_number()
+             ,no_connection()
              ]
      end
     }.
@@ -88,3 +89,44 @@ acquire_number() ->
      ,?_assertEqual(Num, knm_phone_number:number(Result))
      }
     ].
+
+%%------------------------------------------------------------------------------
+%% @doc A failed connection is reported as the carrier's error. Its reason is
+%% mostly a tuple, as it is here for a certificate that was refused.
+%% @end
+%%------------------------------------------------------------------------------
+no_connection() ->
+    Refused = {'error', {'failed_connect', {'tls_alert', {'unknown_ca', "Unknown CA"}}}},
+    Buy = fun() -> knm_bandwidth2:acquire_number(knm_phone_number:from_number(<<"+19734096113">>)) end,
+    Search = fun() -> knm_bandwidth2:find_numbers(<<"973">>, 1, [{'query_id', <<"QID">>}]) end,
+    CannotCheck = fun('post', "orders") -> {'ok', 200, [], knm_util:fixture("bandwidth2_buy_a_number.xml")};
+                     ('get', "orders/" ++ _) -> Refused
+                  end,
+    NoResponse = <<"Unable to acquire number: no_response">>,
+    [{"ordering a number"
+     ,?_assertThrow({'error', 'by_carrier', <<"+19734096113">>, {'knm_bandwidth2', NoResponse}}
+                   ,answered_by(fun(_, _) -> Refused end, Buy)
+                   )
+     }
+    ,{"checking on an order"
+     ,?_assertThrow({'error', 'by_carrier', <<"9734096113">>, {'knm_bandwidth2', NoResponse}}
+                   ,answered_by(CannotCheck, Buy)
+                   )
+     }
+    ,{"a reason that can be read is kept"
+     ,?_assertThrow({'error', 'by_carrier', _, {'knm_bandwidth2', <<"Unable to acquire number: timeout">>}}
+                   ,answered_by(fun(_, _) -> {'error', 'timeout'} end, Buy)
+                   )
+     }
+    ,{"searching for numbers"
+     ,?_assertEqual({'error', <<"no_response">>}
+                   ,answered_by(fun(_, _) -> Refused end, Search)
+                   )
+     }
+    ].
+
+answered_by(Bandwidth, Fun) ->
+    _ = put('bandwidth2_http', Bandwidth),
+    try Fun()
+    after erase('bandwidth2_http')
+    end.

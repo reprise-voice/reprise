@@ -56,8 +56,7 @@ delete(PN) ->
         'undefined' -> PN;
         _Else ->
             lager:debug("removing e911 information"),
-            {'ok', NewPN} = remove_number(PN),
-            knm_providers:deactivate_feature(NewPN, ?FEATURE_E911)
+            remove_e911(PN)
     end.
 
 %%%=============================================================================
@@ -98,8 +97,7 @@ maybe_update_e911(PN, 'false') ->
     case kz_term:is_empty(E911) of
         'true' ->
             lager:debug("information has been removed, updating upstream"),
-            {'ok', NewPN} = remove_number(PN),
-            knm_providers:deactivate_feature(NewPN, ?FEATURE_E911);
+            remove_e911(PN);
         'false' when NotChanged  ->
             PN;
         'false' ->
@@ -111,6 +109,15 @@ maybe_update_e911(PN, 'false') ->
                     lager:error("information update failed: ~p", [E]),
                     knm_errors:unspecified(E, PN)
             end
+    end.
+
+-spec remove_e911(knm_phone_number:pn_record()) -> knm_phone_number:pn_record().
+remove_e911(PN) ->
+    case remove_number(PN) of
+        {'ok', NewPN} -> knm_providers:deactivate_feature(NewPN, ?FEATURE_E911);
+        {'error', E} ->
+            lager:error("removing information failed: ~p", [E]),
+            knm_errors:unspecified(E, PN)
     end.
 
 -spec update_e911(knm_phone_number:pn_record(), kz_json:object()) ->
@@ -165,6 +172,8 @@ assign_address(PN, AddressId) ->
                     {'error', reason(Rep)}
             end
     catch
+        'throw':{'error', 'by_carrier', _, {_, Reason}} ->
+            {'error', kz_term:to_binary(Reason)};
         ?STACKTRACE(_T, E, ST)
         lager:error("~p ~p", [_T, E]),
         kz_log:log_stacktrace(ST),

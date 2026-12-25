@@ -20,6 +20,10 @@
 -export([should_lookup_cnam/0]).
 -export([check_numbers/1]).
 
+-ifdef(TEST).
+-export([http_options/0]).
+-endif.
+
 -include("knm.hrl").
 
 -define(KNM_BW_CONFIG_CAT, <<(?KNM_CONFIG_CAT)/binary, ".bandwidth">>).
@@ -252,13 +256,8 @@ make_numbers_request(Verb, Props) ->
               ,{"X-BWC-IN-Control-Processing-Type", "process"}
               ,{"Content-Type", "text/xml"}
               ],
-    HTTPOptions = [{'ssl', [{'verify', 'verify_none'}]}
-                  ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
-                  ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
-                  , {'body_format', 'string'}
-                  ],
     ?BW_DEBUG("Request:~n~s ~s~n~s~n", ['post', ?BW_NUMBER_URL, Body]),
-    case kz_http:post(?BW_NUMBER_URL, Headers, Body, HTTPOptions) of
+    case kz_http:post(?BW_NUMBER_URL, Headers, Body, http_options()) of
         {'ok', 401, _, _Response} ->
             ?BW_DEBUG("Response:~n401~n~s~n", [_Response]),
             lager:debug("bandwidth.com request error: 401 (unauthenticated)"),
@@ -299,6 +298,14 @@ make_numbers_request(Verb, Props) ->
             E
     end.
 -endif.
+
+-spec http_options() -> kz_term:proplist().
+http_options() ->
+    [{'ssl', kz_ssl:https_opts()}
+    ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
+    ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
+    ,{'body_format', 'string'}
+    ].
 
 %%------------------------------------------------------------------------------
 %% @doc Convert a number order response to json.
