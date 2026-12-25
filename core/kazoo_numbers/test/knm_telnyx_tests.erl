@@ -24,6 +24,7 @@ db_dependant() ->
     ,acquire_number()
     ,e911()
     ,cnam()
+    ,no_connection()
     ].
 
 api() ->
@@ -184,3 +185,69 @@ is_cnam_activated(PN) ->
 cnam_name(PN) ->
     Outbound = knm_phone_number:feature(PN, ?FEATURE_CNAM_OUTBOUND),
     kz_json:get_ne_binary_value(?CNAM_DISPLAY_NAME, Outbound).
+
+%%------------------------------------------------------------------------------
+%% @doc A failed connection, or a refused request, is reported as the carrier's
+%% error. The reason for a failed connection is mostly a tuple, as it is here
+%% for a certificate that was refused.
+%% @end
+%%------------------------------------------------------------------------------
+no_connection() ->
+    Refused = {'error', {'failed_connect', {'tls_alert', {'unknown_ca', "Unknown CA"}}}},
+    Down = fun(_, _, _) -> Refused end,
+    CannotAssign = fun('post', ["e911_addresses"], _) ->
+                           {'ok', 200, [], <<"{\"id\":\"1\",\"status\":\"success\"}">>};
+                      (_, _, _) -> Refused
+                   end,
+    Unauthenticated = fun(_, _, _) -> {'ok', 401, [], <<>>} end,
+
+    Address = kz_json:from_list([{?E911_STREET1, <<"301 Marina Blvd.">>}
+                                ,{?E911_CITY, <<"San Francisco">>}
+                                ,{?E911_STATE, <<"CA">>}
+                                ,{?E911_ZIP, <<"94123">>}
+                                ]),
+    New = number(kz_json:from_list([{?FEATURE_E911, Address}])),
+    {'ok', Registered} = attempt('undefined', fun knm_telnyx_e911:save/1, New),
+    Cleared = knm_phone_number:reset_doc(Registered, kz_json:new()),
+
+    [{Title, ?_assertEqual(Reason, reason(attempt(Telnyx, Fun, PN)))}
+     || {Title, Telnyx, Fun, PN, Reason} <-
+            [{"buying a number", Down, fun knm_telnyx:acquire_number/1, New
+             ,<<"fault by carrier: no_response">>
+             }
+            ,{"creating an E911 address", Down, fun knm_telnyx_e911:save/1, New
+             ,<<"no_response">>
+             }
+            ,{"assigning an E911 address", CannotAssign, fun knm_telnyx_e911:save/1, New
+             ,<<"no_response">>
+             }
+            ,{"removing an E911 address", Down, fun knm_telnyx_e911:save/1, Cleared
+             ,<<"no_response">>
+             }
+            ,{"deleting a number with E911", Down, fun knm_telnyx_e911:delete/1, Registered
+             ,<<"no_response">>
+             }
+            ,{"deleting a number with a wrong token", Unauthenticated, fun knm_telnyx_e911:delete/1, Registered
+             ,<<"unauthenticated">>
+             }
+            ]
+    ].
+
+number(Doc) ->
+    {'ok', PN} =
+        knm_phone_number:setters(knm_phone_number:from_number(?TEST_TELNYX_NUM)
+                                ,[{fun knm_phone_number:set_assigned_to/2, ?RESELLER_ACCOUNT_ID}
+                                 ,{fun knm_phone_number:set_module_name/2, <<"knm_telnyx">>}
+                                 ,{fun knm_phone_number:set_state/2, ?NUMBER_STATE_IN_SERVICE}
+                                 ,{fun knm_phone_number:reset_doc/2, Doc}
+                                 ]),
+    PN.
+
+attempt(Telnyx, Fun, PN) ->
+    _ = put('telnyx_http', Telnyx),
+    try knm_pipe:attempt(Fun, [PN])
+    after erase('telnyx_http')
+    end.
+
+reason({'error', Error}) -> knm_errors:message(Error);
+reason(Else) -> Else.

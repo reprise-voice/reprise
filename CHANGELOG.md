@@ -101,6 +101,9 @@ All notable changes to Reprise are recorded here. The format follows
   `e911_provider` names a module that does not exist, which includes the
   default. See "E911 through the Telnyx API v2" in
   [core/kazoo_numbers/doc/README.md](core/kazoo_numbers/doc/README.md).
+- Telnyx API v1 (`knm_telnyx`): a failed connection gives the carrier error
+  `no_response` instead of a crash. When an E911 address could not be assigned
+  or removed, any error from Telnyx was a crash, and is now reported too.
 
 ## [5.4.2] - 2026-12-18
 
