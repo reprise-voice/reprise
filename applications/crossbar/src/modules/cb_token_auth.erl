@@ -215,18 +215,14 @@ validate_auth_token(Context, <<AuthToken/binary>>) ->
     case crossbar_auth:validate_auth_token(AuthToken, props:filter_undefined(Options)) of
         {'ok', JObj} ->
             is_account_expired(Context, JObj);
-        {'error', Error} when Error =:= 'token_expired'
-                              orelse Error =:= <<"token expired">> ->
-            lager:info("provided auth token has expired"),
-            {'stop', crossbar_util:response_401(Context)};
         {'error', 'forbidden'} ->
             lager:info("provided auth token validation failed"),
             {'stop', crossbar_util:response('error', <<"forbidden">>, 403, Context)};
-        {'error', 'not_found'} ->
-            lager:info("provided auth token was not found"),
-            {'stop', crossbar_util:response_401(Context)};
-        {'error', R} ->
-            lager:debug("failed to authenticate token auth, ~p", [R]),
+        {'error', _R} ->
+            %% not a stop: a client that logs in, or loads a login page, may
+            %% still send its old token. Without another way to authenticate,
+            %% api_util answers 401
+            lager:info("provided auth token was not accepted: ~p", [_R]),
             {'false', Context}
     end.
 

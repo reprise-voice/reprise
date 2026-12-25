@@ -33,7 +33,9 @@ create(Claims) ->
 fetch(Bearer) ->
     case kz_datamgr:open_cache_doc(?KZ_AUTH_DB, Bearer) of
         {'ok', JObj} -> kz_json:get_ne_binary_value(<<"Token">>, JObj);
-        Else -> Else
+        {'error', _Error} ->
+            lager:info("unable to fetch bearer token: ~p", [_Error]),
+            'undefined'
     end.
 
 -spec save_token(binary()) ->

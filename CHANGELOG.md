@@ -124,6 +124,7 @@ All notable changes to Reprise are recorded here. The format follows
   to the system's CA bundle.
 - Teletype no longer logs the password of the mail relay. It was in the log for
   each email sent without `STARTTLS`.
+- `kazoo_auth` no longer logs a token it cannot parse.
 
 ### Fixed
 
@@ -145,6 +146,10 @@ All notable changes to Reprise are recorded here. The format follows
   or removed, any error from Telnyx was a crash, and is now reported too.
 - Bandwidth v2 (`knm_bandwidth2`): a failed connection while a number is
   ordered gives a carrier error instead of a crash.
+- Crossbar: a request with a malformed, expired or otherwise invalid auth
+  token is refused with a 401 without a crash in the log. Requests that need
+  no token, such as a login, still work when an old one is sent along.
+  `/v2/auth/tokeninfo` now answers 401 for such a token.
 
 ## [5.4.2] - 2026-12-18
 

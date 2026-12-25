@@ -238,10 +238,10 @@ validate_auth_token(Token) ->
           {'ok', kz_json:object()} | {'error', any()}.
 validate_auth_token(Token, Options) ->
     case kz_auth:validate_token(Token, Options) of
-        {'error', 'no_jwt_signed_token'} -> maybe_db_token(Token);
         {'ok', Claims} ->
             ProxyIPs = props:get_value(<<"proxy_ips">>, Options),
-            maybe_check_proxy(Claims, ProxyIPs)
+            maybe_check_proxy(Claims, ProxyIPs);
+        {'error', _}=Error -> Error
     end.
 
 maybe_check_proxy(Claims, 'undefined') ->
@@ -277,11 +277,6 @@ validate_proxy_ips(Claims, ProxyIPs, AllowedProxies) ->
           {'ok', kz_json:object()} | {'error', any()}.
 authorize_auth_token(Token) ->
     kz_auth:authorize_token(Token).
-
--spec maybe_db_token(map() | kz_term:ne_binary()) ->
-          {'ok', kz_json:object()} | {'error', any()}.
-maybe_db_token(AuthToken) ->
-    kz_datamgr:open_cache_doc(?KZ_TOKEN_DB, AuthToken).
 
 %%------------------------------------------------------------------------------
 %% @doc Update `pvt_signature_secret' for user

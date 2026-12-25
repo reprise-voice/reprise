@@ -153,8 +153,9 @@ get_identity_secret(#{auth_provider := #{name := <<"kazoo">>}
     case kz_datamgr:open_cache_doc(Db, Key) of
         {'ok', JObj} -> check_kazoo_secret(Token#{user_doc => JObj, user_map => kz_json:to_map(JObj)});
         {'error', 'not_found'} ->
+            %% the user, device or account was deleted
             lager:debug("kazoo identity secret not found for ~s/~s", [Db, Key]),
-            {'error', {500, 'invalid_identity_provider'}}
+            {'error', {401, 'invalid_identity'}}
     end;
 
 get_identity_secret(#{options := #{force_profile_update := 'true'}}=Token) ->
