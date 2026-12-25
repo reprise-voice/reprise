@@ -122,6 +122,16 @@ A user who may not sign in gets no email either, with the same response: the use
 
 A link works once, for as long as `reset_id_expiry_s` in `system_config/crossbar` says, an hour by default.
 
+The email's link leads to the `ui_url` of the request, and nobody has to log in to ask for one. So `ui_url` has to be one of the URLs in `password_reset_ui_urls` in `system_config/crossbar`, or lie under one. Any other gets a 400, and so does every request while the list is empty. Set it to the address of each UI that offers a reset, as a user's browser shows it:
+
+```shell
+curl -v -X PATCH \
+    -H "X-Auth-Token: {AUTH_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d '{"data":{"default":{"password_reset_ui_urls":["https://ui.example.com"]}}}' \
+    http://{SERVER}:8000/v2/system_configs/crossbar
+```
+
 #### Schema
 
 Send a reset-your-password email via user credentials

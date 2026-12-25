@@ -97,6 +97,13 @@ All notable changes to Reprise are recorded here. The format follows
   responses are the same as for an unknown username and an unknown `reset_id`.
   The same goes for a user of a disabled or expired account, and for a request
   that does not come through a proxy in `allowed_proxy_ips`.
+- The link in a password reset email leads only to a UI on the new list
+  `password_reset_ui_urls` in `system_config/crossbar`. It used to lead wherever
+  the request said, and nobody has to log in to make that request, so an
+  outsider could have a user sent a genuine email with a link to a site of their
+  own and sign in with what the click gave them. **Before you upgrade, know that
+  no reset is sent until the list is set.** See "Password Recovery" in
+  [applications/crossbar/doc/user_authentication.md](applications/crossbar/doc/user_authentication.md).
 - The link of a password reset works once. It used to give a new token each
   time it was used, for an hour.
 - `notifications` webhooks no longer send the link of a password reset, or the

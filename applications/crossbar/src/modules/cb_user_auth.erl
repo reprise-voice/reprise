@@ -33,12 +33,15 @@
 -define(USER_AUTH_TOKENS, kapps_config:get_integer(?CONFIG_CAT, <<"user_auth_tokens">>, 35)).
 -define(RESET_ID_EXPIRY, kapps_config:get_integer(?CONFIG_CAT, <<"reset_id_expiry_s">>, ?SECONDS_IN_HOUR)).
 
+-define(RESET_UI_URLS, kapps_config:get_ne_binaries(?CONFIG_CAT, <<"password_reset_ui_urls">>, [])).
+
 -define(SWITCH_USER, <<"impersonate_user">>).
 
 -ifdef(TEST).
 -export([original_auth/1
         ,maybe_load_user_doc_by_username/2
         ,maybe_load_user_doc_via_reset_id/1
+        ,check_ui_url/1
         ,reset_id/1
         ]).
 -endif.
@@ -320,7 +323,7 @@ validate_recovery(Context) ->
     case cb_context:req_verb(Context) of
         ?HTTP_PUT ->
             Schema = <<"user_auth_recovery">>,
-            OnSuccess = fun find_user_for_password_recovery/1,
+            OnSuccess = fun check_ui_url/1,
             cb_context:validate_request_data(Schema, Context, OnSuccess);
         ?HTTP_POST ->
             Schema = <<"user_auth_recovery_reset">>,
@@ -676,6 +679,37 @@ maybe_update_claims(Context, _AllowedProxies) ->
             NewClaims = kz_json:set_value(<<"should_check_originating_proxy">>, <<"true">>, Claims),
             cb_context:set_doc(Context, kz_json:set_value(<<"Claims">>, NewClaims, cb_context:doc(Context)));
         _ -> Context
+    end.
+
+%% Nobody has to log in to ask for a reset, and whoever asks says where the link
+%% in the email leads. The link signs the user in, so it only ever leads to a UI
+%% that the system knows.
+-spec check_ui_url(cb_context:context()) -> cb_context:context().
+check_ui_url(Context) ->
+    UIURL = kz_json:get_ne_binary_value(<<"ui_url">>, cb_context:req_data(Context)),
+    case lists:any(fun(Allowed) -> is_url_under(UIURL, Allowed) end, ?RESET_UI_URLS) of
+        'true' -> find_user_for_password_recovery(Context);
+        'false' ->
+            lager:error("no password reset is sent: ~s is not under a URL in password_reset_ui_urls of system_config/~s"
+                       ,[UIURL, ?CONFIG_CAT]
+                       ),
+            Msg = kz_json:from_list([{<<"message">>, <<"Password resets are not sent for this UI">>}
+                                    ,{<<"cause">>, UIURL}
+                                    ]),
+            cb_context:add_validation_error(<<"ui_url">>, <<"forbidden">>, Msg, Context)
+    end.
+
+%% The URL is compared as it is written and not parsed, because a browser may
+%% read an odd one in another way. What follows the allowed URL cannot be a part
+%% of the host name, as it could in `https://ui.example.com.attacker.net'.
+-spec is_url_under(kz_term:ne_binary(), kz_term:ne_binary()) -> boolean().
+is_url_under(URL, Allowed) ->
+    Base = kz_binary:strip_right(Allowed, $/),
+    Size = byte_size(Base),
+    case URL of
+        <<Base:Size/binary>> -> 'true';
+        <<Base:Size/binary, Next, _/binary>> -> lists:member(Next, "/?#");
+        _ -> 'false'
     end.
 
 -spec find_user_for_password_recovery(cb_context:context()) -> cb_context:context().

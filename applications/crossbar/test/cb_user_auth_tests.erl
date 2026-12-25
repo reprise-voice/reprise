@@ -76,6 +76,42 @@ reset_disabled_test_() ->
 
 disabled_user() -> user([{<<"enabled">>, 'false'}]).
 
+%% Anybody can ask for a reset and say where its link leads.
+reset_ui_url_test_() ->
+    Allowed = [<<"https://ui.example.com">>, <<"https://portal.example.com/admin/">>],
+    Leads = fun(UIURLs, URL) ->
+                    put('ui_urls', UIURLs),
+                    Context = cb_context:setters(cb_context:new()
+                                                ,[{fun cb_context:set_req_data/2, kz_json:from_list([{<<"ui_url">>, URL}])}
+                                                 ,{fun cb_context:set_resp_status/2, 'success'}
+                                                 ]
+                                                ),
+                    Checked = cb_user_auth:check_ui_url(Context),
+                    {cb_context:resp_status(Checked), cb_context:resp_error_code(Checked)}
+            end,
+    mocked([{"a link may lead to " ++ binary_to_list(URL), ?_assertMatch({'success', _}, Leads(Allowed, URL))}
+            || URL <- [<<"https://ui.example.com">>
+                      ,<<"https://ui.example.com/">>
+                      ,<<"https://ui.example.com/#/login">>
+                      ,<<"https://ui.example.com?lang=en">>
+                      ,<<"https://portal.example.com/admin">>
+                      ,<<"https://portal.example.com/admin/users">>
+                      ]
+           ]
+           ++ [{"but not to " ++ binary_to_list(URL), ?_assertEqual({'error', 400}, Leads(Allowed, URL))}
+               || URL <- [<<"https://attacker.net/">>
+                         ,<<"https://ui.example.com.attacker.net/">>
+                         ,<<"https://ui.example.com@attacker.net/">>
+                         ,<<"https://ui.example.com:pw@attacker.net/">>
+                         ,<<"https://ui.example.com\\@attacker.net/">>
+                         ,<<"https://attacker.net/https://ui.example.com">>
+                         ,<<"http://ui.example.com/">>
+                         ,<<"https://portal.example.com/">>
+                         ]
+              ]
+           ++ [{"nor anywhere while no UI is set", ?_assertEqual({'error', 400}, Leads([], <<"https://ui.example.com">>))}]
+          ).
+
 %% Nor must it be a way around the checks a login makes on the account and on
 %% where the request comes from.
 reset_account_test_() ->
@@ -209,6 +245,7 @@ mocked(Tests) ->
 mock() ->
     meck:new(['kz_datamgr', 'kazoo_modb', 'crossbar_auth', 'kapps_config'], ['passthrough']),
     meck:expect('kapps_config', 'get_integer', fun(_, _, Default) -> Default end),
+    meck:expect('kapps_config', 'get_ne_binaries', fun(_, <<"password_reset_ui_urls">>, []) -> get('ui_urls') end),
     meck:expect('crossbar_auth', 'external_auth_methods', fun() -> get('methods') end),
     meck:expect('crossbar_auth', 'log_failed_auth', fun(_, _, _, _) -> 'ok' end),
     meck:expect('crossbar_auth', 'log_failed_auth', fun(_, _, _, _, _) -> 'ok' end),
