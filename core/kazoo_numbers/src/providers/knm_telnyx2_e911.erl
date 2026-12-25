@@ -656,6 +656,9 @@ refused(PN, {Code, Reason}, Outcome) ->
 %% suite unasked could send help to the wrong door, so the user's own value
 %% stays. It only goes when nothing else differs: then it is what Telnyx objects
 %% to.
+%%
+%% The rest of the document, like who to notify, is not Telnyx's to judge. It is
+%% kept, as a request with the suggested address replaces the whole document.
 %% @end
 %%------------------------------------------------------------------------------
 -spec suggested_address(kz_json:object(), kz_json:object()) -> kz_json:object().
@@ -669,7 +672,8 @@ suggested_address(Address, Suggested) ->
                  [] -> props:delete(?E911_STREET2, Merged);
                  _Differ -> Merged
              end,
-    kz_json:from_list(props:filter_empty(Fields)).
+    Others = kz_json:delete_keys([Key || {Key, _Field} <- ?ADDRESS_FIELDS], Address),
+    kz_json:set_values(props:filter_empty(Fields), Others).
 
 -spec is_same_text(binary(), binary()) -> boolean().
 is_same_text(One, Other) ->

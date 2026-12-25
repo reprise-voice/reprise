@@ -711,6 +711,11 @@ e911_suggested() ->
     SameStreet = kz_json:set_value(?E911_STREET1, <<"301 Marina Blvd">>, marina()),
     {'error', OnlySuite} = save(in_service(e911_doc(kz_json:set_value(?E911_STREET2, <<"Suite 4">>, SameStreet)))),
 
+    Settings = [{?E911_NAME, <<"Front Desk">>}
+               ,{<<"notification_contact_emails">>, [<<"security@example.com">>]}
+               ],
+    {'error', WithSettings} = save(in_service(e911_doc(kz_json:set_values(Settings, Given)))),
+
     telnyx(#{create => errors(422, [[{<<"title">>, <<"Invalid address">>}]
                                    ,suggestion(<<"301 MARINA BLVD">>, <<"street_address">>)
                                    ,suggestion(<<"">>, <<"borough">>)
@@ -750,6 +755,9 @@ e911_suggested() ->
      }
     ,{"Verify the suite goes when it is all that can be wrong"
      ,?_assertEqual('undefined', kz_json:get_value(?E911_STREET2, suggested(OnlySuite)))
+     }
+    ,{"Verify the caller name and who to notify are kept"
+     ,?_assert(kz_json:are_equal(kz_json:set_values(Settings, Expected), suggested(WithSettings)))
      }
     ,{"Verify an address with another problem is refused, without the empty suggestions"
      ,?_assertEqual({400, <<"Telnyx refused the change to this number's E911 address:"
