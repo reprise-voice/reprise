@@ -86,10 +86,10 @@ For sending email templates you need to have a SMTP server. Use this these setti
 
 These settings are in `system_config/smtp_client`:
 
-* `tls`: Ask the server for TLS with `STARTTLS`. Possible values: `always`, `if_available`, `never`. Default `never`. With `if_available` email is sent without TLS when the server does not offer it.
+* `tls`: Ask the server for TLS with `STARTTLS`. Possible values: `always`, `if_available`, `never`. Default `never`. With `if_available` email is sent without TLS when the server does not offer it, or closes the connection while TLS is starting. Somebody who intercepts the connection can cause both, so use `always` or `use_ssl` to protect the email and the relay's password.
 * `use_ssl`: Start TLS as soon as the connection is open, usually on port 465. Default `false`.
-* `verify_certificate`: Check the server's certificate when TLS is used. Default `true`.
+* `verify_certificate`: Check the server's certificate when TLS is used. Default `true`. Only `false` turns the check off.
 
-The certificate has to come from a CA in the system's CA bundle and has to name the host or IP address in `relay`. This is also the case when `no_mx_lookups` is `false`: the certificate has to name `relay`, not the mail server that the MX record points to. The server has to support TLS 1.2.
+The certificate has to come from a CA in the system's CA bundle and has to name the host or IP address in `relay`. This is also the case when `no_mx_lookups` is `false`: the certificate has to name `relay`, not the mail server that the MX record points to. The server has to support TLS 1.2 or 1.3.
 
 When the check fails the email is not sent, and that includes `tls` set to `if_available`. The log has the reason, for example `Unknown CA` or `hostname_check_failed`. For a server with a private CA, add the CA to the system's CA bundle and restart the node. If that is not possible, set `verify_certificate` to `false`. Anybody who can intercept the connection can then read the email and the relay's password.

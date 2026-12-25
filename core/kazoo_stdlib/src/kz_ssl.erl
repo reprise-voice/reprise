@@ -22,7 +22,7 @@ ssl_opts() ->
 -spec ssl_opts([ssl:tls_option()]) -> [ssl:tls_option()].
 ssl_opts(Options) ->
     props:insert_values(
-      [{'versions', ['tlsv1.2']}
+      [{'versions', ['tlsv1.3', 'tlsv1.2']}
       ,{'verify', 'verify_peer'}
       ,{'cacerts', public_key:cacerts_get()} % recommended since OTP-25
       ]

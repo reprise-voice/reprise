@@ -11,10 +11,7 @@
 
 certificate_test_() ->
     {'setup'
-    ,fun() ->
-             {'ok', _} = application:ensure_all_started('gen_smtp'),
-             kz_tls_test_util:setup()
-     end
+    ,fun setup/0
     ,fun kz_tls_test_util:cleanup/1
     ,fun(Certificates) ->
              [{lists:flatten(io_lib:format("~s to ~s", [Mode, Relay]))
@@ -46,6 +43,125 @@ mode_tests(Mode, Relay, Valid, #{'unknown_ca' := UnknownCA, 'wrong_host' := Wron
 
 no_tls_test() ->
     ?assertEqual([], teletype_util:smtp_tls_options("localhost", 'never', 'false', 'true')).
+
+%% The certificate names `localhost', and the relay may be written `localhost.'.
+relay_name_test_() ->
+    {'setup'
+    ,fun setup/0
+    ,fun kz_tls_test_util:cleanup/1
+    ,fun(#{'valid' := Valid, 'wrong_host' := WrongHost}) ->
+             [{atom_to_list(Mode)
+              ,[?_assertMatch({'sent', _}, send(Mode, "localhost.", Valid, 'true'))
+               ,?_assertEqual({'not_sent', []}, send(Mode, "localhost.", WrongHost, 'true'))
+               ]
+              }
+              || Mode <- ['use_ssl', 'always']
+             ]
+     end
+    }.
+
+tls_version_test_() ->
+    {'setup'
+    ,fun setup/0
+    ,fun kz_tls_test_util:cleanup/1
+    ,fun(#{'valid' := Valid, 'unknown_ca' := UnknownCA}) ->
+             [{lists:flatten(io_lib:format("~s with ~s", [Mode, Version]))
+              ,[?_assertMatch({'sent', _}, send(Mode, "localhost", [{'versions', [Version]} | Valid], 'true'))
+               ,?_assertEqual({'not_sent', []}, send(Mode, "localhost", [{'versions', [Version]} | UnknownCA], 'true'))
+               ]
+              }
+              || Mode <- ['use_ssl', 'always'],
+                 Version <- ['tlsv1.2', 'tlsv1.3']
+             ]
+     end
+    }.
+
+%% With the settings as they are read from `system_config/smtp_client'.
+settings_test_() ->
+    {'setup'
+    ,fun() ->
+             meck:new(['kapps_config', 'kz_cache'], ['passthrough']),
+             meck:expect('kz_cache', 'store_local', fun(_, {'receipt', _}, _, _) -> 'ok' end),
+             setup()
+     end
+    ,fun(Certificates) ->
+             meck:unload(),
+             kz_tls_test_util:cleanup(Certificates)
+     end
+    ,fun(#{'valid' := Valid, 'unknown_ca' := UnknownCA}) ->
+             [{"the certificate is checked unless the setting is false"
+              ,[?_assertEqual({Setting, Verify}, {Setting, verify(Setting)})
+                || {Setting, Verify} <- [{'undefined', 'verify_peer'}
+                                        ,{'true', 'verify_peer'}
+                                        ,{<<"yes">>, 'verify_peer'}
+                                        ,{<<"True">>, 'verify_peer'}
+                                        ,{1, 'verify_peer'}
+                                        ,{'false', 'verify_none'}
+                                        ,{<<"false">>, 'verify_none'}
+                                        ]
+               ]
+              }
+             ,{"an email is sent"
+              ,?_assertEqual('ok', send_email(Valid))
+              }
+             ,{"the error names the reason a certificate is refused for"
+              ,fun() ->
+                       {'error', Reason} = send_email(UnknownCA),
+                       ?assertNotEqual('nomatch', binary:match(Reason, <<"Unknown CA">>))
+               end
+              }
+             ,{"without a CA bundle the error says so"
+              ,fun() ->
+                       public_key:cacerts_clear(),
+                       application:set_env('public_key', 'cacerts_path', "/does/not/exist"),
+                       Result = send_email(Valid),
+                       application:unset_env('public_key', 'cacerts_path'),
+                       ?assertEqual({'error', 'no_ca_bundle'}, Result)
+               end
+              }
+             ]
+     end
+    }.
+
+%% `gen_smtp' traces its options, which have the password in them.
+trace_test() ->
+    Options = [{'relay', "localhost"}
+              ,{'password', "secret"}
+              ,{'sockopts', [{'cacerts', []}]}
+              ,{'port', 25}
+              ],
+    ?assertEqual([827, [{'relay', "localhost"}, {'port', 25}]], teletype_util:trace_args([827, Options])),
+    ?assertEqual([405, "localhost", <<"220 relay">>, [], {'error', 'closed'}]
+                ,teletype_util:trace_args([405, "localhost", <<"220 relay">>, [], {'error', 'closed'}])
+                ).
+
+setup() ->
+    {'ok', _} = application:ensure_all_started('gen_smtp'),
+    kz_tls_test_util:setup().
+
+settings(Settings) ->
+    Get = fun(Key, Default) -> props:get_value(Key, Settings, Default) end,
+    meck:expect('kapps_config', 'get', fun(_, Key, Default) -> Get(Key, Default) end),
+    [meck:expect('kapps_config', Function, fun(_, Key, Default) -> Get(Key, Default) end)
+     || Function <- ['get_string', 'get_binary', 'get_integer', 'get_pos_integer', 'get_is_true']
+    ],
+    meck:expect('kapps_config', 'get_ne_binary', fun(_, Key) -> Get(Key, 'undefined') end).
+
+verify(Setting) ->
+    settings(props:filter_undefined([{<<"use_ssl">>, 'true'}, {<<"verify_certificate">>, Setting}])),
+    props:get_value('verify', props:get_value('sockopts', teletype_util:smtp_options())).
+
+send_email(Certificate) ->
+    {Pid, Port} = start_relay('true', Certificate),
+    settings([{<<"use_ssl">>, 'true'}, {<<"port">>, Port}]),
+    Emails = [{<<"to">>, [<<"to@example.com">>]}, {<<"from">>, [<<"from@example.com">>]}],
+    %% the result is that of the entry in the account's SMTP log
+    _ = put('account_id', <<"account_id">>),
+    Result = teletype_util:send_email(Emails, <<"test">>, [{<<"text/plain">>, <<"test">>}]),
+    unlink(Pid),
+    exit(Pid, 'kill'),
+    _ = seen(Pid),
+    Result.
 
 %% Whether the email was sent, and what the relay got to see.
 send(Mode, Relay, Certificate, VerifyCert) ->
