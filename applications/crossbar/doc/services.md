@@ -338,6 +338,10 @@ curl -v -X GET \
 
 ## Fetch
 
+The plans the account's reseller offers, each with its `id`, `name`, `description` and `category`.
+
+With `details=true` in the query string, the account's reseller and a superduper admin get each plan whole, prices included. Anybody else gets the same rows with the plan's `entitlements` added, and cannot filter the list or pick fields.
+
 > GET /v2/accounts/{ACCOUNT_ID}/services/available
 
 ```shell

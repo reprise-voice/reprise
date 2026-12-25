@@ -24,6 +24,12 @@
         ,delete/2
         ]).
 
+-ifdef(TEST).
+-export([available_options/1
+        ,summarize_available_view_results/2
+        ]).
+-endif.
+
 -include("crossbar.hrl").
 
 -define(CB_LIST, <<"services/plans">>).
@@ -225,10 +231,9 @@ validate(Context, ?AVAILABLE) ->
             'true' -> ['include_docs']
         end,
     Options = [{'databases', [kzs_util:format_account_db(ResellerId)]}
-              ,{'mapper', fun normalize_available_view_results/2}
               | IncludeDocs
               ],
-    crossbar_view:load(Context, ?CB_LIST, Options);
+    crossbar_view:load(Context, ?CB_LIST, available_options(is_allowed(Context)) ++ Options);
 validate(Context, ?SUMMARY) ->
     %% NOTE: summarize this accounts billing details based on the assigned service plans
     cb_context:setters(Context
@@ -681,6 +686,32 @@ pipe_services(Context, Routines, RespFunction) ->
                       ,[{fun cb_context:set_resp_data/2, RespFunction(Services)}
                        ,{fun cb_context:set_resp_status/2, 'success'}
                        ]).
+
+%%------------------------------------------------------------------------------
+%% @doc Only who may change an account's plans reads the plans whole, with
+%% what the reseller charges. Anybody else gets a row for each. A filter, a
+%% list of fields or a chunked response would go around the mapper or tell
+%% what a plan has in it, so those are off for them.
+%% @end
+%%------------------------------------------------------------------------------
+-spec available_options({'ok', kz_term:ne_binary()} | 'false') -> crossbar_view:options().
+available_options({'ok', _ResellerId}) ->
+    [{'mapper', fun normalize_available_view_results/2}];
+available_options('false') ->
+    [{'mapper', fun summarize_available_view_results/2}
+    ,{'no_filter', 'true'}
+    ,{'no_fields', 'true'}
+    ,{'unchunkable', 'true'}
+    ].
+
+-spec summarize_available_view_results(kz_json:object(), kz_json:objects()) ->
+          kz_json:objects().
+summarize_available_view_results(JObj, Acc) ->
+    Row = kz_json:get_json_value(<<"value">>, JObj),
+    case kzd_service_plan:entitlements(kz_json:get_json_value(<<"doc">>, JObj, kz_json:new()), 'undefined') of
+        'undefined' -> [Row|Acc];
+        Entitlements -> [kz_json:set_value(<<"entitlements">>, Entitlements, Row)|Acc]
+    end.
 
 %%------------------------------------------------------------------------------
 %% @doc Normalizes the results of a view.

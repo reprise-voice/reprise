@@ -109,3 +109,9 @@ A user in an account can enroll in a capability as well. The only change is the 
 Account overlays are entitlement docs for a sub-account, stored in the reseller's account DB, and take precedence over an account's entitlements configured in the account's DB.
 
 The account's entitlements are merged into the overlay entitlements (with the overlay taking priority), and entitlement computation continues as normal.
+
+## Service plans
+
+A service plan can list capabilities under `entitlements`. When any of an account's plans has that object, the enrollments those plans enable replace the ones in the account's own `entitlements` document and in an account overlay. The capabilities in an overlay still count, and the computation continues as normal. See `kz_services_entitlements`.
+
+The account's reseller can make an exception for one account with `entitlements` in the overrides of the account's services document.
