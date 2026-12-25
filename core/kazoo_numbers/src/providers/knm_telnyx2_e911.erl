@@ -65,6 +65,15 @@
        ,kapps_config:get_integer(?MOD_CONFIG_CAT, <<"emergency_poll_attempts">>, 5)
        ).
 
+%% The address, as Kazoo and as Telnyx name its fields.
+-define(ADDRESS_FIELDS, [{?E911_STREET1, <<"street_address">>}
+                        ,{?E911_STREET2, <<"extended_address">>}
+                        ,{?E911_CITY, <<"locality">>}
+                        ,{?E911_STATE, <<"administrative_area">>}
+                        ,{?E911_ZIP, <<"postal_code">>}
+                        ,{?E911_COUNTRY, <<"country_code">>}
+                        ]).
+
 -type failure() :: knm_telnyx2_util:failure().
 
 %% What came of asking Telnyx to arm a number:
@@ -252,12 +261,12 @@ replace_address(PN, Number, _E911, AddressId, {'refused', Failure}) ->
 %% @doc Telnyx changed nothing, so the number holds what it held before. That is
 %% no working address if an earlier change failed after the save that made it.
 -spec not_replaced(knm_phone_number:pn_record(), kz_json:object(), failure()) -> no_return().
-not_replaced(PN, Number, {Code, Reason}=Failure) ->
+not_replaced(PN, Number, Failure) ->
     case emergency_status(Number) of
         <<"provisioning-failed">> ->
             Outcome = restore_address(PN, id(Number)),
-            refused(PN, {Code, <<Reason/binary, ". ", Outcome/binary>>});
-        _Status -> refused(PN, Failure)
+            refused(PN, Failure, <<". ", Outcome/binary>>);
+        _Status -> refused(PN, Failure, <<>>)
     end.
 
 -spec create_address(kz_json:object()) -> {'ok', kz_term:ne_binary()} | {'error', failure()}.
@@ -615,14 +624,56 @@ set_carrier_data(PN, CarrierData) ->
 %%% Errors
 %%%=============================================================================
 
-%% @doc Telnyx turned the request down: tell the user why if they can do
-%% something about it.
 -spec refused(knm_phone_number:pn_record(), failure()) -> no_return().
-refused(PN, {Code, Reason}) when Code =:= 'bad_request';
+refused(PN, Failure) -> refused(PN, Failure, <<>>).
+
+%% @doc Telnyx turned the request down: tell the user why if they can do
+%% something about it, and what became of the number.
+-spec refused(knm_phone_number:pn_record(), failure(), binary()) -> no_return().
+refused(PN, {'suggestion', Suggested}, Outcome) ->
+    Address = kz_json:get_json_value(?FEATURE_E911, knm_phone_number:doc(PN), kz_json:new()),
+    lager:info("telnyx suggests another spelling of the e911 address of ~s", [knm_phone_number:number(PN)]),
+    Message = <<"Telnyx does not take this address as it is written, but knows a similar one", Outcome/binary>>,
+    knm_errors:multiple_choice(PN
+                              ,kz_json:from_list([{<<"cause">>, Address}
+                                                 ,{<<"details">>, [suggested_address(Address, Suggested)]}
+                                                 ,{<<"message">>, Message}
+                                                 ])
+                              );
+refused(PN, {Code, Reason}, Outcome) when Code =:= 'bad_request';
                                  Code =:= 'unprocessable_entity' ->
     lager:error("telnyx refused the e911 change to ~s: ~s", [knm_phone_number:number(PN), Reason]),
-    knm_errors:invalid_e911(PN, <<"Telnyx refused the change to this number's E911 address: ", Reason/binary>>);
-refused(PN, Failure) -> failed(PN, Failure).
+    knm_errors:invalid_e911(PN, <<"Telnyx refused the change to this number's E911 address: "
+                                 ,Reason/binary, Outcome/binary
+                                >>);
+refused(PN, {Code, Reason}, Outcome) ->
+    failed(PN, {Code, <<Reason/binary, Outcome/binary>>}).
+
+%%------------------------------------------------------------------------------
+%% @doc The address Telnyx suggests, in the fields of Kazoo's e911 document.
+%%
+%% Telnyx leaves a field empty when it has nothing to say about it. Dropping a
+%% suite unasked could send help to the wrong door, so the user's own value
+%% stays. It only goes when nothing else differs: then it is what Telnyx objects
+%% to.
+%% @end
+%%------------------------------------------------------------------------------
+-spec suggested_address(kz_json:object(), kz_json:object()) -> kz_json:object().
+suggested_address(Address, Suggested) ->
+    WithCountry = kz_json:insert_value(?E911_COUNTRY, ?DEFAULT_COUNTRY_CODE, Address),
+    Given = [{Key, trimmed(Key, WithCountry)} || {Key, _Field} <- ?ADDRESS_FIELDS],
+    Merged = [{Key, kz_json:get_ne_binary_value(Field, Suggested, props:get_value(Key, Given))}
+              || {Key, Field} <- ?ADDRESS_FIELDS
+             ],
+    Fields = case [Key || {Key, Value} <- Merged, not is_same_text(Value, props:get_value(Key, Given))] of
+                 [] -> props:delete(?E911_STREET2, Merged);
+                 _Differ -> Merged
+             end,
+    kz_json:from_list(props:filter_empty(Fields)).
+
+-spec is_same_text(binary(), binary()) -> boolean().
+is_same_text(One, Other) ->
+    kz_term:to_upper_binary(One) =:= kz_term:to_upper_binary(Other).
 
 -spec failed(knm_phone_number:pn_record(), failure()) -> no_return().
 failed(PN, {_Code, Reason}) ->

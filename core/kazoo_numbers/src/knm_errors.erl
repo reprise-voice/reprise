@@ -125,6 +125,9 @@ invalid(PN, Reason) ->
 invalid_e911(PN, Reason) ->
     throw({'error', 'invalid_e911', PN, Reason}).
 
+%% @doc The E911 address was not registered, but the provider knows others that
+%% may be meant: `cause' is the address it was given, `details' the ones to choose
+%% from.
 -spec multiple_choice(knm_phone_number:pn_record(), kz_json:object()) -> no_return().
 multiple_choice(PN, Update) ->
     throw({'error', 'multiple_choice', PN, Update}).
@@ -202,6 +205,12 @@ to_json(Reason='invalid_e911', Num, Message) ->
     kz_json:set_value([<<"address">>, <<"invalid">>]
                      ,Invalid
                      ,build_error(400, Reason, Message, Num)
+                     );
+to_json(Reason='multiple_choice', Num, Choices) ->
+    %% `multiple_choice.e911' is where the API documents the addresses
+    kz_json:set_value([<<"multiple_choice">>, <<"e911">>]
+                     ,Choices
+                     ,build_error(400, Reason, kz_json:get_ne_binary_value(?MESSAGE, Choices, Reason), Num)
                      );
 to_json('by_carrier', Num, {_Carrier, Cause}) ->
     lager:error("carrier ~s fault: ~p", [_Carrier, Cause]),

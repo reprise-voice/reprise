@@ -1584,6 +1584,8 @@ curl -v -X POST \
 
 **Multiple choice**
 
+The provider did not take the address as given, but knows one or more like it. Nothing was saved. Send the request again with one of the addresses in `details`; there may be only one.
+
 ```json
 {
     "data": {
