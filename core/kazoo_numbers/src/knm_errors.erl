@@ -1,5 +1,5 @@
 %%%-----------------------------------------------------------------------------
-%%% @copyright (C) 2010-2025, 2600Hz
+%%% @copyright (C) 2010-2026, 2600Hz
 %%% @doc
 %%% @author Peter Defebvre
 %%% This Source Code Form is subject to the terms of the Mozilla Public
@@ -19,6 +19,7 @@
         ,carrier_not_specified/1
         ,billing_issue/2
         ,invalid/2
+        ,invalid_e911/2
         ,multiple_choice/2
         ,assign_failure/2
         ,database_error/2
@@ -119,6 +120,11 @@ billing_issue(AccountId, Reason) ->
 invalid(PN, Reason) ->
     throw({'error', 'invalid', PN, Reason}).
 
+%% @doc The E911 address was not registered, for a reason the requestor can act on.
+-spec invalid_e911(knm_phone_number:pn_record(), kz_term:ne_binary()) -> no_return().
+invalid_e911(PN, Reason) ->
+    throw({'error', 'invalid_e911', PN, Reason}).
+
 -spec multiple_choice(knm_phone_number:pn_record(), kz_json:object()) -> no_return().
 multiple_choice(PN, Update) ->
     throw({'error', 'multiple_choice', PN, Update}).
@@ -190,6 +196,13 @@ to_json('assign_failure', _, Cause) ->
 to_json(Reason='invalid', _, Cause) ->
     Message = <<"invalid">>,
     build_error(400, Reason, Message, Cause);
+to_json(Reason='invalid_e911', Num, Message) ->
+    %% `address.invalid' is where the API documents a refused address
+    Invalid = kz_json:from_list([{?CAUSE, Num}, {?MESSAGE, Message}]),
+    kz_json:set_value([<<"address">>, <<"invalid">>]
+                     ,Invalid
+                     ,build_error(400, Reason, Message, Num)
+                     );
 to_json('by_carrier', Num, {_Carrier, Cause}) ->
     lager:error("carrier ~s fault: ~p", [_Carrier, Cause]),
     Error = kz_term:safe_cast(Cause, <<"unknown">>, fun kz_term:to_binary/1),

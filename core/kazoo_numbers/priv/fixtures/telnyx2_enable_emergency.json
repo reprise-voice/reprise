@@ -1,11 +1,27 @@
 {
     "data": {
-        "emergency_address_id": "1293384261075731501",
-        "emergency_enabled": true,
-        "emergency_status": "active",
+        "call_forwarding": {
+            "call_forwarding_enabled": true,
+            "forwarding_type": null,
+            "forwards_to": null
+        },
+        "caller_id_name_enabled": false,
+        "cnam_listing": {
+            "cnam_listing_details": null,
+            "cnam_listing_enabled": false
+        },
+        "connection_id": "346789098765567",
+        "customer_reference": null,
+        "emergency": {
+            "emergency_address_id": "1293384261075731501",
+            "emergency_enabled": true,
+            "emergency_status": "active"
+        },
         "id": "1293384261075731499",
         "phone_number": "+14355550107",
-        "record_type": "phone_number",
-        "status": "active"
+        "record_type": "voice_settings",
+        "tech_prefix_enabled": false,
+        "translated_number": "",
+        "usage_payment_method": "pay-per-minute"
     }
 }

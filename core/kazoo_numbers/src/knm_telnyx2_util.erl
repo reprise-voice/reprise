@@ -1,5 +1,5 @@
 %%%-----------------------------------------------------------------------------
-%%% @copyright (C) 2014-2025, 2600Hz
+%%% @copyright (C) 2014-2026, 2600Hz
 %%% (C) 2026, Vonix LLC
 %%% @doc Shared HTTP plumbing for the Telnyx API v2 carrier modules.
 %%%
@@ -12,13 +12,23 @@
 -module(knm_telnyx2_util).
 
 -export([did/1]).
--export([number_id/1]).
--export([req/2, req/3, req/4]).
+-export([find_number/1
+        ,number_id/1
+        ]).
+-export([req/2, req/3, req/4
+        ,try_req/2, try_req/3, try_req/4
+        ]).
+-export([text/2]).
 -export([query_string/1]).
 -export([maybe_add_connection/1]).
 -export([maybe_add_messaging_profile/1]).
 
+-export_type([failure/0]).
+
 -include("knm.hrl").
+
+%% What went wrong, as an atom to branch on, and in words for the user.
+-type failure() :: {atom(), kz_term:ne_binary()}.
 
 -define(MOD_CONFIG_CAT, <<(?KNM_CONFIG_CAT)/binary, ".telnyx2">>).
 
@@ -27,6 +37,7 @@
 -ifdef(TEST).
 -define(DEBUG_APPEND(_Format, _Args), 'ok').
 -else.
+%% The request headers carry the token, so they stay out of this.
 -define(DEBUG, kapps_config:get_is_true(?MOD_CONFIG_CAT, <<"debug">>, 'false')).
 -define(DEBUG_FILE, "/tmp/telnyx2.json").
 -define(DEBUG_APPEND(Format, Args),
@@ -65,30 +76,55 @@ did(PN) ->
      ).
 
 %%------------------------------------------------------------------------------
+%% @doc Fetch Telnyx's record of a number.
+%%
+%% `filter[phone_number]' matches part of a number, and Telnyx documents that
+%% anything but digits in it returns nothing. So send digits only, and take the
+%% record that is this number rather than the first one that contains it.
+%% @end
+%%------------------------------------------------------------------------------
+-spec find_number(knm_phone_number:pn_record()) ->
+          {'ok', kz_json:object()} |
+          {'error', 'not_found' | failure()}.
+find_number(PN) ->
+    Num = knm_phone_number:number(PN),
+    Query = [{<<"filter">>, [{<<"phone_number">>, digits(Num)}]}],
+    case try_req('get', ["phone_numbers"], Query, kz_json:new()) of
+        {'error', _}=Error -> Error;
+        {'ok', Rep} ->
+            Records = kz_json:get_list_value(<<"data">>, Rep, []),
+            case [Record || Record <- Records, is_record_of(Record, Num)] of
+                [Record|_] -> {'ok', Record};
+                [] ->
+                    lager:debug("no telnyx phone number record for ~s", [Num]),
+                    {'error', 'not_found'}
+            end
+    end.
+
+-spec digits(kz_term:ne_binary()) -> binary().
+digits(Num) ->
+    << <<C>> || <<C>> <= Num, C >= $0, C =< $9>>.
+
+-spec is_record_of(kz_json:object(), kz_term:ne_binary()) -> boolean().
+is_record_of(Record, Num) ->
+    Num =:= text(<<"phone_number">>, Record)
+        andalso 'undefined' =/= text(<<"id">>, Record).
+
+%%------------------------------------------------------------------------------
 %% @doc Resolve a number to the opaque id Telnyx uses to address it.
 %%
 %% Unlike v1, the v2 per-number endpoints (`/phone_numbers/{id}/voice',
 %% `/phone_numbers/{id}/actions/enable_emergency', …) will not accept an E.164
 %% number in place of the id, so every write against a number costs an extra
-%% lookup through the collection endpoint's `filter[phone_number]'.
+%% lookup through the collection endpoint.
 %% @end
 %%------------------------------------------------------------------------------
 -spec number_id(knm_phone_number:pn_record()) -> kz_term:ne_binary().
 number_id(PN) ->
-    Num = knm_phone_number:number(PN),
-    Query = [{<<"filter">>, [{<<"phone_number">>, Num}]}],
-    Rep = req('get', ["phone_numbers"], Query, kz_json:new()),
-    case kz_json:get_list_value(<<"data">>, Rep, []) of
-        [Data|_] ->
-            case kz_json:get_ne_binary_value(<<"id">>, Data) of
-                'undefined' ->
-                    lager:debug("telnyx record for ~s carries no id: ~s", [Num, kz_json:encode(Data)]),
-                    knm_errors:by_carrier(?CARRIER, <<"number_not_found">>, Num);
-                Id -> Id
-            end;
-        [] ->
-            lager:debug("no telnyx phone number record for ~s", [Num]),
-            knm_errors:by_carrier(?CARRIER, <<"number_not_found">>, Num)
+    case find_number(PN) of
+        {'ok', Record} -> text(<<"id">>, Record);
+        {'error', 'not_found'} -> knm_errors:by_carrier(?CARRIER, <<"number_not_found">>, PN);
+        {'error', {_Code, Reason}} -> knm_errors:by_carrier(?CARRIER, Reason, PN)
     end.
 
 %%------------------------------------------------------------------------------
@@ -103,10 +139,41 @@ req(Method, Path) ->
 req(Method, Path, JObj) ->
     req(Method, Path, [], JObj).
 
+%% @doc Same as {@link try_req/4}, but throws the failure as the carrier's.
+-spec req(atom(), [nonempty_string()], kz_term:proplist(), kz_json:object()) -> kz_json:object().
+req(Method, Path, Query, JObj) ->
+    case try_req(Method, Path, Query, JObj) of
+        {'ok', Rep} -> Rep;
+        {'error', {_Code, Reason}} -> knm_errors:by_carrier(?CARRIER, Reason, 'undefined')
+    end.
+
+-spec try_req(atom(), [nonempty_string()]) -> {'ok', kz_json:object()} | {'error', failure()}.
+try_req(Method, Path) ->
+    try_req(Method, Path, [], kz_json:new()).
+
+-spec try_req(atom(), [nonempty_string()], kz_json:object()) ->
+          {'ok', kz_json:object()} | {'error', failure()}.
+try_req(Method, Path, JObj) ->
+    try_req(Method, Path, [], JObj).
+
+-spec try_req(atom(), [nonempty_string()], kz_term:proplist(), kz_json:object()) ->
+          {'ok', kz_json:object()} | {'error', failure()}.
+try_req(Method, Path, Query, JObj) ->
+    rep(http(Method, Path, Query, JObj)).
+
 -ifdef(TEST).
 
--spec req(atom(), [nonempty_string()], kz_term:proplist(), kz_json:object()) -> kz_json:object().
-req('get', ["available_phone_numbers"], Query, _) ->
+%% A test can answer for Telnyx itself by putting a fun in the process
+%% dictionary; otherwise the fixtures below do.
+-spec http(atom(), [nonempty_string()], kz_term:proplist(), kz_json:object()) -> kz_http:ret().
+http(Method, Path, Query, JObj) ->
+    case get('telnyx2_http') of
+        'undefined' -> fixture(Method, Path, Query, JObj);
+        Fun -> Fun(Method, Path, Query, JObj)
+    end.
+
+-spec fixture(atom(), [nonempty_string()], kz_term:proplist(), kz_json:object()) -> kz_http:ret().
+fixture('get', ["available_phone_numbers"], Query, _) ->
     Filter = props:get_value(<<"filter">>, Query),
     %% every search must bound its result set and say what it is looking for
     'true' = is_integer(props:get_value(<<"limit">>, Filter)),
@@ -118,17 +185,17 @@ req('get', ["available_phone_numbers"], Query, _) ->
         {<<"local">>, _} -> rep_fixture("telnyx2_npa_search.json");
         {'undefined', <<"GB">>} -> rep_fixture("telnyx2_international_search.json")
     end;
-req('get', ["phone_numbers"], Query, _) ->
+fixture('get', ["phone_numbers"], Query, _) ->
     Filter = props:get_value(<<"filter">>, Query),
-    ?TEST_TELNYX2_NUM = props:get_value(<<"phone_number">>, Filter),
+    <<"14355550107">> = props:get_value(<<"phone_number">>, Filter),
     rep_fixture("telnyx2_list_phone_numbers.json");
-req('get', ["number_orders", "12ade33a-21c0-473b-b055-b3c836e1c292"], [], _) ->
+fixture('get', ["number_orders", "12ade33a-21c0-473b-b055-b3c836e1c292"], [], _) ->
     rep_fixture("telnyx2_check_order.json");
-req('post', ["number_orders"], [], Body) ->
+fixture('post', ["number_orders"], [], Body) ->
     [PhoneNumber] = kz_json:get_list_value(<<"phone_numbers">>, Body),
     ?TEST_TELNYX2_NUM = kz_json:get_ne_binary_value(<<"phone_number">>, PhoneNumber),
     rep_fixture("telnyx2_order.json");
-req('patch', ["phone_numbers", "1293384261075731499", "voice"], [], Body) ->
+fixture('patch', ["phone_numbers", "1293384261075731499", "voice"], [], Body) ->
     case kz_json:get_ne_binary_value([<<"cnam_listing">>, <<"cnam_listing_details">>], Body) of
         'undefined' ->
             %% inbound-only toggles must not disturb the outbound listing
@@ -142,33 +209,10 @@ req('patch', ["phone_numbers", "1293384261075731499", "voice"], [], Body) ->
             'true' = kz_json:is_true([<<"cnam_listing">>, <<"cnam_listing_enabled">>], Body)
     end,
     %% echo the settings back the way Telnyx does, so the round trip is tested
-    rep({'ok', 200, [], kz_json:encode(kz_json:from_list([{<<"data">>, Body}]))});
-req('post', ["addresses"], [], Body) ->
-    %% v2 requires a name and a country on any emergency-capable address
-    'true' = is_binary(kz_json:get_ne_binary_value(<<"business_name">>, Body)),
-    <<"US">> = kz_json:get_value(<<"country_code">>, Body),
-    case kz_json:get_ne_binary_value(<<"street_address">>, Body) of
-        <<"301 MARINA BLVD">> ->
-            <<"SAN FRANCISCO">> = kz_json:get_value(<<"locality">>, Body),
-            <<"CA">> = kz_json:get_value(<<"administrative_area">>, Body),
-            rep_fixture("telnyx2_create_address.json");
-        <<"1 MARKET ST">> ->
-            rep_fixture("telnyx2_create_address2.json")
-    end;
-req('post', ["phone_numbers", "1293384261075731499", "actions", "enable_emergency"], [], Body) ->
-    %% emergency_address_id is required even when disabling
-    'true' = is_binary(kz_json:get_ne_binary_value(<<"emergency_address_id">>, Body)),
-    case kz_json:is_true(<<"emergency_enabled">>, Body) of
-        'true' -> rep_fixture("telnyx2_enable_emergency.json");
-        'false' -> rep_fixture("telnyx2_disable_emergency.json")
-    end;
-req('delete', ["addresses", AddressId], [], _)
-  when AddressId =:= "1293384261075731501";
-       AddressId =:= "1293384261075731502" ->
-    rep_fixture("telnyx2_delete_address.json").
+    {'ok', 200, [], kz_json:encode(kz_json:from_list([{<<"data">>, Body}]))}.
 
 rep_fixture(Fixture) ->
-    rep({'ok', 200, [], list_to_binary(knm_util:fixture(Fixture))}).
+    {'ok', 200, [], list_to_binary(knm_util:fixture(Fixture))}.
 
 is_cnam_char(C) when $0 =< C, C =< $9 -> 'true';
 is_cnam_char(C) when $A =< C, C =< $Z -> 'true';
@@ -177,26 +221,26 @@ is_cnam_char(C) -> $\s =:= C.
 
 -else.
 
--spec req(atom(), [nonempty_string()], kz_term:proplist(), kz_json:object()) -> kz_json:object().
-req('get'=_Method, Path, Query, EmptyJObj) ->
+-spec http(atom(), [nonempty_string()], kz_term:proplist(), kz_json:object()) -> kz_http:ret().
+http('get'=_Method, Path, Query, EmptyJObj) ->
     Url = url(Path, Query),
     Headers = http_headers(EmptyJObj),
-    ?DEBUG_APPEND("Request:~n~s ~s~n~p~n", [_Method, Url, Headers]),
-    rep(kz_http:get(Url, Headers, http_options()));
-req('delete'=_Method, Path, Query, EmptyJObj) ->
+    ?DEBUG_APPEND("Request:~n~s ~s~n", [_Method, Url]),
+    kz_http:get(Url, Headers, http_options());
+http('delete'=_Method, Path, Query, EmptyJObj) ->
     Url = url(Path, Query),
     Headers = http_headers(EmptyJObj),
-    ?DEBUG_APPEND("Request:~n~s ~s~n~p~n", [_Method, Url, Headers]),
-    rep(kz_http:delete(Url, Headers, <<>>, http_options()));
-req(Method, Path, Query, JObj)
+    ?DEBUG_APPEND("Request:~n~s ~s~n", [_Method, Url]),
+    kz_http:delete(Url, Headers, <<>>, http_options());
+http(Method, Path, Query, JObj)
   when Method =:= 'post';
        Method =:= 'put';
        Method =:= 'patch' ->
     Url = url(Path, Query),
     Headers = http_headers(JObj),
     Body = kz_json:encode(JObj),
-    ?DEBUG_APPEND("Request:~n~s ~s~n~p~n~s~n", [Method, Url, Headers, Body]),
-    rep(kz_http:req(Method, Url, Headers, Body, http_options())).
+    ?DEBUG_APPEND("Request:~n~s ~s~n~s~n", [Method, Url, Body]),
+    kz_http:req(Method, Url, Headers, Body, http_options()).
 
 -spec url([nonempty_string()], kz_term:proplist()) -> nonempty_string().
 url(Path, []) -> ?URL(Path);
@@ -219,6 +263,15 @@ http_options() ->
 
 %%% Internals
 
+%% @doc A string out of a Telnyx reply. Telnyx sends `null' for what is not set,
+%% which `kz_json:get_ne_binary_value/2' would return as the string "null".
+-spec text(kz_json:get_key(), kz_json:object()) -> kz_term:api_ne_binary().
+text(Key, JObj) ->
+    case kz_json:get_value(Key, JObj) of
+        ?NE_BINARY=Text -> Text;
+        _ -> 'undefined'
+    end.
+
 %%------------------------------------------------------------------------------
 %% @doc Render Telnyx's bracketed filter syntax.
 %%
@@ -231,22 +284,22 @@ http_options() ->
 query_string(Query) ->
     kz_http_util:props_to_querystring(Query, #{'return' => 'binary'}).
 
--spec rep(kz_http:ret()) -> kz_json:object().
+-spec rep(kz_http:ret()) -> {'ok', kz_json:object()} | {'error', failure()}.
 rep({'ok', Code, _Headers, <<"{",_/binary>>=Response})
   when Code =:= 200;
        Code =:= 201;
        Code =:= 202 ->
     ?DEBUG_APPEND("Response:~n~p~n~p~n~s~n", [Code, _Headers, Response]),
-    maybe_filter_rates(kz_json:decode(Response));
-rep({'ok', Code, _Headers, _Response}) ->
-    ?DEBUG_APPEND("Response:~n~p~n~p~n~s~n", [Code, _Headers, _Response]),
+    {'ok', maybe_filter_rates(kz_json:decode(Response))};
+rep({'ok', Code, _Headers, Response}) ->
+    ?DEBUG_APPEND("Response:~n~p~n~p~n~s~n", [Code, _Headers, Response]),
     Reason = http_code(Code),
     lager:warning("request error: ~p (~s)", [Code, Reason]),
-    lager:debug("response: ~s", [_Response]),
-    knm_errors:by_carrier(?CARRIER, Reason, 'undefined');
+    lager:debug("response: ~s", [Response]),
+    {'error', {Reason, explain(Reason, Response)}};
 rep({'error', R}=_E) ->
     lager:warning("request error: ~p", [_E]),
-    knm_errors:by_carrier(?CARRIER, kz_term:to_binary(R), 'undefined').
+    {'error', {'no_response', kz_term:safe_cast(R, <<"no_response">>, fun kz_term:to_binary/1)}}.
 
 -spec http_code(pos_integer()) -> atom().
 http_code(400) -> 'bad_request';
@@ -254,8 +307,37 @@ http_code(401) -> 'unauthenticated';
 http_code(403) -> 'unauthorized';
 http_code(404) -> 'not_found';
 http_code(422) -> 'unprocessable_entity';
+http_code(429) -> 'too_many_requests';
 http_code(Code) when Code >= 500 -> 'server_error';
 http_code(_Code) -> 'empty_response'.
+
+%%------------------------------------------------------------------------------
+%% @doc Say why Telnyx refused a request, in its own words when it gave any.
+%%
+%% v2 reports problems as a list of `{code, title, detail, source}' objects,
+%% where `source.pointer' names the field at fault.
+%% @end
+%%------------------------------------------------------------------------------
+-spec explain(atom(), binary()) -> kz_term:ne_binary().
+explain(Reason, <<"{",_/binary>>=Response) ->
+    Errors = kz_json:get_list_value(<<"errors">>, kz_json:decode(Response), []),
+    case [Text || Error <- Errors, Text <- [explain_error(Error)], Text =/= <<>>] of
+        [] -> kz_term:to_binary(Reason);
+        Texts -> kz_binary:join(Texts, <<"; ">>)
+    end;
+explain(Reason, _Response) -> kz_term:to_binary(Reason).
+
+-spec explain_error(kz_json:object()) -> binary().
+explain_error(Error) ->
+    Texts = [text(Key, Error)
+             || Key <- [<<"detail">>, <<"description">>, <<"title">>]
+            ],
+    Text = hd([T || T <- Texts, T =/= 'undefined'] ++ [<<>>]),
+    case text([<<"source">>, <<"pointer">>], Error) of
+        <<"/", Field/binary>> when Field =/= <<>>, Text =/= <<>> ->
+            <<Text/binary, " (", Field/binary, ")">>;
+        _ -> Text
+    end.
 
 %%------------------------------------------------------------------------------
 %% @doc Drop search results that are not priced the way the system expects.

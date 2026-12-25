@@ -451,10 +451,18 @@ requested_modules(PhoneNumber) ->
     RequestedFeatures = [Key || Key <- ?FEATURES_ROOT_KEYS,
                                 'undefined' =/= kz_json:get_value(Key, PNDoc)
                         ],
-    ExistingFeatures = knm_phone_number:features_list(PhoneNumber),
+    ExistingFeatures = knm_phone_number:features_list(PhoneNumber)
+        ++ pending_features(PhoneNumber),
     %% ?FEATURE_LOCAL is never user-writable thus must not be included.
     Features = (RequestedFeatures ++ ExistingFeatures) -- [?FEATURE_LOCAL],
     provider_modules(Features, AccountId).
+
+%% @doc Features a carrier accepted but has not confirmed. They are not active,
+%% but their provider has to run for them to be confirmed, or withdrawn.
+-spec pending_features(knm_phone_number:pn_record()) -> kz_term:ne_binaries().
+pending_features(PhoneNumber) ->
+    CarrierData = knm_phone_number:carrier_data(PhoneNumber),
+    kz_json:get_keys(kz_json:get_json_value(?PENDING_FEATURES, CarrierData, kz_json:new())).
 
 -spec allowed_modules(knm_phone_number:pn_record()) -> kz_term:ne_binaries().
 allowed_modules(PhoneNumber) ->
@@ -579,7 +587,7 @@ exec(PN, _Action, [], StartTime) ->
 exec(PN, Action, [Provider|Providers], StartTime) ->
     case kz_module:ensure_loaded(Provider) of
         'false' ->
-            ?LOG_DEV("provider ~s is unknown, skipping", [Provider]),
+            log_unknown_provider(Provider, PN),
             exec(PN, Action, Providers, StartTime);
         Module ->
             ?LOG_DEV("attempting ~s:~s/1", [Module, Action]),
@@ -588,6 +596,18 @@ exec(PN, Action, [Provider|Providers], StartTime) ->
             ?LOG_DEV("finished ~s:~s/1 in ~pms", [Module, Action, kz_time:elapsed_ms(MStartTime)]),
             exec(UpdatedPN, Action, Providers, StartTime)
     end.
+
+%% @doc Some features need no provider and are named after themselves. A missing
+%% `knm_' module is a setting that names something this system does not have, and
+%% the feature is saved on the number without anything provisioning it.
+-spec log_unknown_provider(kz_term:ne_binary(), knm_phone_number:pn_record()) -> 'ok'.
+log_unknown_provider(<<"knm_", _/binary>>=Provider, PN) ->
+    ?LOG_ERROR("provider ~s does not exist on this system, its feature is not provisioned for ~s"
+              ,[Provider, knm_phone_number:number(PN)]
+              );
+log_unknown_provider(_Provider, _PN) ->
+    ?LOG_DEV("provider ~s is unknown, skipping", [_Provider]),
+    'ok'.
 
 %%------------------------------------------------------------------------------
 %% @doc

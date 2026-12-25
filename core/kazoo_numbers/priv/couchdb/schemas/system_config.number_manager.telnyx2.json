@@ -17,6 +17,16 @@
             "description": "country code used for E911 addresses when the address does not carry one",
             "type": "string"
         },
+        "emergency_poll_attempts": {
+            "default": 5,
+            "description": "how many times to check whether an E911 address has become active before saving the number without the e911 feature",
+            "type": "integer"
+        },
+        "emergency_poll_interval_ms": {
+            "default": 2000,
+            "description": "time to wait between checks of an E911 address that is being activated in milliseconds",
+            "type": "integer"
+        },
         "enable_provisioning": {
             "default": true,
             "description": "number_manager.telnyx2 enable provisioning",

@@ -69,6 +69,9 @@ All notable changes to Reprise are recorded here. The format follows
   that took either from a webhook has to get it another way.
 - Crossbar no longer logs the values it adds to response metadata, which
   included the account's API key.
+- The `knm_telnyx2` debug file, `/tmp/telnyx2.json`, no longer holds the
+  request headers, which carry the API token. Delete the file from nodes that
+  ran with `debug` on in `number_manager.telnyx2`.
 - Impersonating a user with a token that itself came from impersonating one
   keeps `original_account_id` and `original_owner_id` as they were, so they
   always name the user who logged in. They used to name the user in between.
@@ -84,6 +87,14 @@ All notable changes to Reprise are recorded here. The format follows
   revision of the queue document, so a browser that had cached one answer kept
   showing it until somebody edited the queue. The same goes for a queue's tiers
   and the names of the agents in them.
+- `kazoo_numbers`: E911 through the Telnyx API v2 (`knm_telnyx2_e911`) works
+  as Telnyx documents it. A successful registration used to be reported as a
+  failure. A number now has the `e911` feature only once Telnyx reports the
+  address active, a refused address answers 400 with Telnyx's reason, and a
+  change that fails puts the previous address back. An error is logged when
+  `e911_provider` names a module that does not exist, which includes the
+  default. See "E911 through the Telnyx API v2" in
+  [core/kazoo_numbers/doc/README.md](core/kazoo_numbers/doc/README.md).
 
 ## [5.4.2] - 2026-12-18
 
