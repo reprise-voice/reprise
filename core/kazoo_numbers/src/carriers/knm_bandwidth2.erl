@@ -28,6 +28,10 @@
 
 -elvis([{elvis_style, no_debug_call, disable}]).
 
+-ifdef(TEST).
+-export([http_options/0]).
+-endif.
+
 -include("knm.hrl").
 
 -define(KNM_BW2_CONFIG_CAT, <<(?KNM_CONFIG_CAT)/binary, ".bandwidth2">>).
@@ -316,17 +320,24 @@ url(RelativePath) ->
 search(_Num, Params) ->
     api_get(url(["availableNumbers?" | Params])).
 
--ifndef(TEST).
 -spec auth() -> {'basic_auth', {kz_term:ne_binary(), kz_term:ne_binary()}}.
 auth() ->
     {'basic_auth', {?BW2_API_USERNAME, ?BW2_API_PASSWORD}}.
 
+-spec http_options() -> kz_term:proplist().
+http_options() ->
+    [auth()
+    ,{'ssl', kz_ssl:https_opts()}
+    ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
+    ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
+    ,{'body_format', 'string'}
+    ].
+
+-ifndef(TEST).
 -spec api_get(nonempty_string()) -> api_res().
 api_get(Url) ->
-    HTTPOptions = [auth()
-                  ],
-    ?DEBUG_WRITE("Request:~n~s ~s~n~p~n", ['get', Url, HTTPOptions]),
-    Response = kz_http:get(Url, [], HTTPOptions),
+    ?DEBUG_WRITE("Request:~n~s ~s~n", ['get', Url]),
+    Response = kz_http:get(Url, [], [auth()]),
     handle_response(Response).
 
 -spec api_post(nonempty_string(), binary()) -> api_res().
@@ -337,14 +348,8 @@ api_post(Url, Body) ->
               ,{"X-BWC-IN-Control-Processing-Type", "process"}
               ,{"Content-Type", "application/xml"}
               ],
-    HTTPOptions = [auth()
-                  ,{'ssl', [{'verify', 'verify_none'}]}
-                  ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
-                  ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
-                  ,{'body_format', 'string'}
-                  ],
-    ?DEBUG_WRITE("Request:~n~s ~s~n~p~n~p~n~p~p~n", ['post', Url, Headers, HTTPOptions, Body, UnicodeBody]),
-    Response = kz_http:post(Url, Headers, UnicodeBody, HTTPOptions),
+    ?DEBUG_WRITE("Request:~n~s ~s~n~p~n~p~p~n", ['post', Url, Headers, Body, UnicodeBody]),
+    Response = kz_http:post(Url, Headers, UnicodeBody, http_options()),
     handle_response(Response).
 -else.
 -spec api_get(nonempty_string()) -> api_res().

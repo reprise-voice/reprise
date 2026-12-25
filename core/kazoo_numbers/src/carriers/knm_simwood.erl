@@ -25,6 +25,10 @@
 -export([should_lookup_cnam/0]).
 -export([check_numbers/1]).
 
+-ifdef(TEST).
+-export([http_options/0]).
+-endif.
+
 -include("knm.hrl").
 
 -define(KNM_SW_CONFIG_CAT, <<(?KNM_CONFIG_CAT)/binary, ".simwood">>).
@@ -148,12 +152,7 @@ to_simwood(PN) ->
           {'error', 'not_available'}.
 query_simwood(URL, Verb) ->
     lager:debug("querying Simwood. Verb: ~p. URL: ~p.", [Verb, URL]),
-    HTTPOptions = [{'ssl', [{'verify', 'verify_none'}]}
-                  ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
-                  ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
-                  ,{'basic_auth', {?SW_AUTH_USERNAME, ?SW_AUTH_PASSWORD}}
-                  ],
-    case kz_http:req(Verb, kz_term:to_binary(URL), [], [], HTTPOptions) of
+    case kz_http:req(Verb, kz_term:to_binary(URL), [], [], http_options()) of
         {'ok', _Resp, _RespHeaders, Body} ->
             lager:debug("simwood response ~p: ~p", [_Resp, Body]),
             {'ok', Body};
@@ -161,6 +160,14 @@ query_simwood(URL, Verb) ->
             lager:debug("simwood response: ~p", [_R]),
             {'error', 'not_available'}
     end.
+
+-spec http_options() -> kz_term:proplist().
+http_options() ->
+    [{'ssl', kz_ssl:https_opts()}
+    ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
+    ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
+    ,{'basic_auth', {?SW_AUTH_USERNAME, ?SW_AUTH_PASSWORD}}
+    ].
 
 %%------------------------------------------------------------------------------
 %% @doc Simwood number query supports only 1|10|100 search amount

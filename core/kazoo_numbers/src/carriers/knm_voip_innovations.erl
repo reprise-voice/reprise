@@ -20,6 +20,10 @@
 -export([should_lookup_cnam/0]).
 -export([check_numbers/1]).
 
+-ifdef(TEST).
+-export([http_options/0]).
+-endif.
+
 -include("knm.hrl").
 
 -define(KNM_VI_CONFIG_CAT, <<(?KNM_CONFIG_CAT)/binary, ".voip_innovations">>).
@@ -267,14 +271,9 @@ soap_request(Action, Props) ->
               ,{"User-Agent", ?KNM_USER_AGENT}
               ,{"Content-Type", "text/xml;charset=UTF-8"}
               ],
-    HTTPOptions = [{'ssl', [{'verify', 'verify_none'}, {versions, ['tlsv1.2']}]}
-                  ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
-                  ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
-                  ,{'body_format', 'string'}
-                  ],
     ?DEBUG_WRITE("Request:~n~s ~s~n~p~n~s~n", ['post', Url, Headers, Body]),
     UnicodeBody = unicode:characters_to_binary(Body),
-    Resp = kz_http:post(Url, Headers, UnicodeBody, HTTPOptions),
+    Resp = kz_http:post(Url, Headers, UnicodeBody, http_options()),
     handle_response(Resp).
 -else.
 soap_request(Action, Props) ->
@@ -294,6 +293,14 @@ get_response_fixture("assignDID", _) ->
 get_response_fixture("releaseDID", _) ->
     knm_util:fixture("voip_innovations_release_response.xml").
 -endif.
+
+-spec http_options() -> kz_term:proplist().
+http_options() ->
+    [{'ssl', kz_ssl:https_opts()}
+    ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
+    ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
+    ,{'body_format', 'string'}
+    ].
 
 -spec soap_envelope(nonempty_string(), any()) -> iolist().
 soap_envelope(Action, Props) ->

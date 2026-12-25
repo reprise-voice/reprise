@@ -79,6 +79,12 @@ All notable changes to Reprise are recorded here. The format follows
   user or the account has been disabled or deleted since the token was issued.
   For an impersonated user the same goes for the user who logged in. Where
   `renew` was on, a token renewed in time used to keep working after that.
+- Requests to number carriers check the server's certificate and its host name.
+  Bandwidth, Simwood, Telnyx, VoIP Innovations, Voxbone and Dash E911 accepted
+  any certificate, so somebody who intercepted the connection could read the
+  carrier credentials and the E911 addresses of customers. If a carrier URL in
+  `system_config` points at your own proxy, add the CA of its certificate to
+  the system's CA bundle. The proxy has to speak TLS 1.2.
 
 ### Fixed
 

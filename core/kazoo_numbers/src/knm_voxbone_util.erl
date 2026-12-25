@@ -19,6 +19,10 @@
         ]
        ).
 
+-ifdef(TEST).
+-export([default_http_options/0]).
+-endif.
+
 -include("knm_voxbone.hrl").
 
 %%------------------------------------------------------------------------------
@@ -35,11 +39,9 @@ api_uri() ->
 %% Generate the API url based on the currently configured environment.
 %% @end
 %%------------------------------------------------------------------------------
--ifndef(TEST).
 -spec auth() -> {'basic_auth', {kz_term:ne_binary(), kz_term:ne_binary()}}.
 auth() ->
     {'basic_auth', {?VOXBONE_API_USERNAME, ?VOXBONE_API_PASSWORD}}.
--endif.
 
 %%------------------------------------------------------------------------------
 %% @doc
@@ -70,15 +72,14 @@ default_headers() ->
 %% Generate default HTTP options for the underlying HTTP client
 %% @end
 %%------------------------------------------------------------------------------
--ifndef(TEST).
+-spec default_http_options() -> kz_term:proplist().
 default_http_options() ->
     [auth()
-    ,{'ssl', [{'verify', 'verify_none'}]}
+    ,{'ssl', kz_ssl:https_opts()}
     ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
     ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
     ,{'body_format', 'string'}
     ].
--endif.
 
 %%------------------------------------------------------------------------------
 %% @doc
