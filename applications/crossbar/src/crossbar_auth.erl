@@ -20,6 +20,7 @@
         ,available_scopes/1
         ,scopes/2
         ,validate_refresh_token/1, refresh_token/1
+        ,validate_token_exchange/2, exchange_token/1
 
         ,get_auth_account_info/1
         ,is_account_locked/2
@@ -101,7 +102,7 @@ default_auth_config(ExternalMethods) ->
                ],
     kz_json:from_list(Builtin ++ External).
 
--spec create_auth_token(cb_context:context(), atom()) ->
+-spec create_auth_token(cb_context:context(), atom() | kz_term:ne_binary()) ->
           cb_context:context().
 create_auth_token(Context, AuthModule) ->
     create_auth_token(Context, AuthModule, []).
@@ -109,7 +110,7 @@ create_auth_token(Context, AuthModule) ->
 -type token_option() :: {'expiration_timestamp', pos_integer()}. % unix seconds
 -type token_options() :: [token_option()].
 
--spec create_auth_token(cb_context:context(), atom(), token_options()) ->
+-spec create_auth_token(cb_context:context(), atom() | kz_term:ne_binary(), token_options()) ->
           cb_context:context().
 create_auth_token(Context, AuthModule, TokenOptions) ->
     JObj = cb_context:doc(Context),
@@ -663,6 +664,39 @@ refresh_token(Context) ->
               ,{fun cb_context:set_resp_data/2, kz_json:new()}
               ],
     cb_context:setters(Context, Setters).
+
+%%------------------------------------------------------------------------------
+%% @doc Exchanging a token for a new one is a renewal by another path: the
+%% token is in the request's data and not in its header, and nobody has checked
+%% it yet. So it is validated here, and then has to pass what a renewal asks.
+%% @end
+%%------------------------------------------------------------------------------
+-spec validate_token_exchange(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
+validate_token_exchange(Context, Token) ->
+    case kz_auth:validate_token(Token) of
+        {'ok', Claims} -> validate_exchange_proxy(Context, Claims);
+        {'error', _R} ->
+            lager:info("refusing to exchange an invalid token: ~p", [_R]),
+            cb_context:add_system_error('invalid_credentials', Context)
+    end.
+
+-spec validate_exchange_proxy(cb_context:context(), kz_json:object()) -> cb_context:context().
+validate_exchange_proxy(Context, Claims) ->
+    case maybe_check_proxy(Claims, cb_context:proxy_ips(Context)) of
+        {'ok', _} ->
+            Setters = [{fun cb_context:set_auth_doc/2, Claims}
+                      ,{fun cb_context:set_auth_account_id/2, kz_json:get_ne_binary_value(<<"account_id">>, Claims)}
+                      ],
+            validate_refresh_token(cb_context:setters(Context, Setters));
+        {'error', 'forbidden'} ->
+            cb_context:add_system_error('forbidden', Context)
+    end.
+
+%% the new token keeps the method of the old one: the restrictions, the expiry
+%% and the renew setting of a token all go by its method
+-spec exchange_token(cb_context:context()) -> cb_context:context().
+exchange_token(Context) ->
+    create_auth_token(Context, auth_method(Context)).
 
 -spec get_auth_account_info(cb_context:context()) -> list().
 get_auth_account_info(Context) ->

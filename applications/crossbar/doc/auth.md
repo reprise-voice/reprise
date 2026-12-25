@@ -354,15 +354,27 @@ If this is the first time that the user is authenticating using this SSO provide
 }
 ```
 
-## Validate and Authorize a Foreign SSO Token/App
+## Exchange a Token for a New One
 
 > PUT /v2/auth/authorize
 
+The token goes in the request's data, and the request needs no other login. The new token keeps the claims of the old one, its `method` included.
+
+The rules are those of the `refresh_token` action above. `renew` has to be `true` for the token's method under `auth_modules`, and the user and the account must not have been disabled or deleted since the token was issued.
+
 ```shell
 curl -v -X PUT \
-    -H "X-Auth-Token: {AUTH_TOKEN}" \
+    -d '{ "data": { "token": "{AN_AUTH_TOKEN}" } }' \
     http://{SERVER}:8000/v2/auth/authorize
 ```
+
+Error | Reason
+----- | ------
+`400` | The request has no `token`
+`401` | The token is not valid, or its user or account is disabled or deleted
+`403` | The token may only be used through one of the user's or account's `allowed_proxy_ips`
+`405` | `renew` is not on for the token's method
+`412` | The token names no method
 
 ## Get Token Information (Query String version)
 
