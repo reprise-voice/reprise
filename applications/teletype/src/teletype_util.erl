@@ -55,6 +55,10 @@
         ,get_template_account_id/2
         ]).
 
+-ifdef(TEST).
+-export([smtp_tls_options/4]).
+-endif.
+
 -include("teletype.hrl").
 
 -define(TEMPLATE_RENDERING_ORDER, [{?TEXT_PLAIN, 3}
@@ -317,10 +321,9 @@ smtp_options() ->
     Port = kapps_config:get_integer(<<"smtp_client">>, <<"port">>, 25),
     Retries = kapps_config:get_integer(<<"smtp_client">>, <<"retries">>, 1),
     NoMxLookups = kapps_config:get_is_true(<<"smtp_client">>, <<"no_mx_lookups">>, 'true'),
-    TLS = kapps_config:get_ne_binary(<<"smtp_client">>, <<"tls">>),
+    TLS = smtp_tls_option(kapps_config:get_ne_binary(<<"smtp_client">>, <<"tls">>)),
     SSL = kapps_config:get_is_true(<<"smtp_client">>, <<"use_ssl">>, 'false'),
-
-    SSLSockOpts = ssl_sock_opts(SSL),
+    VerifyCert = kapps_config:get_is_true(<<"smtp_client">>, <<"verify_certificate">>, 'true'),
 
     lager:debug("relaying via ~s", [Relay]),
 
@@ -332,17 +335,38 @@ smtp_options() ->
       ,{'auth', smtp_auth_option(Auth)}
       ,{'retries', Retries}
       ,{'no_mx_lookups', NoMxLookups}
-      ,{'tls', smtp_tls_option(TLS)}
+      ,{'tls', TLS}
       ,{'trace_fun', fun(Format, Args) -> lager:info(Format, Args) end}
-      | SSLSockOpts
+      | smtp_tls_options(Relay, TLS, SSL, VerifyCert)
       ]).
 
-ssl_sock_opts('false') ->
-    [{'tls_options', [{'verify', 'verify_none'}]}];
-ssl_sock_opts('true') ->
-    [{'sockopts', [{'verify', 'verify_none'}]}
+%% `use_ssl' starts TLS on connecting, `tls' asks for it with STARTTLS. Without
+%% either there are no options to give, and `gen_smtp' would log them.
+-spec smtp_tls_options(string(), atom(), boolean(), boolean()) -> kz_term:proplist().
+smtp_tls_options(Relay, _TLS, 'true', VerifyCert) ->
+    [{'sockopts', smtp_cert_options(Relay, VerifyCert)}
     ,{'ssl', 'true'}
-    ].
+    ];
+smtp_tls_options(_Relay, 'never', 'false', _VerifyCert) -> [];
+smtp_tls_options(Relay, _TLS, 'false', VerifyCert) ->
+    [{'tls_options', smtp_cert_options(Relay, VerifyCert)}].
+
+-spec smtp_cert_options(string(), boolean()) -> [ssl:tls_client_option()].
+smtp_cert_options(_Relay, 'false') ->
+    [{'verify', 'verify_none'}];
+smtp_cert_options(Relay, 'true') ->
+    %% `gen_smtp' sets a depth of 0, which refuses any certificate that is
+    %% issued through an intermediate CA. 10 is the default in `ssl'.
+    kz_ssl:https_opts([{'depth', 10} | smtp_host_options(Relay)]).
+
+%% STARTTLS upgrades a socket that is already connected, so `ssl' has to be told
+%% which name to expect. It checks an IP address against the socket's peer.
+-spec smtp_host_options(string()) -> [ssl:tls_client_option()].
+smtp_host_options(Relay) ->
+    case inet:parse_address(Relay) of
+        {'ok', _IP} -> [];
+        {'error', _} -> [{'server_name_indication', Relay}]
+    end.
 
 -spec smtp_auth_option(kz_term:ne_binary()) -> atom().
 smtp_auth_option(<<"if_available">>) -> 'if_available';

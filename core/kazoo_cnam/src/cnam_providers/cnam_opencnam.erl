@@ -12,6 +12,10 @@
 
 -export([request/2]).
 
+-ifdef(TEST).
+-export([get_http_options/1]).
+-endif.
+
 -include("cnam.hrl").
 
 -define(DEFAULT_METHOD, <<"get">>).
@@ -98,7 +102,7 @@ get_http_options(Url) ->
 
 -spec maybe_enable_ssl(nonempty_string(), kz_term:proplist()) -> kz_term:proplist().
 maybe_enable_ssl("https://" ++ _, Props) ->
-    [{'ssl', [{'verify', 'verify_none'}]} | Props];
+    [{'ssl', kz_ssl:https_opts()} | Props];
 maybe_enable_ssl(_Url, Props) -> Props.
 
 -spec maybe_enable_auth([{nonempty_string(), nonempty_string()}]) ->

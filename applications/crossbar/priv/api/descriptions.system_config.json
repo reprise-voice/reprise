@@ -628,6 +628,7 @@
     "smtp_client.tls": "smtp_client tls",
     "smtp_client.use_ssl": "smtp_client use ssl",
     "smtp_client.username": "smtp_client username",
+    "smtp_client.verify_certificate": "Refuse to send email through a relay whose TLS certificate is not from a trusted CA or does not name the relay",
     "speech.asr_api_key": "speech asr api key",
     "speech.asr_locale": "speech asr default locale",
     "speech.asr_mime_type": "speech asr mime type",

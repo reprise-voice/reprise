@@ -12,7 +12,7 @@
 
 -export([ssl_opts/0, ssl_opts/1
         ,sni_opts/1
-        ,https_opts/0
+        ,https_opts/0, https_opts/1
         ]).
 
 -spec ssl_opts() -> [ssl:tls_option()].

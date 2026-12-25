@@ -85,6 +85,19 @@ All notable changes to Reprise are recorded here. The format follows
   carrier credentials and the E911 addresses of customers. If a carrier URL in
   `system_config` points at your own proxy, add the CA of its certificate to
   the system's CA bundle. The proxy has to speak TLS 1.2.
+- Email is only sent through a relay whose TLS certificate is valid. This
+  applies where `smtp_client` has `tls` set to `always` or `if_available`, or
+  has `use_ssl` on. Any certificate used to do, so somebody who intercepted the
+  connection could read the emails and the relay's password. Before you
+  upgrade, check that the relay's certificate comes from a CA in the system's
+  CA bundle and names the host in `relay`. If it does not, no email is sent.
+  The new setting `verify_certificate` turns the check off. See "Using TLS" in
+  [applications/teletype/doc/maintenance.md](applications/teletype/doc/maintenance.md).
+- Caller name lookups (`cnam`) over HTTPS and the `nomorobo` callflow action
+  check the server's certificate and its host name. They send the service's
+  credentials and the caller's number. If `http_url` in the `cnam`
+  configuration points at a server of your own, add the CA of its certificate
+  to the system's CA bundle.
 
 ### Fixed
 
