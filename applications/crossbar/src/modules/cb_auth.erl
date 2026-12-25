@@ -252,7 +252,12 @@ validate_action(Context, _Action, _Method) ->
 -spec validate_path(cb_context:context(), path_token(), http_method()) -> cb_context:context().
 %% validating /auth/authorize
 validate_path(Context, ?AUTHORIZE_PATH, ?HTTP_PUT) ->
-    maybe_authorize(cb_context:set_doc(Context, kz_json:get_ne_binary_value(<<"token">>, cb_context:req_data(Context))));
+    case kz_json:get_ne_binary_value(<<"token">>, cb_context:req_data(Context)) of
+        'undefined' ->
+            Msg = kz_json:from_list([{<<"message">>, <<"Field is required but missing">>}]),
+            cb_context:add_validation_error(<<"token">>, <<"required">>, Msg, Context);
+        Token -> crossbar_auth:validate_token_exchange(Context, Token)
+    end;
 
 %% validating /auth/callback
 validate_path(Context, ?CALLBACK_PATH, ?HTTP_PUT) ->
@@ -399,7 +404,7 @@ put_action(Context, _Other) ->
 
 -spec put(cb_context:context(), path_token()) -> cb_context:context().
 put(Context, ?AUTHORIZE_PATH) ->
-    crossbar_auth:create_auth_token(Context, ?MODULE);
+    crossbar_auth:exchange_token(Context);
 put(Context, ?CALLBACK_PATH) ->
     crossbar_auth:create_auth_token(Context, ?MODULE);
 put(Context, ?APPS_PATH) ->
@@ -456,21 +461,6 @@ maybe_authenticate(Context) ->
         {'ok', Claims} ->
             lager:debug("verified auth: ~p",[Claims]),
             Doc = kz_json:set_value(<<"Claims">>, kz_json:from_list(Claims), kz_json:new()),
-            Setters = [{fun cb_context:set_resp_status/2, 'success'}
-                      ,{fun cb_context:set_doc/2, Doc}
-                      ],
-            cb_context:setters(Context, Setters);
-        {'error', _R} ->
-            lager:debug("error authenticating user : ~p",[_R]),
-            cb_context:add_system_error('invalid_credentials', Context)
-    end.
-
--spec maybe_authorize(cb_context:context()) -> cb_context:context().
-maybe_authorize(Context) ->
-    case kz_auth:validate_token(cb_context:doc(Context)) of
-        {'ok', Claims} ->
-            lager:debug("verified auth: ~p", [Claims]),
-            Doc = kz_json:set_value(<<"Claims">>, Claims, kz_json:new()),
             Setters = [{fun cb_context:set_resp_status/2, 'success'}
                       ,{fun cb_context:set_doc/2, Doc}
                       ],

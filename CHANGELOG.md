@@ -83,6 +83,14 @@ All notable changes to Reprise are recorded here. The format follows
   user or the account has been disabled or deleted since the token was issued.
   For an impersonated user the same goes for the user who logged in. Where
   `renew` was on, a token renewed in time used to keep working after that.
+- `PUT /v2/auth/authorize` follows the same rules as `refresh_token`. It used to
+  give a new token for any valid one, also when `renew` was off or the user or
+  the account had been disabled, and it ignored `allowed_proxy_ips`. The new
+  token had the method `cb_auth`, so restrictions for the old token's method no
+  longer applied to it. It now keeps the method. A client that uses this
+  request needs `renew` set to `true` for the method in `auth_modules`. See
+  "Exchange a Token for a New One" in
+  [applications/crossbar/doc/auth.md](applications/crossbar/doc/auth.md).
 - Requests to number carriers check the server's certificate and its host name.
   Bandwidth, Simwood, Telnyx, VoIP Innovations, Voxbone and Dash E911 accepted
   any certificate, so somebody who intercepted the connection could read the
