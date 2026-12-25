@@ -556,10 +556,39 @@ check_empty_permissions(#state{errors=Errors
             {'error', "554 not allowed", State#state{errors=[Error | Errors]}}
     end.
 
+%%------------------------------------------------------------------------------
+%% @doc Whether an entry of a faxbox's `smtp_permission_list' lets a sender in.
+%%
+%% An entry that reads as an email address stands for that address only. Any
+%% other entry is a regular expression, which has to match the whole address.
+%% @end
+%%------------------------------------------------------------------------------
 -spec match(binary(), binary()) -> boolean().
+match(_Address, <<>>) -> 'false';
 match(Address, Element) ->
     Address =:= kz_term:to_lower_binary(Element)
-        orelse re:run(Address, Element) =/= 'nomatch'.
+        orelse (not is_plain_address(Element)
+                andalso match_pattern(Address, Element)
+               ).
+
+%% `.+' is not a part of any address, so that `.+@example\.com' is a pattern
+%% while `user+tag@example.com' is an address
+-spec is_plain_address(binary()) -> boolean().
+is_plain_address(Element) ->
+    Word = "[\\w'-][\\w'+-]*",
+    re:run(Element, ["\\A", Word, "(\\.", Word, ")*@[\\w-]+(\\.[\\w-]+)*\\z"]) =/= 'nomatch'.
+
+%% The extent of the match is checked as well as the anchors, because an entry
+%% can hold a parenthesis that ends the group early
+-spec match_pattern(binary(), binary()) -> boolean().
+match_pattern(Address, Pattern) ->
+    case re:compile(["\\A(?:", Pattern, ")\\z"]) of
+        {'ok', Compiled} ->
+            re:run(Address, Compiled, [{'capture', 'first'}]) =:= {'match', [{0, byte_size(Address)}]};
+        {'error', _Reason} ->
+            lager:warning("ignoring invalid entry ~s in the smtp permission list: ~p", [Pattern, _Reason]),
+            'false'
+    end.
 
 -spec maybe_faxbox(state()) -> state().
 maybe_faxbox(#state{faxbox_email=Domain}=State) ->

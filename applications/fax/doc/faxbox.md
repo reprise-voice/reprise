@@ -51,6 +51,15 @@ If the `realm` matches the domain part, the the `from` header in the email messa
 
 If no matches are found for the `from` email address in either user or `smtp_permissions_list`, the email is rejected with a `554 not allowed` SMTP error.
 
+#### Allowed Senders
+
+Each entry of the faxbox's `smtp_permission_list` is one of these:
+
+* An email address, such as `pat@example.com`. It allows that address and no other. Upper and lower case are the same.
+* A regular expression, such as `.*@example\.com`, which allows every address at `example.com`. It has to match the whole address: `@example\.com` allows nobody. Put a backslash before each dot, because `.` on its own stands for any character. The sender's address is in lower case when it is compared, so write the expression in lower case too.
+
+An entry that is neither allows nobody, and is logged as a warning when it is read.
+
 ## Notes about DNS configuration for use in email to fax
 
 ### Generated `smtp_email_address` Addresses
