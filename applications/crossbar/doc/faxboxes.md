@@ -45,6 +45,16 @@ Key | Description | Type | Default | Required | Support Level
 `smtp_permission_list.[]` |   | `string()` |   | `false` | `supported`
 `smtp_permission_list` | smtp permission list. accepts regular expressions | `array(string())` | `[]` | `false` | `supported`
 
+## Custom domain
+
+`custom_smtp_email_address` is a domain of the account's own. An email to `{NUMBER}@{DOMAIN}` is faxed by this faxbox. No other faxbox can have the same one, and the account has to show that the domain is its own with a TXT record in DNS, before the domain is set:
+
+Name | Value
+---- | -----
+`_reprise-fax.{DOMAIN}` | `{ACCOUNT_ID}`
+
+Without the record the request gets a 400, whose `custom_smtp_email_address.forbidden` has the record as `txt_name` and `txt_value`. The record is read when the domain is set or changed, and not when a faxbox is saved with the domain it has.
+
 #### Fetch
 
 > GET /v2/accounts/{ACCOUNT_ID}/faxboxes
