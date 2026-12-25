@@ -302,7 +302,7 @@ save_faxes([#state{filename=Filename} | _]=Faxes, Reference) ->
     try
         {'ok', Content} = file:read_file(Filename),
         lists:foreach(fun(Fax) -> save_fax(Fax, Content) end, Faxes),
-        lists:foreach(fun set_pending/1, Faxes)
+        set_pending([kz_doc:id(Doc) || #state{doc=Doc} <- Faxes])
     of
         'ok' -> {'ok', Reference}
     catch
@@ -322,16 +322,22 @@ save_fax(#state{doc=Doc, filename=Filename}, Content) ->
         {'error', Error} -> throw(Error)
     end.
 
--spec set_pending(state()) -> 'ok'.
-set_pending(#state{doc=Doc}) ->
+%% A pending fax can be sent at any moment. The faxes of a message are set to
+%% pending in one request, so that none is sent while another one still waits for
+%% a database that may not answer.
+-spec set_pending(kz_term:ne_binaries()) -> 'ok'.
+set_pending(JobIds) ->
     Updates = [{<<"pvt_job_status">>, <<"pending">>}
               ,{<<"pvt_modified">>, kz_time:now_s()}
               ],
-    Options = [{'update', Updates}, {'should_create', 'false'}],
-    case kz_datamgr:update_doc(?KZ_FAXES_DB, kz_doc:id(Doc), Options) of
-        {'ok', _NewDoc} ->
-            lager:debug("fax jobid ~s set to pending", [kz_doc:id(Doc)]);
-        {'error', Error} -> throw(Error)
+    {'ok', Stored} = kz_datamgr:open_docs(?KZ_FAXES_DB, JobIds),
+    Docs = [kz_json:set_values(Updates, kz_json:get_json_value(<<"doc">>, Result)) || Result <- Stored],
+    {'ok', Saved} = kz_datamgr:save_docs(?KZ_FAXES_DB, Docs),
+    case [Result || Result <- Saved, kz_json:is_defined(<<"error">>, Result)] of
+        [] ->
+            lager:debug("fax jobids ~s set to pending", [kz_binary:join(JobIds)]),
+            'ok';
+        Errors -> throw({'not_pending', Errors})
     end.
 
 -spec remove_faxes([state()]) -> 'ok'.

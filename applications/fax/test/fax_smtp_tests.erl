@@ -147,6 +147,8 @@ save_before_answer_test_() ->
      ,{"a database that is away is a temporary failure", fun database_away/0}
      ,{"a crash while saving is a temporary failure", fun save_crashes/0}
      ,{"none of the recipients is faxed when one cannot be stored", fun second_not_stored/0}
+     ,{"the faxes of a message become pending in one request", fun pending_at_once/0}
+     ,{"none of the recipients is faxed when the request to set them to pending fails", fun none_pending/0}
      ,{"none of the recipients is faxed when one cannot be set to pending", fun second_not_pending/0}
      ,{"the end of the session saves nothing more", fun session_ends/0}
      ,{"a refused recipient is reported", fun refusal_reported/0}
@@ -210,12 +212,25 @@ second_not_stored() ->
     ?assertEqual([], ets:tab2list('fax_smtp_tests')),
     ?assertMatch({{'ok', _}, _}, send(State, [<<"5551230003">>])).
 
+pending_at_once() ->
+    {{'ok', _}, _} = send(new_session(), [<<"5551230001">>, <<"5551230002">>]),
+    ?assertEqual(1, meck:num_calls('kz_datamgr', 'save_docs', '_')),
+    ?assertMatch([_, _], meck:capture('first', 'kz_datamgr', 'save_docs', '_', 2)).
+
+none_pending() ->
+    meck:expect('kz_datamgr', 'save_docs', fun(<<"faxes">>, _Docs) -> {'error', 'timeout'} end),
+    {Answer, _State} = send(new_session(), [<<"5551230001">>, <<"5551230002">>]),
+    ?assertMatch({'error', "451" ++ _}, Answer),
+    ?assertEqual([], ets:tab2list('fax_smtp_tests')).
+
 second_not_pending() ->
-    meck:expect('kz_datamgr', 'update_doc'
-               ,fun(<<"faxes">>, Id, Options) ->
-                        unless_second(ets:lookup_element('fax_smtp_tests', Id, 2), fun(Doc) -> update(Doc, Options) end)
-                end
-               ),
+    Save = fun(Doc) ->
+                   case unless_second(Doc, fun store/1) of
+                       'ok' -> saved(Doc);
+                       {'error', Error} -> kz_json:from_list([{<<"id">>, kz_doc:id(Doc)}, {<<"error">>, Error}])
+                   end
+           end,
+    meck:expect('kz_datamgr', 'save_docs', fun(<<"faxes">>, Docs) -> {'ok', [Save(Doc) || Doc <- Docs]} end),
     {Answer, _State} = send(new_session(), [<<"5551230001">>, <<"5551230002">>]),
     ?assertMatch({'error', "451" ++ _}, Answer),
     ?assertEqual([], ets:tab2list('fax_smtp_tests')).
@@ -260,8 +275,16 @@ setup_faxes() ->
     'fax_smtp_tests' = ets:new('fax_smtp_tests', ['named_table', 'public']),
     faxbox_allows([?FROM]),
     meck:expect('kz_fax_attachment', 'save_original', fun(<<"faxes">>, Doc, <<"%PDF-1.4">>, <<"application/pdf">>) -> store(Doc) end),
-    meck:expect('kz_datamgr', 'update_doc'
-               ,fun(<<"faxes">>, Id, Options) -> update(ets:lookup_element('fax_smtp_tests', Id, 2), Options) end
+    meck:expect('kz_datamgr', 'open_docs'
+               ,fun(<<"faxes">>, Ids) ->
+                        {'ok', [kz_json:from_list([{<<"doc">>, ets:lookup_element('fax_smtp_tests', Id, 2)}]) || Id <- Ids]}
+                end
+               ),
+    meck:expect('kz_datamgr', 'save_docs'
+               ,fun(<<"faxes">>, Docs) ->
+                        lists:foreach(fun store/1, Docs),
+                        {'ok', [saved(Doc) || Doc <- Docs]}
+                end
                ),
     meck:expect('kz_datamgr', 'del_docs'
                ,fun(<<"faxes">>, Ids) ->
@@ -279,10 +302,8 @@ store(Doc) ->
     ets:insert('fax_smtp_tests', {kz_doc:id(Doc), Doc}),
     'ok'.
 
-update(Doc, Options) ->
-    NewDoc = kz_json:set_values(props:get_value('update', Options), Doc),
-    store(NewDoc),
-    {'ok', NewDoc}.
+saved(Doc) ->
+    kz_json:from_list([{<<"ok">>, 'true'}, {<<"id">>, kz_doc:id(Doc)}]).
 
 unless_second(Doc, Fun) ->
     case kz_json:get_value(<<"to_number">>, Doc) of
