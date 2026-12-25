@@ -248,9 +248,8 @@ get_query_string_data(Req) ->
 get_query_string_data([], Req) ->
     {kz_json:new(), Req};
 get_query_string_data(QS0, Req) ->
-    QS = kz_json:from_list(QS0),
-    lager:debug("query string: ~s", [kz_json:encode(QS)]),
-    {QS, Req}.
+    lager:debug("query string: ~s", [kz_log:redact_query_string(cowboy_req:qs(Req))]),
+    {kz_json:from_list(QS0), Req}.
 
 -spec get_content_type(cowboy_req:req()) -> kz_term:api_ne_binary().
 get_content_type(Req) ->
@@ -368,10 +367,10 @@ handle_failed_multipart(Context, Req0, QS) ->
 handle_url_encoded_body(Context, Req, QS, ReqBody, JObj) ->
     case kz_json:get_values(JObj) of
         {['true'], [_JSON]} ->
-            lager:debug("failed to parse url-encoded request body, but we'll give json a go on ~p", [_JSON]),
+            lager:debug("failed to parse url-encoded request body, but we'll give json a go"),
             try_json(ReqBody, QS, Context, Req);
         _Vs ->
-            lager:debug("was able to parse request body as url-encoded to json: ~p", [JObj]),
+            lager:debug("was able to parse request body as url-encoded to json: ~ts", [loggable_json(JObj)]),
             set_request_data_in_context(Context, Req, JObj, QS)
     end.
 
@@ -656,7 +655,7 @@ get_request_body(#{read_fun := ReadFun, read_options := Opts}=Params, Body, {'mo
     get_request_body(Params, iolist_to_binary([Body, Data]), ReadFun(Req1, Opts));
 get_request_body(_, Acc, {'ok', Data, Req1}) ->
     Body = iolist_to_binary([Acc, Data]),
-    lager:debug("received request body payload (size: ~b bytes)", [size(Body)]),
+    lager:debug("received request body payload (size: ~b bytes)", [byte_size(Body)]),
     {'ok', Body, Req1}.
 
 -type get_json_return() :: {'undefined', cowboy_req:req()} | decode_json_return().
@@ -684,11 +683,23 @@ handle_max_filesize_exceeded(Context, Req1) ->
 
     ?MODULE:stop(Req1, Context1).
 
+%% Requests and responses hold passwords, tokens and API keys
+-spec loggable_json(kz_json:json_term()) -> kz_term:text().
+loggable_json(JSON) ->
+    kz_log:redactor(kz_json:encode(kz_log:redact_term(JSON))).
+
+-spec loggable_content(iodata()) -> kz_term:text().
+loggable_content(Content) ->
+    try loggable_json(kz_json:unsafe_decode(iolist_to_binary(Content)))
+    catch
+        _E:_R -> <<"(not JSON)">>
+    end.
+
 -spec decode_json_body(binary(), cowboy_req:req()) -> decode_json_return().
 decode_json_body(ReqBody, Req) ->
     try kz_json:unsafe_decode(ReqBody) of
         JObj ->
-            lager:debug("request has a json payload: ~ts", [kz_log:redactor(ReqBody)]),
+            lager:debug("request has a json payload: ~ts", [loggable_json(JObj)]),
             {normalize_envelope_keys(JObj), Req}
     catch
         'throw':{'invalid_json',{'error',{ErrLine, ErrMsg}}, _JSON} ->
@@ -1100,11 +1111,11 @@ get_authorization_token(Req, Context) ->
                     lager:debug("no auth token found"),
                     {Req, Context};
                 Authorization ->
-                    lager:debug("using token ~s from url", [Authorization]),
+                    lager:debug("using authorization from url"),
                     {Req, set_auth_context(Context, Authorization)}
             end;
         Authorization ->
-            lager:debug("using token ~s from header", [Authorization]),
+            lager:debug("using authorization from header"),
             {Req, set_auth_context(Context, Authorization)}
     end.
 
@@ -1533,17 +1544,17 @@ create_resp_content(Req0, Context) ->
                     ,Req0
                     };
                 JsonFun when is_binary(JsonFun) ->
-                    lager:debug("jsonp wrapping in ~s: ~p", [JsonFun, JSON]),
+                    lager:debug("jsonp wrapping in ~s", [JsonFun]),
                     {[JsonFun, <<"(">>, JSON, <<");">>]
                     ,cowboy_req:set_resp_header(<<"content-type">>, ?JSONP_CONTENT_TYPE, Req0)
                     }
             end
     catch
         'throw':{'json_encode', {'bad_term', _Term}} ->
-            lager:debug("json encoding failed on ~p : ~p", [_Term, Resp]),
+            lager:debug("json encoding failed on ~p : ~p", [_Term, kz_log:redact_term(Resp)]),
             {<<"encoding response failed: bad term">>, Req0};
         _E:_R ->
-            lager:debug("failed to encode response: ~s: ~p : ~p", [_E, _R, Resp]),
+            lager:debug("failed to encode response: ~s: ~p : ~p", [_E, _R, kz_log:redact_term(Resp)]),
             {<<"failure in request, contact support">>, Req0}
     end.
 
@@ -1745,7 +1756,7 @@ create_json_chunk_response(Req, Context, JObjs, StartedChunk) ->
 do_encode_to_json(JObjs) ->
     Encoded = kz_json:encode(JObjs),
     %% remove first "[" and last "]" from json
-    binary:part(Encoded, 1, size(Encoded) - 2).
+    binary:part(Encoded, 1, byte_size(Encoded) - 2).
 
 %%------------------------------------------------------------------------------
 %% @doc Convert JSON and save to CSV file if resut is JSON boject, otherwise
@@ -2111,7 +2122,7 @@ default_stop(Req0, Context) ->
     lager:info("stopping execution here with status code ~p", [StatusCode]),
 
     {Content, Req1} = create_resp_content(Req0, Context),
-    lager:debug("setting resp body: ~s", [Content]),
+    lager:debug("setting resp body: ~ts", [loggable_content(Content)]),
     Req2 = cowboy_req:set_resp_body(Content, Req1),
 
     Req3 = add_cors_headers(Req2, Context),

@@ -153,15 +153,15 @@ validate_by_api_key(Context, ApiKey) ->
 -spec validate_by_api_key(cb_context:context(), kz_term:ne_binary(), kz_json:object() | kz_json:objects()) ->
           cb_context:context().
 validate_by_api_key(Context, ApiKey, []) ->
-    lager:debug("api key '~s' not associated with any accounts", [ApiKey]),
+    lager:debug("api key not associated with any accounts"),
     crossbar_util:response_bad_identifier(ApiKey, Context);
 validate_by_api_key(Context, ApiKey, [Doc]) ->
     validate_by_api_key(Context, ApiKey, Doc);
 validate_by_api_key(Context, ApiKey, [Doc|_]) ->
-    lager:debug("found multiple accounts with api key '~s', using '~s'", [ApiKey, kz_doc:id(Doc)]),
+    lager:debug("found multiple accounts with the api key, using '~s'", [kz_doc:id(Doc)]),
     validate_by_api_key(Context, ApiKey, Doc);
-validate_by_api_key(Context, ApiKey, Doc) ->
-    lager:debug("found API key '~s' belongs to account ~s", [ApiKey, kz_doc:id(Doc)]),
+validate_by_api_key(Context, _ApiKey, Doc) ->
+    lager:debug("found API key belongs to account ~s", [kz_doc:id(Doc)]),
     cb_context:setters(Context
                       ,[{fun cb_context:set_resp_status/2, 'success'}
                        ,{fun cb_context:set_doc/2, kz_json:get_value(<<"value">>, Doc)}

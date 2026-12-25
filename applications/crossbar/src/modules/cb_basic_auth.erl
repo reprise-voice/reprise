@@ -97,13 +97,13 @@ check_basic_token(Context, [AccountId, Credentials]) ->
         {'error', 'not_found'} ->
             check_credentials(Context, AccountId, Credentials);
         _ ->
-            lager:debug("basic token '~s' check failed", [AuthToken]),
+            lager:debug("basic token check failed"),
             'false'
     end.
 
 -spec parse_basic_auth(cb_context:context()) -> kz_term:ne_binaries().
 parse_basic_auth(Context) ->
-    lager:debug("checking basic token: '~s'", [cb_context:auth_token(Context)]),
+    lager:debug("checking basic token"),
     case cb_context:auth_token(Context) of
         <<>> -> [];
         'undefined' -> [];
@@ -120,7 +120,7 @@ parse_basic_auth(Context) ->
           'false' |
           {'true' | 'stop', cb_context:context()}.
 check_credentials(Context, AccountId, Credentials) ->
-    lager:debug("checking credentials '~s' for account '~s'", [Credentials, AccountId]),
+    lager:debug("checking credentials for account '~s'", [AccountId]),
     BasicType = kapps_account_config:get(AccountId, ?AUTH_CONFIG_CAT, ?BASIC_AUTH_KEY, ?BASIC_AUTH_TYPE),
     check_credentials(Context, AccountId, Credentials, BasicType).
 

@@ -133,7 +133,7 @@ run(Token, [Fun | Routines]) ->
         NewToken -> run(NewToken, Routines)
     catch
         _E:_R:ST ->
-            lager:debug("exception executing ~p : ~p , ~p, ~p", [Fun, _E, _R, Token]),
+            lager:debug("exception executing ~p : ~p , ~p", [Fun, _E, _R]),
             kz_log:log_stacktrace(ST),
             {'error', Token}
     end.

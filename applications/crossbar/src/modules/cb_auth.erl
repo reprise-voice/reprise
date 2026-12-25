@@ -272,10 +272,10 @@ validate_path(Context, ?TOKENINFO_PATH, ?HTTP_GET) ->
 validate_path(Context, ?TOKENINFO_PATH, ?HTTP_POST) ->
     case kz_json:get_ne_binary_value(<<"token">>, cb_context:req_data(Context)) of
         'undefined' ->
-            lager:debug("tokeninfo called with no token in the request : ~p", [cb_context:req_data(Context)]),
+            lager:debug("tokeninfo called with no token in the request"),
             crossbar_util:response('error', <<"missing token in request">>, 404, Context);
         Token ->
-            lager:debug("validating posted tokeninfo : ~p", [Token]),
+            lager:debug("validating posted tokeninfo"),
             validate_token_info(Context, Token)
     end;
 

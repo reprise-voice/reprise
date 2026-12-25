@@ -951,7 +951,7 @@ create_auth_token(Context, AuthModule, JObj) ->
     case kz_datamgr:save_doc(?KZ_TOKEN_DB, JObjToken) of
         {'ok', Doc} ->
             AuthToken = kz_doc:id(Doc),
-            lager:debug("created new local auth token ~s", [AuthToken]),
+            lager:debug("created new local auth token"),
             response(response_auth(JObj, AccountId, OwnerId)
                     ,cb_context:setters(Context
                                        ,[{fun cb_context:set_auth_token/2, AuthToken}

@@ -55,7 +55,7 @@ authenticate_token(Context, 'undefined') ->
     lager:debug("failed to authenticate with undefined token"),
     bh_context:add_error(Context, <<"authentication token required">>);
 authenticate_token(Context, <<Token/binary>>) ->
-    lager:debug("trying to authenticate with token: ~s", [Token]),
+    lager:debug("trying to authenticate with token"),
     case kz_auth:validate_token(Token) of
         {'ok', JObj} ->
             AccountId = kz_json:get_ne_value(<<"account_id">>, JObj),
@@ -63,5 +63,6 @@ authenticate_token(Context, <<Token/binary>>) ->
             bh_context:set_auth_account_id(Context, AccountId);
         {'error', R} ->
             lager:debug("failed to authenticate token auth, ~p", [R]),
-            bh_context:add_error(Context, <<"failed to authenticate token ", Token/binary>>)
+            %% clients go by this text, and the reply is logged
+            bh_context:add_error(Context, <<"failed to authenticate token">>)
     end.

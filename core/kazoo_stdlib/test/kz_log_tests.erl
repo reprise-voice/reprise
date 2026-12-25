@@ -340,3 +340,19 @@ leaked(Term) ->
               ,<<"hmac-secret">>, <<"http-pass">>, <<"sip-pass">>
               ],
     [Secret || Secret <- Secrets, 'nomatch' =/= binary:match(Printed, Secret)].
+
+redact_query_string_test_() ->
+    [{Title, ?_assertEqual(Expected, kz_log:redact_query_string(QueryString))}
+     || {Title, Expected, QueryString} <-
+            [{"nothing to hide", <<"paginate=false&created_from=1">>, <<"paginate=false&created_from=1">>}
+            ,{"an empty string", <<>>, <<>>}
+            ,{"an auth token", <<"a=1&auth_token=***REDACTED***&b=2">>, <<"a=1&auth_token=h.p.s&b=2">>}
+            ,{"a token with = in it", <<"token=***REDACTED***">>, <<"token=aGk=">>}
+            ,{"an encoded name", <<"auth%5Ftoken=***REDACTED***">>, <<"auth%5Ftoken=h.p.s">>}
+            ,{"a name that cannot be decoded", <<"a%zz=***REDACTED***">>, <<"a%zz=h.p.s">>}
+            ,{"authorization", <<"authorization=***REDACTED***">>, <<"authorization=Basic%20abc">>}
+            ,{"a reset id", <<"reset_id=***REDACTED***">>, <<"reset_id=abc">>}
+            ,{"where a page starts", <<"start_key=abc&end_key=def">>, <<"start_key=abc&end_key=def">>}
+            ,{"parameters without a value", <<"token=&include_api_key">>, <<"token=&include_api_key">>}
+            ]
+    ].
