@@ -158,6 +158,15 @@ All notable changes to Reprise are recorded here. The format follows
 - Teletype no longer logs the password of the mail relay. It was in the log for
   each email sent without `STARTTLS`.
 - `kazoo_auth` no longer logs a token it cannot parse.
+- Email to fax: an address in a faxbox's `smtp_permission_list` allows only
+  that address. Every entry was used as a regular expression that could match
+  any part of the sender's address, so `pat@example.com` also let in
+  `pat@example.com.attacker.net`. Regular expressions still work, but have to
+  match the whole address. Before you upgrade, look for entries that name only
+  a part of one: `@example.com` has to become `.*@example\.com`. An entry that
+  is not a valid expression is skipped, where it used to end the SMTP session.
+  See "Allowed Senders" in
+  [applications/fax/doc/faxbox.md](applications/fax/doc/faxbox.md).
 
 ### Fixed
 
