@@ -45,6 +45,7 @@
 -define(IMAGE_SIZE_CMD_FMT, kapps_config:get_binary(?CONFIG_CAT, <<"image_size_cmd_format">>, ?DEFAULT_IMAGE_SIZE_CMD_FMT)).
 
 -define(ERROR_NO_VALID_ATTACHMENT, <<"no valid attachment">>).
+-define(ERROR_NO_ATTACHMENT, <<"no fax attachment to save">>).
 
 -record(state, {options = [] :: kz_term:proplist()
                ,from :: kz_term:api_ne_binary()
@@ -62,8 +63,8 @@
                ,original_number :: kz_term:api_binary()
                ,number :: kz_term:api_binary()
                ,account_id :: kz_term:api_binary()
-               ,session_id :: kz_term:api_binary()
                ,proxy :: kz_term:api_binary()
+               ,recipients = [] :: [state()] %% a state for each accepted recipient, the last one first
                }).
 
 -type state() :: #state{}.
@@ -79,7 +80,6 @@ init(Hostname, SessionCount, Address, Options) ->
             SessionId = kz_binary:rand_hex(16),
             State = #state{options = Options
                           ,peer_ip = Address
-                          ,session_id = SessionId
                           },
             kz_log:put_callid(SessionId),
             lager:info("init'd session from peer ~p", [Address]),
@@ -120,14 +120,10 @@ filter_extensions(BuilIn, Options) ->
     lists:filter(fun({N,_}) -> not props:is_defined(N, Extensions) end, BuilIn) ++ Extensions.
 
 -spec handle_MAIL(binary(), state()) -> {'ok', state()}.
-handle_MAIL(FromHeader, #state{to='undefined'}=State) ->
-    From = kz_term:to_lower_binary(FromHeader),
-    lager:debug("mail from ~s", [From]),
-    {'ok', State#state{from=From}};
 handle_MAIL(FromHeader, State) ->
     From = kz_term:to_lower_binary(FromHeader),
-    lager:debug("checking Mail from ~s", [From]),
-    check_faxbox((reset(State))#state{from=From}).
+    lager:debug("mail from ~s", [From]),
+    {'ok', (reset(State))#state{from=From}}.
 
 -spec handle_MAIL_extension(binary(), state()) ->
           'error'.
@@ -139,14 +135,18 @@ handle_MAIL_extension(Extension, _State) ->
 -spec handle_RCPT(binary(), state()) ->
           {'ok', state()} |
           {'error', string(), state()}.
-handle_RCPT(ToHeader, #state{from='undefined'}=State) ->
-    To = kz_term:to_lower_binary(ToHeader),
-    lager:debug("mail to ~s", [To]),
-    {'ok', State#state{to=To}};
-handle_RCPT(ToHeader, State) ->
+handle_RCPT(_ToHeader, #state{from='undefined'}=State) ->
+    {'error', "503 Error: need MAIL command", State};
+handle_RCPT(ToHeader, #state{recipients=Recipients}=State) ->
     To = kz_term:to_lower_binary(ToHeader),
     lager:debug("checking Mail to ~s", [To]),
-    check_faxbox((reset(State))#state{to=To}).
+    case check_faxbox(State#state{to=To, recipients=[]}) of
+        {'ok', Recipient} ->
+            {'ok', State#state{recipients=[Recipient | Recipients]}};
+        {'error', Message, Refused} ->
+            report_errors([Refused]),
+            {'error', Message, State}
+    end.
 
 -spec handle_RCPT_extension(binary(), state()) ->
           'error'.
@@ -161,16 +161,7 @@ handle_RCPT_extension(Extension, _State) ->
 handle_DATA(From, To, <<>>, State) ->
     lager:debug("552 Message too small. From ~p to ~p", [From, To]),
     {'error', "552 Message too small", State};
-handle_DATA(From, To, Data, #state{from='undefined'}=State) ->
-    handle_DATA(From, To, Data, State#state{from=From});
-handle_DATA(From, [To|_]=ToList, Data, #state{to='undefined'}=State) ->
-    handle_DATA(From, ToList, Data, State#state{to=To});
-handle_DATA(From, To, Data, #state{doc='undefined'}=State) ->
-    case check_faxbox(State) of
-        {'ok', NewState} -> handle_DATA(From, To, Data, NewState);
-        Error -> Error
-    end;
-handle_DATA(From, To, Data, #state{options=Options}=State) ->
+handle_DATA(From, To, Data, #state{options=Options, recipients=Recipients}=State) ->
     Reference = kz_term:to_list(kz_binary:rand_hex(16)),
 
     lager:debug("handle Data From ~p to ~p: reference: ~s", [From, To, Reference]),
@@ -178,21 +169,26 @@ handle_DATA(From, To, Data, #state{options=Options}=State) ->
     case decode_data(Data) of
         {Type, SubType, Headers, Parameters, Body} ->
             lager:debug("message decoded successfully!"),
-
-            case process_message(Type, SubType, Headers, Parameters, Body, State) of
-                {ProcessResult, #state{errors=[]}=NewState} ->
-                    lager:debug("processed message successfully"),
-                    {ProcessResult, Reference, NewState};
-                {ProcessResult, #state{errors=[Error | _]}=NewState} ->
-                    lager:info("error processing message: ~s", [Error]),
-                    {ProcessResult, <<"554 ", Error/binary>>, NewState}
-            end;
+            Faxes = [process_recipient(Type, SubType, Headers, Parameters, Body, Recipient)
+                     || Recipient <- lists:reverse(Recipients)
+                    ],
+            {Result, Reply} = save_faxes(Faxes, Reference),
+            {Result, Reply, reset(State)};
         'error' ->
             handle_DATA_exception(Options, Reference, Data),
-            {'error', "554 Message decode failed", State#state{errors=[<<"Message decode failed">>]
-                                                              ,has_smtp_errors='true'
-                                                              }}
+            report_errors([Recipient#state{errors=[<<"Message decode failed">>]
+                                          ,has_smtp_errors='true'
+                                          }
+                           || Recipient <- Recipients
+                          ]),
+            {'error', "554 Message decode failed", reset(State)}
     end.
+
+-spec process_recipient(kz_term:ne_binary(), kz_term:ne_binary(), kz_term:proplist(), map() | kz_term:proplist(), body(), state()) ->
+          state().
+process_recipient(Type, SubType, Headers, Parameters, Body, Recipient) ->
+    {'ok', Fax} = process_message(Type, SubType, Headers, Parameters, Body, Recipient),
+    Fax.
 
 -spec decode_data(iodata()) ->
           'error' | mimemail:mimetuple().
@@ -230,8 +226,7 @@ handle_DATA_exception(Options, Reference, Data) ->
 -spec handle_RSET(state()) -> state().
 handle_RSET(State) ->
     lager:debug("RSET Called"),
-    %% reset any relevant internal state
-    State.
+    reset(State).
 
 -spec handle_VRFY(binary(), state()) ->
           {'error', string(), state()}.
@@ -274,8 +269,9 @@ code_change(_OldVsn, State, _Extra) ->
     {'ok', State}.
 
 -spec terminate(any(), state()) ->  {'ok', any(), state()}.
-terminate('normal', State) ->
-    _ = kz_process:spawn(fun handle_message/1, [State]),
+terminate('normal', #state{recipients=Recipients}=State) ->
+    %% there are only recipients left when no message followed them
+    report_errors([Recipient#state{errors=[?ERROR_NO_ATTACHMENT]} || Recipient <- Recipients]),
     {'ok', 'normal', State};
 terminate(Reason, State) ->
     lager:debug("terminate ~p", [Reason]),
@@ -283,47 +279,77 @@ terminate(Reason, State) ->
 
 %%% Internal Functions %%%
 
--spec handle_message(state()) -> 'ok'.
-handle_message(#state{errors=[_Error | _Errors]}=State) ->
-    maybe_faxbox_log(State);
-handle_message(#state{doc='undefined'}=State) ->
-    maybe_faxbox_log(State#state{errors=[<<"no fax documents to save">>]});
-handle_message(#state{filename='undefined'}=State) ->
-    maybe_faxbox_log(State#state{errors=[<<"no fax attachment to save">>]});
-handle_message(#state{errors=[], faxbox='undefined'}=State) ->
-    maybe_faxbox_log(State#state{errors=[<<"no previous errors but no faxbox doc">>]});
-handle_message(#state{filename=Filename
-                     ,content_type=_CT
-                     ,doc=Doc
-                     ,errors=[]
-                     }=State) ->
+%%------------------------------------------------------------------------------
+%% @doc Queue a fax for each recipient, and say how to answer the message.
+%%
+%% The sender waits for the answer, so this only stores the attachment as it
+%% came. `fax_worker' converts it when it takes the fax from the queue.
+%%
+%% There is one answer for all the recipients, and the sender repeats the whole
+%% message after a temporary failure. So either every fax is saved or none is.
+%% @end
+%%------------------------------------------------------------------------------
+-spec save_faxes([state()], string()) -> {'ok' | 'error', string() | binary()}.
+save_faxes([#state{errors=[Error | _]} | _]=Faxes, _Reference) ->
+    lager:info("error processing message: ~s", [Error]),
+    report_errors(Faxes),
+    {'ok', <<"554 ", Error/binary>>};
+save_faxes([#state{filename='undefined'} | _]=Faxes, Reference) ->
+    report_errors([Fax#state{errors=[?ERROR_NO_ATTACHMENT]} || Fax <- Faxes]),
+    {'ok', Reference};
+save_faxes([#state{filename=Filename} | _]=Faxes, Reference) ->
     lager:debug("checking file ~s", [Filename]),
-    ContentType = kz_mime:from_filename(Filename),
-    case file:read_file(Filename) of
-        {'ok', Content} ->
-            case kz_fax_attachment:save_outbound(?KZ_FAXES_DB, Doc, Content, ContentType) of
-                {'ok', NewDoc} ->
-                    Updates = [{<<"pvt_job_status">>, <<"pending">>}
-                              ,{<<"pvt_modified">>, kz_time:now_s()}
-                              ],
-                    case kz_datamgr:save_doc(?KZ_FAXES_DB, kz_json:set_values(Updates, NewDoc)) of
-                        {'ok', NewerDoc} ->
-                            lager:debug("fax jobid ~s set to pending", [kz_doc:id(NewerDoc)]);
-                        {'error', Error} ->
-                            lager:debug("error ~p setting fax jobid ~s to pending",[Error, kz_doc:id(NewDoc)]),
-                            maybe_faxbox_log(State#state{errors=[Error]})
-                    end;
-                {'error', Error} ->
-                    lager:error("failed converting attachment with error: ~p", [Error]),
-                    Message = kz_term:to_binary(io_lib:format("error converting attachment ~s", [Filename])),
-                    maybe_faxbox_log(State#state{errors=[Message]})
-            end;
-        {'error', Error} ->
-            lager:error("failed to read file: ~s with error: ~p", [Filename, Error]),
-            Message = kz_term:to_binary(io_lib:format("error reading file ~s", [Filename])),
-            maybe_faxbox_log(State#state{errors=[Message]})
+    try
+        {'ok', Content} = file:read_file(Filename),
+        lists:foreach(fun(Fax) -> save_fax(Fax, Content) end, Faxes),
+        set_pending([kz_doc:id(Doc) || #state{doc=Doc} <- Faxes])
+    of
+        'ok' -> {'ok', Reference}
+    catch
+        _Class:Reason:ST ->
+            lager:error("failed to save fax from ~s: ~p", [Filename, Reason]),
+            kz_log:log_stacktrace(ST),
+            remove_faxes(Faxes),
+            %% the sender's mail server tries again, so this is not for the sender
+            report_errors([Fax#state{errors=[<<"error saving fax">>], has_smtp_errors='false'} || Fax <- Faxes]),
+            {'error', "451 Fax could not be saved, try again later"}
     end.
 
+-spec save_fax(state(), binary()) -> 'ok'.
+save_fax(#state{doc=Doc, filename=Filename}, Content) ->
+    case kz_fax_attachment:save_original(?KZ_FAXES_DB, Doc, Content, kz_mime:from_filename(Filename)) of
+        'ok' -> 'ok';
+        {'error', Error} -> throw(Error)
+    end.
+
+%% A pending fax can be sent at any moment. The faxes of a message are set to
+%% pending in one request, so that none is sent while another one still waits for
+%% a database that may not answer.
+-spec set_pending(kz_term:ne_binaries()) -> 'ok'.
+set_pending(JobIds) ->
+    Updates = [{<<"pvt_job_status">>, <<"pending">>}
+              ,{<<"pvt_modified">>, kz_time:now_s()}
+              ],
+    {'ok', Stored} = kz_datamgr:open_docs(?KZ_FAXES_DB, JobIds),
+    Docs = [kz_json:set_values(Updates, kz_json:get_json_value(<<"doc">>, Result)) || Result <- Stored],
+    {'ok', Saved} = kz_datamgr:save_docs(?KZ_FAXES_DB, Docs),
+    case [Result || Result <- Saved, kz_json:is_defined(<<"error">>, Result)] of
+        [] ->
+            lager:debug("fax jobids ~s set to pending", [kz_binary:join(JobIds)]),
+            'ok';
+        Errors -> throw({'not_pending', Errors})
+    end.
+
+-spec remove_faxes([state()]) -> 'ok'.
+remove_faxes(Faxes) ->
+    _ = kz_datamgr:del_docs(?KZ_FAXES_DB, [kz_doc:id(Doc) || #state{doc=Doc} <- Faxes]),
+    'ok'.
+
+-spec report_errors([state()]) -> 'ok'.
+report_errors([]) -> 'ok';
+report_errors(States) ->
+    _ = kz_process:spawn(fun() -> lists:foreach(fun maybe_faxbox_log/1, States) end),
+    'ok'.
 
 -spec maybe_system_report(state()) -> 'ok'.
 maybe_system_report(#state{faxbox='undefined', account_id='undefined'}=State) ->
@@ -436,17 +462,10 @@ faxdoc_to_proplist(JObj) ->
       ]
      ).
 
+%% Forget the message, not the session
 -spec reset(state()) -> state().
 reset(State) ->
-    State#state{owner_id = 'undefined'
-               ,owner_email = 'undefined'
-               ,faxbox_email = 'undefined'
-               ,faxbox = 'undefined'
-               ,original_number = 'undefined'
-               ,number = 'undefined'
-               ,account_id = 'undefined'
-               ,doc = 'undefined'
-               }.
+    State#state{from='undefined', recipients=[]}.
 
 -spec check_faxbox(state()) ->
           {'ok', state()} |
@@ -731,7 +750,6 @@ add_fax_document(#state{from=From
                        ,owner_email=OwnerEmail
                        ,number=FaxNumber
                        ,faxbox=FaxBoxDoc
-                       ,session_id=Id
                        }=State) ->
     FaxBoxId = kz_doc:id(FaxBoxDoc),
     AccountId = kz_doc:account_id(FaxBoxDoc),
@@ -766,7 +784,7 @@ add_fax_document(#state{from=From
               ,{<<"notifications">>, Notify}
               ,{<<"faxbox_id">>, FaxBoxId}
               ,{<<"folder">>, <<"outbox">>}
-              ,{<<"_id">>, Id}
+              ,{<<"_id">>, kz_binary:rand_hex(16)}
               ]),
 
     Doc = kz_json:set_values([{<<"pvt_type">>, <<"fax">>}

@@ -46,7 +46,7 @@ When the transmission fails, an error notification is generated indicating the c
 
 ## Kazoo Fax Converter And Attachment Storage Handling And Configuration
 
-If a document is submitted for an outbound fax request in a format unsuitable for faxing (word or OpenXML document, pdf or tiff in a non-faxable format), the attachment will be converted to a fax compliant tiff. The conversions by default will occur whenever a fax document is received via the API or fax_smtp server.
+If a document is submitted for an outbound fax request in a format unsuitable for faxing (word or OpenXML document, pdf or tiff in a non-faxable format), the attachment will be converted to a fax compliant tiff. By default a document that is received via the API is converted at once. One that comes from the `fax_smtp` server is stored as it is, and `fax_worker` converts it before it sends the fax.
 
 The parameters `store_fax_tiff`, `store_fax_pdf` and `store_fax_url` are used to dictate if the results of the conversions should be stored in the database, or if conversions should take place on the fly when a file in one of these formats are required. By default kazoo will store the original document, a faxable tiff version of the document, and a pdf generated from the faxable version of the document.
 

@@ -192,6 +192,20 @@ All notable changes to Reprise are recorded here. The format follows
   token is refused with a 401 without a crash in the log. Requests that need
   no token, such as a login, still work when an old one is sent along.
   `/v2/auth/tokeninfo` now answers 401 for such a token.
+- Email to fax: an email to several numbers is faxed to each of them, and so is
+  each email that a mail server sends over one connection. Only the last number
+  and the last email used to be faxed, although all of them were accepted. One
+  refused number no longer stops the others.
+- Email to fax: a message is answered once its faxes are in the queue, and with
+  a 451 when they cannot be saved, so that the sender's mail server tries again.
+  It used to be accepted first, and was lost if the save failed or the node
+  stopped. The attachment is converted when the fax is taken from the queue. If
+  that fails, the sender gets the email for a fax that was not sent. See "How A
+  Message Is Answered" in
+  [applications/fax/doc/faxbox.md](applications/fax/doc/faxbox.md).
+- `kazoo_fax`: a fax file that is made on demand is stored as the TIFF it is.
+  The original document used to be stored under its name, so the next attempt
+  to send the fax read that instead.
 
 ## [5.4.2] - 2026-12-18
 

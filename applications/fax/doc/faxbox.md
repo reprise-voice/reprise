@@ -60,6 +60,18 @@ Each entry of the faxbox's `smtp_permission_list` is one of these:
 
 An entry that is neither allows nobody, and is logged as a warning when it is read.
 
+#### How A Message Is Answered
+
+An email can go to several numbers, and each number gets a fax of its own. The numbers are checked one by one, so a number that is refused does not stop the others.
+
+The message is answered as soon as its faxes are in the queue, which is the `faxes` database, with the attachment as it came:
+
+* `250`: every fax is in the queue. A message without an attachment that can be faxed is also answered with `250`. No fax is sent then, and the error is reported as `report_smtp_errors` and `report_faxbox_system_errors` say.
+* `451`: a fax could not be saved, for example because the database did not answer. No fax is sent to any of the numbers, and the sender's mail server tries again later.
+* `554`: the message could not be read.
+
+The attachment is converted later, when a worker takes the fax from the queue and before it calls the number. If it cannot be converted, the fax counts as an attempt that failed. It is tried again as often as the faxbox's `retries` allow, and then the sender gets the email for a fax that was not sent.
+
 ## Notes about DNS configuration for use in email to fax
 
 ### Generated `smtp_email_address` Addresses
