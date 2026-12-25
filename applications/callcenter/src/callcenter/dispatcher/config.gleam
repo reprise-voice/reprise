@@ -19,6 +19,10 @@ import kazoo/kazoo.{type Kazoo}
 import kazoo/listener
 import kazoo/modb
 
+/// One second is finer than any of the timers needs and cheap: only an
+/// account with a caller in it has a dispatcher at all.
+pub const default_tick_ms = 1000
+
 /// What the dispatcher is, and the things it is given rather than finding
 /// for itself: the clock, so a test can hold time still, and its callers'
 /// actors, so this module does not depend on the ones that command them.
@@ -35,6 +39,9 @@ pub type Config {
     /// `system_config/callcenter.queue_refresh_s`: how often a queue
     /// document is read from the database rather than the cache.
     queue_refresh_s: Int,
+    /// How often the timers are looked at while anything is waiting:
+    /// `default_tick_ms` on a node.
+    tick_ms: Int,
     /// Gregorian seconds.
     now: fn() -> Int,
     /// Settle a caller's member message: the broker may forget them.
@@ -139,6 +146,7 @@ pub fn live(kz: Kazoo, account_id: String) -> Config {
       seconds if seconds > 0 -> seconds
       _invalid -> queue_doc.default_refresh_s
     },
+    tick_ms: default_tick_ms,
     now: modb.now,
     settle: fn(member: Member) { listener.ack(member.delivery) },
     lamp: fn(agent_id, state) {

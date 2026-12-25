@@ -16,11 +16,6 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 
-/// How often the timers are looked at while anything is waiting. One second
-/// is finer than any of them needs and cheap: only an account with a caller
-/// in it has a dispatcher at all.
-const tick_ms = 1000
-
 /// Everything that happens because time passed.
 pub fn tick(state: State) -> State {
   let now = state.config.now()
@@ -152,7 +147,7 @@ pub fn schedule(state: State) -> State {
   case state.ticking, timed(state) {
     True, _ | False, False -> state
     False, True -> {
-      let _ = process.send_after(state.ticks, tick_ms, Nil)
+      let _ = process.send_after(state.ticks, state.config.tick_ms, Nil)
       State(..state, ticking: True)
     }
   }

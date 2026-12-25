@@ -35,6 +35,7 @@ pub fn new() -> State {
       offer_grace_s: 5,
       default_no_answer_status: "on_break",
       queue_refresh_s: queue_doc.default_refresh_s,
+      tick_ms: config.default_tick_ms,
       now: kz.now,
       settle: fn(_member) { Nil },
       lamp: fn(_agent_id, _state) { Nil },
