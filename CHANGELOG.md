@@ -102,6 +102,13 @@ All notable changes to Reprise are recorded here. The format follows
 - `notifications` webhooks no longer send the link of a password reset, or the
   password of a new user, which only version 1 hooks still sent. An integration
   that took either from a webhook has to get it another way.
+- The preview of a notification goes to the user who asks for it and to nobody
+  else. It used to go to any address in the request, with the sender, the
+  subject and the text of the request, so any account could send email of its
+  own to anybody through the system's mail relay. An account also gets only 20
+  previews an hour (`previews_per_hour` in `system_config/crossbar.notifications`).
+  Update `teletype` and `crossbar` together. See "Preview a new template" in
+  [applications/crossbar/doc/notifications.md](applications/crossbar/doc/notifications.md).
 - Crossbar no longer logs the values it adds to response metadata, which
   included the account's API key.
 - Most of the places that logged auth tokens, API keys, basic auth credentials

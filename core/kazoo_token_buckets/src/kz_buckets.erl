@@ -239,7 +239,7 @@ start_bucket(App, Name, MaxTokens, FillRate, FillTime) ->
             lager:debug("bucket exists for (~s, ~s) already", [App, Name]),
             'exists';
         'false' ->
-            gen_server:call(?SERVER, {'start', App, Name, MaxTokens, FillRate, FillTime})
+            gen_server:call(?SERVER, {'start', App, Name, MaxTokens, FillRate, FillTime}, 5 * ?MILLISECONDS_IN_SECOND)
     end.
 
 -define(TOKEN_FORMAT_STRING, " ~20s | ~50.50s | ~15.15s | ~6.6s | ~20.20s |~n").
@@ -453,12 +453,12 @@ check_for_inactive_buckets() ->
           ,['$2']
           }],
     case [begin
-              kz_token_bucket:stop(Srv),
+              kz_token_bucket:stop_if_full(Srv),
               kz_term:to_binary(Srv)
           end
           || Srv <- ets:select(table_id(), MS)
          ]
     of
         [] -> 'ok';
-        L -> lager:debug("stopped servers ~s", [kz_binary:join(L)])
+        L -> lager:debug("asked idle servers ~s to stop if they are full", [kz_binary:join(L)])
     end.

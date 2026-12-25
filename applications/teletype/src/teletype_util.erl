@@ -37,6 +37,7 @@
 
         ,open_doc/3
         ,is_preview/1
+        ,set_preview_recipient/1
         ,read_preview_doc/1
         ,fix_timestamp/1, fix_timestamp/2, fix_timestamp/3
         ,timestamp_params/3
@@ -58,6 +59,7 @@
 -ifdef(TEST).
 -export([smtp_options/0, smtp_tls_options/4]).
 -export([trace_args/1]).
+-export([preview_emails/1]).
 -endif.
 
 -include("teletype.hrl").
@@ -69,6 +71,8 @@
 -define(NOTICE_ENABLED_BY_DEFAULT
        ,kapps_config:get_is_true(?APP_NAME, <<"notice_enabled_by_default">>, 'true')
        ).
+
+-define(PREVIEW_RECIPIENT, '$teletype_preview_recipient').
 
 -spec send_email(email_map(), kz_term:ne_binary(), rendered_templates()) ->
           'ok' | {'error', any()}.
@@ -83,7 +87,7 @@ send_email(Emails, Subject, RenderedTemplates, AccountId) ->
 -spec send_email(email_map(), kz_term:ne_binary(), rendered_templates(), kz_term:api_ne_binary(), attachments()) ->
           'ok' | {'error', any()}.
 send_email(Emails0, Subject, RenderedTemplates, AccountId, Attachments) ->
-    Emails = [{Key, lists:usort(KeyEmails)} || {Key, KeyEmails} <- Emails0, KeyEmails =/= 'undefined'],
+    Emails = [{Key, lists:usort(KeyEmails)} || {Key, KeyEmails} <- preview_emails(Emails0), KeyEmails =/= 'undefined'],
     ?LOG_DEBUG("emails: ~p", [Emails]),
     To = props:get_value(<<"to">>, Emails),
     From = props:get_ne_binary_value(<<"from">>, Emails),
@@ -954,6 +958,35 @@ read_preview_doc(File) ->
         {'error', _Reason}=E ->
             lager:debug("failed to read preview data from ~s: ~p", [PreviewFile, _Reason]),
             E
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Remember, for as long as this process handles the notification, that it
+%% is a preview and who it is for.
+%%
+%% Each template finds its recipients in its own way, some of them in the data of
+%% the notification, which whoever asks for a preview can write. They all send
+%% through `send_email/5', so that is where a preview is kept to its `To'.
+%% @end
+%%------------------------------------------------------------------------------
+-spec set_preview_recipient(kz_json:object()) -> 'ok'.
+set_preview_recipient(JObj) ->
+    _ = case is_preview(JObj) of
+            'false' -> erase(?PREVIEW_RECIPIENT);
+            'true' ->
+                To = check_address_value(kz_json:get_first_defined([<<"To">>, <<"to">>], JObj)),
+                put(?PREVIEW_RECIPIENT, {'to', To})
+        end,
+    'ok'.
+
+-spec preview_emails(email_map()) -> email_map().
+preview_emails(Emails) ->
+    case get(?PREVIEW_RECIPIENT) of
+        'undefined' -> Emails;
+        {'to', To} ->
+            [{<<"to">>, To}
+            | [Email || {Key, _}=Email <- Emails, not lists:member(Key, [<<"to">>, <<"cc">>, <<"bcc">>])]
+            ]
     end.
 
 -spec is_preview(kz_json:object()) -> boolean().

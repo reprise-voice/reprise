@@ -20,6 +20,34 @@
 -define(EMAILS_IN_DATAJOBJ_1(Type), ?TO_EMAILS([<<"another_address@test.com">>], Type)).
 -define(EMAILS_IN_DATAJOBJ_2(Type), ?TO_EMAILS([<<"another_address@test.com">>])).
 
+%% Templates find recipients of their own, and a preview must not reach them.
+preview_emails_test_() ->
+    Found = [{<<"to">>, [<<"stranger@example.net">>]}
+            ,{<<"cc">>, [<<"stranger@example.net">>]}
+            ,{<<"bcc">>, [<<"stranger@example.net">>]}
+            ,{<<"from">>, <<"no_reply@example.com">>}
+            ],
+    To = kz_json:from_list([{<<"email_addresses">>, [<<"ann@example.com">>]}]),
+    Send = fun(Notification) ->
+                   teletype_util:set_preview_recipient(kz_json:from_list(Notification)),
+                   teletype_util:preview_emails(Found)
+           end,
+    [{"a preview goes to its own recipient only"
+     ,?_assertEqual([{<<"to">>, [<<"ann@example.com">>]}, {<<"from">>, <<"no_reply@example.com">>}]
+                   ,Send([{<<"To">>, To}, {<<"Preview">>, 'true'}])
+                   )
+     }
+    ,{"one that names nobody goes to nobody"
+     ,?_assertEqual([{<<"to">>, 'undefined'}, {<<"from">>, <<"no_reply@example.com">>}], Send([{<<"Preview">>, 'true'}]))
+     }
+    ,{"the next notification goes to those its template found"
+     ,fun() ->
+              _ = Send([{<<"To">>, To}, {<<"Preview">>, 'true'}]),
+              ?assertEqual(Found, Send([{<<"To">>, To}]))
+      end
+     }
+    ].
+
 find_addresses_test_() ->
     [{"find_addresses for type " ++ kz_term:to_list(Type)
      ,generate_find_addresses_test(Type)
