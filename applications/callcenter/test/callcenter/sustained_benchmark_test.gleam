@@ -176,7 +176,9 @@ fn run_trace(telemetry_enabled: Bool) -> TraceSummary {
 
   let queue_docs = upto(queues) |> list.map(queue_document)
   let user_docs = upto(agents) |> list.map(user_document)
-  let c = cluster.new(queue_docs, user_docs)
+  // The two runs are compared offer by offer, and a timer firing halfway
+  // through the slower of them changes who is offered what.
+  let c = cluster.new_untimed(queue_docs, user_docs)
 
   // Start with 40 agents available and the rest busy so both queueing and
   // immediate offers are exercised deterministically.
@@ -409,6 +411,7 @@ pub fn saturation_and_records_backlog_visibility_test() {
         offer_grace_s: 5,
         default_no_answer_status: "on_break",
         queue_refresh_s: queue_doc.default_refresh_s,
+        tick_ms: dispatcher_config.default_tick_ms,
         now: c.kz.now,
         settle: fn(_) { Nil },
         lamp: fn(_, _) { Nil },

@@ -186,8 +186,26 @@ pub fn new_with(
   users: List(#(String, Value)),
   through: fn(Kazoo) -> Kazoo,
 ) -> Cluster {
-  build(queues, users, through, fn() { True })
+  build(
+    queues,
+    users,
+    through,
+    fn() { True },
+    dispatcher_config.default_tick_ms,
+  )
 }
+
+/// The same, with timers that only `tick` runs. The dispatcher's own run on
+/// real time, and land between a slow test's steps where a quick one has
+/// none.
+pub fn new_untimed(
+  queues: List(#(String, Value)),
+  users: List(#(String, Value)),
+) -> Cluster {
+  build(queues, users, fn(kz) { kz }, fn() { True }, an_hour_ms)
+}
+
+const an_hour_ms = 3_600_000
 
 /// The same, the dispatcher asking `fresh` whether it may still act for
 /// its shard (`callcenter/stall`).
@@ -196,7 +214,7 @@ pub fn new_fenced(
   users: List(#(String, Value)),
   fresh: fn() -> Bool,
 ) -> Cluster {
-  build(queues, users, fn(kz) { kz }, fresh)
+  build(queues, users, fn(kz) { kz }, fresh, dispatcher_config.default_tick_ms)
 }
 
 fn build(
@@ -204,6 +222,7 @@ fn build(
   users: List(#(String, Value)),
   through: fn(Kazoo) -> Kazoo,
   fresh: fn() -> Bool,
+  tick_ms: Int,
 ) -> Cluster {
   swap([])
   let fake = fake.new_with_views(views())
@@ -252,6 +271,7 @@ fn build(
         offer_grace_s: 5,
         default_no_answer_status: "on_break",
         queue_refresh_s: queue_doc.default_refresh_s,
+        tick_ms: tick_ms,
         now: kz.now,
         settle: fn(member: Member) {
           process.send(settled, Settle(member.call_id))
