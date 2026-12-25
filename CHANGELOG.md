@@ -19,6 +19,16 @@ All notable changes to Reprise are recorded here. The format follows
   often, 80% within 20 seconds unless it is changed. A wallboard can show the
   new numbers. See "Fetch a queue's totals for today" in
   [applications/crossbar/doc/queues.md](applications/crossbar/doc/queues.md).
+- `crossbar`: a `service_plans` API, where a superduper admin makes and changes
+  the plans of the master account or a reseller. Plans could be put on an
+  account before, but only written straight to the database. A cluster that has a saved
+  `autoload_modules` list needs
+  `sup crossbar_maintenance start_module cb_service_plans`. See
+  [applications/crossbar/doc/service_plans.md](applications/crossbar/doc/service_plans.md).
+- `kazoo_services`: a service plan can carry `entitlements`, and an account on
+  such a plan is enrolled in the capabilities it lists and in no others,
+  whatever its own enrollments or its reseller's overlay say. An account whose
+  plans have no `entitlements` keeps its own enrollments, as before.
 
 ### Changed
 
@@ -34,6 +44,12 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Security
 
+- `GET /accounts/{id}/services/available` with `details=true`, a filter or
+  `fields` gives a reseller's service plans whole, prices included, only to
+  that reseller and to a superduper admin. Any token for the account could read
+  them. Others now get the name, description, category and `entitlements` of
+  each plan. See
+  [applications/crossbar/doc/services.md](applications/crossbar/doc/services.md).
 - An account's API key is no longer added to the metadata of an account
   response (`include_api_key=true`, or `expose_api_key` in
   `crossbar.accounts`) when the token's restrictions deny

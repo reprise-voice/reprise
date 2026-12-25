@@ -51,6 +51,10 @@
         ,applications/2
         ,set_applications/2
         ]).
+-export([entitlements/1
+        ,entitlements/2
+        ,set_entitlements/2
+        ]).
 -export([grouping_category/1
         ,grouping_category/2
         ,set_grouping_category/2
@@ -97,6 +101,7 @@
 -define(RATEDECK_NAME, [?RATEDECK, <<"name">>]).
 -define(APPLICATIONS, <<"applications">>).
 -define(CATEGORY, <<"category">>).
+-define(ENTITLEMENTS, <<"entitlements">>).
 -define(MERGE, <<"merge">>).
 -define(MERGE_STRATEGY, [?MERGE, <<"strategy">>]).
 -define(MERGE_PRIORITY, [?MERGE, <<"priority">>]).
@@ -288,6 +293,28 @@ applications(JObj, Default) ->
 -spec set_applications(doc(), kz_json:object()) -> doc().
 set_applications(JObj, Applications) ->
     kz_json:set_value(?APPLICATIONS, Applications, JObj).
+
+%%------------------------------------------------------------------------------
+%% @doc The capabilities the plan enrolls an account in. A plan that has an
+%% empty object here enrolls it in none, which is not the same as a plan
+%% that does not have the key, so an empty object is not the default.
+%% @end
+%%------------------------------------------------------------------------------
+-spec entitlements(doc()) -> kz_json:object().
+entitlements(JObj) ->
+    entitlements(JObj, kz_json:new()).
+
+-spec entitlements(doc(), Default) -> Default | kz_json:object().
+entitlements(JObj, Default) ->
+    kz_json:get_json_value(?ENTITLEMENTS, JObj, Default).
+
+%%------------------------------------------------------------------------------
+%% @doc
+%% @end
+%%------------------------------------------------------------------------------
+-spec set_entitlements(doc(), kz_json:object()) -> doc().
+set_entitlements(JObj, Entitlements) ->
+    kz_json:set_value(?ENTITLEMENTS, Entitlements, JObj).
 
 %%------------------------------------------------------------------------------
 %% @doc

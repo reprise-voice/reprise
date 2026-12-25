@@ -1,0 +1,267 @@
+%%%-----------------------------------------------------------------------------
+%%% @copyright (C) 2010-2026, 2600Hz
+%%% @doc Accessors for `service_plan' document.
+%%% @end
+%%%-----------------------------------------------------------------------------
+-module(kzd_service_plan).
+
+-export([new/0]).
+-export([applications/1, applications/2, set_applications/2]).
+-export([asr/1, asr/2, set_asr/2]).
+-export([bookkeeper/1, bookkeeper/2, set_bookkeeper/2]).
+-export([bookkeeper_id/1, bookkeeper_id/2, set_bookkeeper_id/2]).
+-export([bookkeeper_type/1, bookkeeper_type/2, set_bookkeeper_type/2]).
+-export([bookkeeper_vendor_id/1, bookkeeper_vendor_id/2, set_bookkeeper_vendor_id/2]).
+-export([category/1, category/2, set_category/2]).
+-export([description/1, description/2, set_description/2]).
+-export([entitlements/1, entitlements/2, set_entitlements/2]).
+-export([im/1, im/2, set_im/2]).
+-export([limits/1, limits/2, set_limits/2]).
+-export([merge/1, merge/2, set_merge/2]).
+-export([merge_priority/1, merge_priority/2, set_merge_priority/2]).
+-export([merge_strategy/1, merge_strategy/2, set_merge_strategy/2]).
+-export([name/1, name/2, set_name/2]).
+-export([plan/1, plan/2, set_plan/2]).
+-export([ratedeck/1, ratedeck/2, set_ratedeck/2]).
+-export([ratedeck_id/1, ratedeck_id/2, set_ratedeck_id/2]).
+-export([ratedeck_name/1, ratedeck_name/2, set_ratedeck_name/2]).
+
+
+-include("kz_documents.hrl").
+
+-type doc() :: kz_json:object().
+-export_type([doc/0]).
+
+-define(SCHEMA, <<"service_plan">>).
+
+-spec new() -> doc().
+new() ->
+    kz_json_schema:default_object(?SCHEMA).
+
+-spec applications(doc()) -> kz_term:api_object().
+applications(Doc) ->
+    applications(Doc, 'undefined').
+
+-spec applications(doc(), Default) -> kz_json:object() | Default.
+applications(Doc, Default) ->
+    kz_json:get_json_value([<<"applications">>], Doc, Default).
+
+-spec set_applications(doc(), kz_json:object()) -> doc().
+set_applications(Doc, Applications) ->
+    kz_json:set_value([<<"applications">>], Applications, Doc).
+
+-spec asr(doc()) -> kz_term:api_object().
+asr(Doc) ->
+    asr(Doc, 'undefined').
+
+-spec asr(doc(), Default) -> kz_json:object() | Default.
+asr(Doc, Default) ->
+    kz_json:get_json_value([<<"asr">>], Doc, Default).
+
+-spec set_asr(doc(), kz_json:object()) -> doc().
+set_asr(Doc, Asr) ->
+    kz_json:set_value([<<"asr">>], Asr, Doc).
+
+-spec bookkeeper(doc()) -> kz_term:api_object().
+bookkeeper(Doc) ->
+    bookkeeper(Doc, 'undefined').
+
+-spec bookkeeper(doc(), Default) -> kz_json:object() | Default.
+bookkeeper(Doc, Default) ->
+    kz_json:get_json_value([<<"bookkeeper">>], Doc, Default).
+
+-spec set_bookkeeper(doc(), kz_json:object()) -> doc().
+set_bookkeeper(Doc, Bookkeeper) ->
+    kz_json:set_value([<<"bookkeeper">>], Bookkeeper, Doc).
+
+-spec bookkeeper_id(doc()) -> kz_term:api_binary().
+bookkeeper_id(Doc) ->
+    bookkeeper_id(Doc, 'undefined').
+
+-spec bookkeeper_id(doc(), Default) -> binary() | Default.
+bookkeeper_id(Doc, Default) ->
+    kz_json:get_binary_value([<<"bookkeeper">>, <<"id">>], Doc, Default).
+
+-spec set_bookkeeper_id(doc(), binary()) -> doc().
+set_bookkeeper_id(Doc, BookkeeperId) ->
+    kz_json:set_value([<<"bookkeeper">>, <<"id">>], BookkeeperId, Doc).
+
+-spec bookkeeper_type(doc()) -> kz_term:api_binary().
+bookkeeper_type(Doc) ->
+    bookkeeper_type(Doc, 'undefined').
+
+-spec bookkeeper_type(doc(), Default) -> binary() | Default.
+bookkeeper_type(Doc, Default) ->
+    kz_json:get_binary_value([<<"bookkeeper">>, <<"type">>], Doc, Default).
+
+-spec set_bookkeeper_type(doc(), binary()) -> doc().
+set_bookkeeper_type(Doc, BookkeeperType) ->
+    kz_json:set_value([<<"bookkeeper">>, <<"type">>], BookkeeperType, Doc).
+
+-spec bookkeeper_vendor_id(doc()) -> kz_term:api_binary().
+bookkeeper_vendor_id(Doc) ->
+    bookkeeper_vendor_id(Doc, 'undefined').
+
+-spec bookkeeper_vendor_id(doc(), Default) -> binary() | Default.
+bookkeeper_vendor_id(Doc, Default) ->
+    kz_json:get_binary_value([<<"bookkeeper">>, <<"vendor_id">>], Doc, Default).
+
+-spec set_bookkeeper_vendor_id(doc(), binary()) -> doc().
+set_bookkeeper_vendor_id(Doc, BookkeeperVendorId) ->
+    kz_json:set_value([<<"bookkeeper">>, <<"vendor_id">>], BookkeeperVendorId, Doc).
+
+-spec category(doc()) -> kz_term:api_binary().
+category(Doc) ->
+    category(Doc, 'undefined').
+
+-spec category(doc(), Default) -> binary() | Default.
+category(Doc, Default) ->
+    kz_json:get_binary_value([<<"category">>], Doc, Default).
+
+-spec set_category(doc(), binary()) -> doc().
+set_category(Doc, Category) ->
+    kz_json:set_value([<<"category">>], Category, Doc).
+
+-spec description(doc()) -> kz_term:api_binary().
+description(Doc) ->
+    description(Doc, 'undefined').
+
+-spec description(doc(), Default) -> binary() | Default.
+description(Doc, Default) ->
+    kz_json:get_binary_value([<<"description">>], Doc, Default).
+
+-spec set_description(doc(), binary()) -> doc().
+set_description(Doc, Description) ->
+    kz_json:set_value([<<"description">>], Description, Doc).
+
+-spec entitlements(doc()) -> kz_term:api_object().
+entitlements(Doc) ->
+    entitlements(Doc, 'undefined').
+
+-spec entitlements(doc(), Default) -> kz_json:object() | Default.
+entitlements(Doc, Default) ->
+    kz_json:get_json_value([<<"entitlements">>], Doc, Default).
+
+-spec set_entitlements(doc(), kz_json:object()) -> doc().
+set_entitlements(Doc, Entitlements) ->
+    kz_json:set_value([<<"entitlements">>], Entitlements, Doc).
+
+-spec im(doc()) -> kz_term:api_object().
+im(Doc) ->
+    im(Doc, 'undefined').
+
+-spec im(doc(), Default) -> kz_json:object() | Default.
+im(Doc, Default) ->
+    kz_json:get_json_value([<<"im">>], Doc, Default).
+
+-spec set_im(doc(), kz_json:object()) -> doc().
+set_im(Doc, Im) ->
+    kz_json:set_value([<<"im">>], Im, Doc).
+
+-spec limits(doc()) -> kz_term:api_object().
+limits(Doc) ->
+    limits(Doc, 'undefined').
+
+-spec limits(doc(), Default) -> kz_json:object() | Default.
+limits(Doc, Default) ->
+    kz_json:get_json_value([<<"limits">>], Doc, Default).
+
+-spec set_limits(doc(), kz_json:object()) -> doc().
+set_limits(Doc, Limits) ->
+    kz_json:set_value([<<"limits">>], Limits, Doc).
+
+-spec merge(doc()) -> kz_term:api_object().
+merge(Doc) ->
+    merge(Doc, 'undefined').
+
+-spec merge(doc(), Default) -> kz_json:object() | Default.
+merge(Doc, Default) ->
+    kz_json:get_json_value([<<"merge">>], Doc, Default).
+
+-spec set_merge(doc(), kz_json:object()) -> doc().
+set_merge(Doc, Merge) ->
+    kz_json:set_value([<<"merge">>], Merge, Doc).
+
+-spec merge_priority(doc()) -> kz_term:api_integer().
+merge_priority(Doc) ->
+    merge_priority(Doc, 'undefined').
+
+-spec merge_priority(doc(), Default) -> integer() | Default.
+merge_priority(Doc, Default) ->
+    kz_json:get_integer_value([<<"merge">>, <<"priority">>], Doc, Default).
+
+-spec set_merge_priority(doc(), integer()) -> doc().
+set_merge_priority(Doc, MergePriority) ->
+    kz_json:set_value([<<"merge">>, <<"priority">>], MergePriority, Doc).
+
+-spec merge_strategy(doc()) -> kz_term:api_binary().
+merge_strategy(Doc) ->
+    merge_strategy(Doc, 'undefined').
+
+-spec merge_strategy(doc(), Default) -> binary() | Default.
+merge_strategy(Doc, Default) ->
+    kz_json:get_binary_value([<<"merge">>, <<"strategy">>], Doc, Default).
+
+-spec set_merge_strategy(doc(), binary()) -> doc().
+set_merge_strategy(Doc, MergeStrategy) ->
+    kz_json:set_value([<<"merge">>, <<"strategy">>], MergeStrategy, Doc).
+
+-spec name(doc()) -> kz_term:api_ne_binary().
+name(Doc) ->
+    name(Doc, 'undefined').
+
+-spec name(doc(), Default) -> kz_term:ne_binary() | Default.
+name(Doc, Default) ->
+    kz_json:get_ne_binary_value([<<"name">>], Doc, Default).
+
+-spec set_name(doc(), kz_term:ne_binary()) -> doc().
+set_name(Doc, Name) ->
+    kz_json:set_value([<<"name">>], Name, Doc).
+
+-spec plan(doc()) -> kz_term:api_object().
+plan(Doc) ->
+    plan(Doc, 'undefined').
+
+-spec plan(doc(), Default) -> kz_json:object() | Default.
+plan(Doc, Default) ->
+    kz_json:get_json_value([<<"plan">>], Doc, Default).
+
+-spec set_plan(doc(), kz_json:object()) -> doc().
+set_plan(Doc, Plan) ->
+    kz_json:set_value([<<"plan">>], Plan, Doc).
+
+-spec ratedeck(doc()) -> kz_term:api_object().
+ratedeck(Doc) ->
+    ratedeck(Doc, 'undefined').
+
+-spec ratedeck(doc(), Default) -> kz_json:object() | Default.
+ratedeck(Doc, Default) ->
+    kz_json:get_json_value([<<"ratedeck">>], Doc, Default).
+
+-spec set_ratedeck(doc(), kz_json:object()) -> doc().
+set_ratedeck(Doc, Ratedeck) ->
+    kz_json:set_value([<<"ratedeck">>], Ratedeck, Doc).
+
+-spec ratedeck_id(doc()) -> kz_term:api_binary().
+ratedeck_id(Doc) ->
+    ratedeck_id(Doc, 'undefined').
+
+-spec ratedeck_id(doc(), Default) -> binary() | Default.
+ratedeck_id(Doc, Default) ->
+    kz_json:get_binary_value([<<"ratedeck">>, <<"id">>], Doc, Default).
+
+-spec set_ratedeck_id(doc(), binary()) -> doc().
+set_ratedeck_id(Doc, RatedeckId) ->
+    kz_json:set_value([<<"ratedeck">>, <<"id">>], RatedeckId, Doc).
+
+-spec ratedeck_name(doc()) -> kz_term:api_binary().
+ratedeck_name(Doc) ->
+    ratedeck_name(Doc, 'undefined').
+
+-spec ratedeck_name(doc(), Default) -> binary() | Default.
+ratedeck_name(Doc, Default) ->
+    kz_json:get_binary_value([<<"ratedeck">>, <<"name">>], Doc, Default).
+
+-spec set_ratedeck_name(doc(), binary()) -> doc().
+set_ratedeck_name(Doc, RatedeckName) ->
+    kz_json:set_value([<<"ratedeck">>, <<"name">>], RatedeckName, Doc).

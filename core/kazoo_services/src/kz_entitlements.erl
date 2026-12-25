@@ -23,6 +23,7 @@
 
 -ifdef(TEST).
 -export([calculate_entitlements/2
+        ,planned_entitlements/3
         ,ancestors/1
         ]).
 
@@ -81,7 +82,10 @@ overlay_entitlements(<<AccountId/binary>>) ->
     ResellerId = kz_services_reseller:get_id(AccountId),
     overlay_entitlements({ResellerId, AccountId});
 overlay_entitlements({ResellerId, ResellerId}) ->
-    open_entitlements(ResellerId);
+    planned_entitlements(open_entitlements(ResellerId)
+                        ,kz_json:new()
+                        ,kz_services_entitlements:fetch(ResellerId)
+                        );
 overlay_entitlements({ResellerId, AccountId}) ->
     OverlayEntitlements = kz_doc:public_fields(open_entitlements(ResellerId, entitlements_id(AccountId)), 'false'),
     AcctEntitlements = open_entitlements(AccountId),
@@ -89,9 +93,22 @@ overlay_entitlements({ResellerId, AccountId}) ->
     lager:debug("calc overlay from reseller: ~s for acct: ~s", [ResellerId, AccountId]),
     lager:debug("overlay ~p", [OverlayEntitlements]),
     lager:debug("acct ~p", [AcctEntitlements]),
-    lager:debug("acct overlay ~p", [kz_json:merge(AcctEntitlements, OverlayEntitlements)]),
 
-    kz_json:merge(AcctEntitlements, OverlayEntitlements).
+    AccountEntitlements = planned_entitlements(AcctEntitlements
+                                              ,OverlayEntitlements
+                                              ,kz_services_entitlements:fetch(AccountId)
+                                              ),
+    lager:debug("acct overlay ~p", [AccountEntitlements]),
+    AccountEntitlements.
+
+%% The account's own document with its reseller's overlay over it. When any
+%% of the account's service plans lists entitlements, the enrollments of
+%% those plans replace the ones in both.
+-spec planned_entitlements(kzd_entitlements:doc(), kz_json:object(), kz_term:api_object()) -> kzd_entitlements:doc().
+planned_entitlements(AcctEntitlements, OverlayEntitlements, 'undefined') ->
+    kz_json:merge(AcctEntitlements, OverlayEntitlements);
+planned_entitlements(AcctEntitlements, OverlayEntitlements, PlanEnrollments) ->
+    kzd_entitlements:set_enrollments(kz_json:merge(AcctEntitlements, OverlayEntitlements), PlanEnrollments).
 
 -spec entitlements(kz_term:ne_binary() | overlay_account(), kz_term:api_ne_binary()) -> kzd_entitlements:doc().
 entitlements(AccountId, 'undefined') ->
@@ -151,9 +168,6 @@ filter_capabilities(AcctEntitlementsJObj
     %% enrollment itself (vs the account enrolling itself) Maybe track
     %% account_id in Acc so we could fetch entitlements-{ACCOUNT_ID}
     %% in parent db?
-
-
-    %% TODO: include service plan entitlements object in calculating entitlements
 
     ParentCapabilities = kzd_entitlements:capabilities(ParentEntitlements),
     lager:info("parent caps: ~p", [ParentCapabilities]),

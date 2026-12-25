@@ -1,0 +1,120 @@
+{
+    "$schema": "http://json-schema.org/draft-04/schema#",
+    "_id": "service_plan",
+    "description": "A plan a reseller offers its accounts: the features it turns on and, optionally, what it charges for",
+    "properties": {
+        "applications": {
+            "description": "The applications available to an account on the plan, by application ID",
+            "type": "object"
+        },
+        "asr": {
+            "description": "Speech recognition settings of an account on the plan",
+            "type": "object"
+        },
+        "bookkeeper": {
+            "description": "Which bookkeeper invoices the plan",
+            "properties": {
+                "id": {
+                    "description": "ID of the bookkeeper document",
+                    "type": "string"
+                },
+                "type": {
+                    "description": "The kind of bookkeeper",
+                    "type": "string"
+                },
+                "vendor_id": {
+                    "description": "ID of the account that has the bookkeeper document",
+                    "type": "string"
+                }
+            },
+            "type": "object"
+        },
+        "category": {
+            "description": "Groups plans in a list",
+            "maxLength": 128,
+            "type": "string"
+        },
+        "description": {
+            "description": "What the plan is, for the person choosing one",
+            "maxLength": 1024,
+            "type": "string"
+        },
+        "entitlements": {
+            "additionalProperties": {
+                "properties": {
+                    "enabled": {
+                        "description": "Whether the plan includes the capability",
+                        "type": "boolean"
+                    }
+                },
+                "required": [
+                    "enabled"
+                ],
+                "type": "object"
+            },
+            "description": "The capabilities an account on the plan is enrolled in, by capability ID. An account on a plan with this object has no other enrollments. A plan without it leaves an account's own enrollments alone",
+            "type": "object"
+        },
+        "im": {
+            "description": "Messaging settings and rates of an account on the plan",
+            "type": "object"
+        },
+        "limits": {
+            "description": "Trunk and call limits of an account on the plan, unless the account has its own",
+            "type": "object"
+        },
+        "merge": {
+            "description": "How the plan is combined with others on the same account",
+            "properties": {
+                "priority": {
+                    "description": "Order among plans with the same strategy",
+                    "type": "integer"
+                },
+                "strategy": {
+                    "description": "Name of the merge strategy",
+                    "enum": [
+                        "simple",
+                        "recursive",
+                        "cumulative"
+                    ],
+                    "type": "string"
+                }
+            },
+            "type": "object"
+        },
+        "name": {
+            "description": "A friendly name for the plan",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+        },
+        "plan": {
+            "additionalProperties": {
+                "additionalProperties": {
+                    "$ref": "service_plan.item"
+                },
+                "type": "object"
+            },
+            "description": "What the plan charges for, by category and then by item. A plan without prices leaves it out",
+            "type": "object"
+        },
+        "ratedeck": {
+            "description": "The ratedeck that prices an account's calls",
+            "properties": {
+                "id": {
+                    "description": "ID of the ratedeck",
+                    "type": "string"
+                },
+                "name": {
+                    "description": "Name of the ratedeck",
+                    "type": "string"
+                }
+            },
+            "type": "object"
+        }
+    },
+    "required": [
+        "name"
+    ],
+    "type": "object"
+}
