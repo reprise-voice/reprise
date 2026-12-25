@@ -655,7 +655,7 @@ get_request_body(#{read_fun := ReadFun, read_options := Opts}=Params, Body, {'mo
     get_request_body(Params, iolist_to_binary([Body, Data]), ReadFun(Req1, Opts));
 get_request_body(_, Acc, {'ok', Data, Req1}) ->
     Body = iolist_to_binary([Acc, Data]),
-    lager:debug("received request body payload (size: ~b bytes)", [size(Body)]),
+    lager:debug("received request body payload (size: ~b bytes)", [byte_size(Body)]),
     {'ok', Body, Req1}.
 
 -type get_json_return() :: {'undefined', cowboy_req:req()} | decode_json_return().
@@ -1756,7 +1756,7 @@ create_json_chunk_response(Req, Context, JObjs, StartedChunk) ->
 do_encode_to_json(JObjs) ->
     Encoded = kz_json:encode(JObjs),
     %% remove first "[" and last "]" from json
-    binary:part(Encoded, 1, size(Encoded) - 2).
+    binary:part(Encoded, 1, byte_size(Encoded) - 2).
 
 %%------------------------------------------------------------------------------
 %% @doc Convert JSON and save to CSV file if resut is JSON boject, otherwise

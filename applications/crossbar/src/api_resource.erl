@@ -1014,10 +1014,10 @@ to_binary(Req, Context, Accept) ->
 
 -spec get_range(kz_term:ne_binary(), binary()) -> range_response().
 get_range(Data, <<>>) ->
-    FileLength = size(Data),
+    FileLength = byte_size(Data),
     {Data, 0, FileLength-1, FileLength, FileLength};
 get_range(Data, RangeHeader) ->
-    FileLength = size(Data),
+    FileLength = byte_size(Data),
     lager:debug("received range header ~p for file size ~p", [RangeHeader, FileLength]),
     {Start, End} = case cow_http_hd:parse_range(RangeHeader) of
                        {'bytes', [{S, 'infinity'}]} -> {S, FileLength};
