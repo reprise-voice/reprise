@@ -76,6 +76,91 @@ reset_disabled_test_() ->
 
 disabled_user() -> user([{<<"enabled">>, 'false'}]).
 
+%% Nor must it be a way around the checks a login makes on the account and on
+%% where the request comes from.
+reset_account_test_() ->
+    Refused = {'not_found', 'not_found'},
+    Expired = [{<<"pvt_trial_expires">>, 1}],
+    Proxies = [{<<"allowed_proxy_ips">>, [<<"10.0.0.1">>]}],
+    mocked([{"a user of a disabled account gets no reset"
+            ,?_assertEqual(Refused, reset_in(account([{<<"pvt_enabled">>, 'false'}]), [], []))
+            }
+           ,{"nor does one of an expired account", ?_assertEqual(Refused, reset_in(account(Expired), [], []))}
+           ,{"nor does one whose account does not allow the proxy"
+            ,?_assertEqual(Refused, reset_in(account(Proxies), [], [<<"10.0.0.2">>]))
+            }
+           ,{"nor does one who does not allow it", ?_assertEqual(Refused, reset_in(account([]), Proxies, [<<"10.0.0.2">>]))}
+           ,{"one who comes through an allowed proxy does"
+            ,?_assertEqual({'found', 'found'}, reset_in(account(Proxies), Proxies, [<<"10.0.0.1">>]))
+            }
+           ]).
+
+%% The link is in an email, and must not keep giving out tokens.
+reset_once_test_() ->
+    NotFound = fun() -> response(use(reset_id())) end,
+    mocked([{"a reset gives a token, and is deleted"
+            ,?_assertMatch({'success', {_, <<"1-reset">>}, _}, token([], {'ok', kz_json:new()}))
+            }
+           ,{"one that another request used first does not"
+            ,[fun() ->
+                      {Status, _, Claims} = token([], Deleted),
+                      ?assertEqual({'error', 'undefined'}, {Status, Claims})
+              end
+              || Deleted <- [{'ok', kz_json:from_list([{<<"error">>, <<"conflict">>}])}
+                            ,{'error', 'conflict'}
+                            ,{'error', 'not_found'}
+                            ,{'error', 'timeout'}
+                            ,'failed'
+                            ]
+             ]
+            }
+           ,{"a user who only allows some proxies gets a token for those"
+            ,fun() ->
+                     {'success', _, Claims} = token([{<<"allowed_proxy_ips">>, [<<"10.0.0.1">>]}], {'ok', kz_json:new()}),
+                     ?assert(kz_json:is_true(<<"should_check_originating_proxy">>, Claims))
+             end
+            }
+           ,{"one who allows any gets a token for any"
+            ,fun() ->
+                     {'success', _, Claims} = token([], {'ok', kz_json:new()}),
+                     ?assertNot(kz_json:is_true(<<"should_check_originating_proxy">>, Claims))
+             end
+            }
+           ,{"the answer to a used one is that of one never sent"
+            ,fun() ->
+                     answer_with([], user([]), {'error', 'not_found'}, []),
+                     NeverSent = NotFound(),
+                     put('reset', sent()),
+                     put('deleted', {'error', 'conflict'}),
+                     {_, _, Message} = NeverSent,
+                     Used = cb_user_auth:post(use(reset_id()), <<"recovery">>),
+                     ?assertMatch({'error', 400, _}, response(Used)),
+                     ?assertEqual(without_reset_id(Message), without_reset_id(cb_context:response(Used)))
+             end
+            }
+           ]).
+
+%% Each reset_id is random, and is in the answer.
+without_reset_id({'error', {Code, Message, Errors}}) ->
+    {Code, Message, kz_json:delete_key([<<"user">>, <<"not_found">>, <<"cause">>], Errors)}.
+
+%% Uses a reset, given what deleting it answers: the status, the reset that was
+%% deleted, and the claims of the token if there is one.
+token(UserProps, Deleted) ->
+    answer_with([], user(UserProps), sent(), []),
+    put('proxy_ips', [<<"10.0.0.1">>]),
+    put('deleted', Deleted),
+    _ = [erase(Key) || Key <- ['account', 'deleted_reset', 'claims']],
+    Context = cb_user_auth:post(use(reset_id()), <<"recovery">>),
+    {cb_context:resp_status(Context), get('deleted_reset'), get('claims')}.
+
+account(Props) -> kz_json:from_list([{<<"_id">>, ?ACCOUNT_ID} | Props]).
+
+reset_in(Account, UserProps, ProxyIPs) ->
+    put('account', Account),
+    put('proxy_ips', ProxyIPs),
+    reset(UserProps, []).
+
 %% Asks for a reset, then uses one that was sent.
 reset(UserProps, Methods) ->
     User = user(UserProps),
@@ -109,7 +194,11 @@ user(Props) ->
                       ]).
 
 sent() ->
-    {'ok', kz_json:from_list([{<<"pvt_userid">>, ?USER_ID}, {<<"pvt_created">>, kz_time:now_s()}])}.
+    {'ok', kz_json:from_list([{<<"_id">>, reset_id()}
+                             ,{<<"_rev">>, <<"1-reset">>}
+                             ,{<<"pvt_userid">>, ?USER_ID}
+                             ,{<<"pvt_created">>, kz_time:now_s()}
+                             ])}.
 
 %% Making the mocks takes seconds on a slow machine, and a test may take five.
 %% So they are made once for all the tests, outside of them, and answer with
@@ -124,9 +213,29 @@ mock() ->
     meck:expect('crossbar_auth', 'log_failed_auth', fun(_, _, _, _) -> 'ok' end),
     meck:expect('crossbar_auth', 'log_failed_auth', fun(_, _, _, _, _) -> 'ok' end),
     meck:expect('kz_datamgr', 'get_results', fun(_, _, _) -> {'ok', [kz_json:from_list([{<<"doc">>, User}]) || User <- get('users')]} end),
-    meck:expect('kz_datamgr', 'open_cache_doc', fun(_, _) -> {'ok', get('user')} end),
-    meck:expect('kz_datamgr', 'open_cache_doc', fun(_, _, _) -> {'ok', get('user')} end),
+    meck:expect('kz_datamgr', 'open_cache_doc', fun(_, Id) -> open(Id) end),
+    meck:expect('kz_datamgr', 'open_cache_doc', fun(_, Id, _) -> open(Id) end),
+    meck:expect('kz_datamgr', 'save_doc', fun(_, Doc) -> {'ok', Doc} end),
+    meck:expect('kz_datamgr', 'del_doc'
+               ,fun(MoDb, Doc) ->
+                        put('deleted_reset', {MoDb, kz_doc:revision(Doc)}),
+                        get('deleted')
+                end
+               ),
+    meck:expect('crossbar_auth', 'create_auth_token'
+               ,fun(Context, 'cb_user_auth') ->
+                        put('claims', kz_json:get_json_value(<<"Claims">>, cb_context:doc(Context))),
+                        Context
+                end
+               ),
     meck:expect('kazoo_modb', 'open_doc', fun(_, _) -> get('reset') end).
+
+open(?ACCOUNT_ID) ->
+    case get('account') of
+        'undefined' -> {'ok', account([])};
+        Account -> {'ok', Account}
+    end;
+open(_UserId) -> {'ok', get('user')}.
 
 %% The users with the username, the user a reset is for, what the lookup of the
 %% reset finds, and the methods other applications sign users in with.
@@ -147,7 +256,14 @@ asked() ->
 
 ask() ->
     Req = kz_json:from_list([{<<"username">>, <<"ann">>}]),
-    cb_user_auth:maybe_load_user_doc_by_username(?ACCOUNT_ID, cb_context:set_doc(cb_context:new(), Req)).
+    Context = cb_context:set_proxy_ips(cb_context:set_doc(cb_context:new(), Req), proxy_ips()),
+    cb_user_auth:maybe_load_user_doc_by_username(?ACCOUNT_ID, Context).
+
+proxy_ips() ->
+    case get('proxy_ips') of
+        'undefined' -> [];
+        ProxyIPs -> ProxyIPs
+    end.
 
 used() ->
     case cb_context:resp_status(use(reset_id())) of
@@ -159,6 +275,7 @@ use(ResetId) ->
     Context = cb_context:setters(cb_context:new()
                                 ,[{fun cb_context:set_req_nouns/2, [{<<"user_auth">>, [<<"recovery">>]}]}
                                  ,{fun cb_context:set_req_data/2, kz_json:from_list([{<<"reset_id">>, ResetId}])}
+                                 ,{fun cb_context:set_proxy_ips/2, proxy_ips()}
                                  ,{fun cb_context:set_resp_status/2, 'success'}
                                  ]
                                 ),
