@@ -44,6 +44,42 @@ expiration_test_() ->
      end
     }.
 
+%% Whoever sends a request decides what is in the token, so none of these may
+%% crash the caller.
+malformed_test_() ->
+    {'setup'
+    ,fun setup/0
+    ,fun kz_auth_test_util:cleanup/1
+    ,fun(Key) ->
+             [{Title, ?_assertEqual({'error', Error}, kz_auth:validate_token(Token))}
+              || {Title, Error, Token} <- malformed(Key)
+             ]
+     end
+    }.
+
+malformed(Key) ->
+    Header = <<"{\"alg\":\"RS256\"}">>,
+    [{"a token without dots", 'invalid_jwt', <<"0123456789abcdef">>}
+    ,{"an empty token", 'invalid_jwt', <<>>}
+    ,{"three parts that are not base64url", 'invalid_jwt', <<"!!!.???.***">>}
+    ,{"three parts of a length base64url cannot have", 'invalid_jwt', <<"a.b.c">>}
+    ,{"three empty parts", 'invalid_jwt', <<"..">>}
+    ,{"a header that is not JSON", 'invalid_jwt', unsigned(<<"hello">>, <<"{}">>)}
+    ,{"a payload that is not JSON", 'invalid_jwt', unsigned(Header, <<"hello">>)}
+    ,{"a header that is not an object", 'invalid_jwt', unsigned(<<"[]">>, <<"{}">>)}
+    ,{"a payload that is not an object", 'invalid_jwt', unsigned(Header, <<"1">>)}
+    ,{"a header without an algorithm", 'invalid_jwt', unsigned(<<"{}">>, <<"{}">>)}
+    ,{"a signature that is not base64url", 'invalid_jwt'
+     ,<<(kz_base64url:encode(Header))/binary, ".", (kz_base64url:encode(<<"{}">>))/binary, ".!!!">>
+     }
+    ,{"an algorithm that has no public key to check with", 'algorithm_not_supported'
+     ,kz_auth_test_util:sign_jwt(Key, [{<<"alg">>, <<"HS256">>}], [{<<"iss">>, <<"kazoo">>}])
+     }
+    ].
+
+unsigned(Header, Payload) ->
+    kz_binary:join([kz_base64url:encode(Part) || Part <- [Header, Payload, <<"signature">>]], <<".">>).
+
 setup() ->
     kz_auth_test_util:setup(),
     kz_auth_test_util:rsa_key().

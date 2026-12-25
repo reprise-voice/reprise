@@ -27,10 +27,11 @@
 -define(ALG_RS512, <<"RS512">>).
 -define(ALG_HS256, <<"HS256">>).
 
+%% what verify_signature/1 can check: HS256 has no public key, so it is only
+%% for tokens made here for somebody else
 -define(ALGORITHMS, [?ALG_RS256
                     ,?ALG_RS384
                     ,?ALG_RS512
-                    ,?ALG_HS256
                     ]).
 
 -define(DEFAULT_ALGORITHM, ?ALG_RS256).
@@ -99,6 +100,9 @@ verify_header(#{header := #{<<"alg">> := Alg}}=Token) ->
     end;
 verify_header(#{header := #{<<"typ">> := _Typ}}=Token) ->
     lager:info("invalid jwt typ header ~p", [_Typ]),
+    Token#{verify_result => 'false', verify_error => 'invalid_jwt'};
+verify_header(#{}=Token) ->
+    lager:info("jwt header names no algorithm"),
     Token#{verify_result => 'false', verify_error => 'invalid_jwt'}.
 
 -spec verify_signature(map()) -> map().
@@ -337,19 +341,43 @@ set_provider(Token) -> Token.
 parse(<<JWTToken/binary>>) ->
     case binary:split(JWTToken, <<".">>, ['global']) of
         [Header, Payload, Signature] ->
-            Map = #{header => kz_json:to_map(kz_json:decode(kz_base64url:decode(Header)))
-                   ,payload => kz_json:to_map(kz_json:decode(kz_base64url:decode(Payload)))
-                   ,signature => kz_base64url:decode(Signature)
+            parse(JWTToken, Header, Payload, Signature);
+        _Parts ->
+            lager:info("unable to parse jwt: it has ~b parts instead of 3", [length(_Parts)]),
+            {'error', 'invalid_jwt'}
+    end.
+
+%% The token comes from whoever sent the request, so any part of it can be
+%% anything. The log says what is wrong with it, never what it holds.
+-spec parse(kz_term:ne_binary(), binary(), binary(), binary()) ->
+          {'ok', jwt()} |
+          {'error', 'invalid_jwt'}.
+parse(JWTToken, Header, Payload, Signature) ->
+    try {decode_object(Header), decode_object(Payload), kz_base64url:decode(Signature)} of
+        {#{}=HeaderMap, #{}=PayloadMap, SignatureBin} ->
+            Map = #{header => HeaderMap
+                   ,payload => PayloadMap
+                   ,signature => SignatureBin
                    ,header64 => Header
                    ,payload64 => Payload
                    ,signature64 => Signature
                    ,original => JWTToken
                    },
             {'ok', set_provider(Map)};
-        _ ->
-            lager:info("unable to parse jwt: ~s", [JWTToken]),
+        _Else ->
+            lager:info("unable to parse jwt: the header or payload is not a JSON object"),
+            {'error', 'invalid_jwt'}
+    catch
+        _E:_R ->
+            lager:info("unable to parse jwt: a part is not base64url, or not JSON"),
             {'error', 'invalid_jwt'}
     end.
+
+%% kz_json:decode/1 would log the text it cannot decode and answer with an
+%% empty object
+-spec decode_object(binary()) -> any().
+decode_object(Part) ->
+    kz_json:to_map(kz_json:unsafe_decode(kz_base64url:decode(Part))).
 
 %% JWT = {Header}.{Payload}.{Signature}
 -type parsed_token() :: #{header := map() %% parsed Header
