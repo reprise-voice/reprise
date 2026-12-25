@@ -155,7 +155,9 @@ websocket_handle({'text', Data}, Context) ->
     Msg    = kz_json:delete_key(<<"action">>, JObj),
 
     case blackhole_socket_callback:recv({Action, Msg}, Context) of
-        {'ok', NewContext} -> {'ok', NewContext, 'hibernate'};
+        {'ok', NewContext} ->
+            blackhole_scope:schedule_refresh(Context, NewContext),
+            {'ok', NewContext, 'hibernate'};
         'error' -> {'ok', Context, 'hibernate'}
     end;
 websocket_handle('ping', Context) ->
@@ -168,11 +170,26 @@ websocket_handle(_Other, Context) ->
 
 -spec websocket_info(any(), bh_context:context()) ->
           {'ok', bh_context:context()} |
-          {'reply', {'text', binary()} | 'pong', bh_context:context()}.
+          {'reply', {'text', binary()} | {'close', 1000..4999, binary()} | 'ping' | 'pong', bh_context:context()}.
 websocket_info({'$gen_cast', _}, Context) ->
     {'ok', Context};
 websocket_info({'send_data', Data}, Context) ->
-    {'reply', {'text', kz_json:encode(Data)}, Context};
+    case blackhole_scope:wants(Context, Data) of
+        'true' -> {'reply', {'text', kz_json:encode(Data)}, Context};
+        'false' -> {'ok', Context}
+    end;
+websocket_info('refresh_scope', Context) ->
+    blackhole_scope:start_refresh(Context),
+    {'ok', Context};
+websocket_info({'scope_refreshed', _Ref, 'process', _Pid, Answer}, Context) ->
+    case blackhole_scope:refreshed(Context, Answer) of
+        {'ok', NewContext} ->
+            blackhole_scope:schedule_refresh(),
+            {'ok', NewContext};
+        'gone' ->
+            lager:info("the key of session ~s has been withdrawn", [bh_context:websocket_session_id(Context)]),
+            {'reply', {'close', 1008, <<"token withdrawn">>}, Context}
+    end;
 websocket_info('pong', Context) ->
     {'reply', 'pong', Context};
 websocket_info('keep_alive', Context) ->

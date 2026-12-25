@@ -22,6 +22,7 @@
 
 -export([register_views/0
         ,register_views_now/0
+        ,within_limit/2
         ]).
 
 -define(APP, 'callcenter').
@@ -52,6 +53,20 @@ register_views_now() ->
             catch
                 _E:_R -> 'ok'
             end
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Whether `Bucket' has been asked for no more than `PerMinute' times a
+%% minute on this node, counting this time.
+%% @end
+%%------------------------------------------------------------------------------
+-spec within_limit(binary(), pos_integer()) -> boolean().
+within_limit(Bucket, PerMinute) ->
+    case loaded('kz_buckets') of
+        'false' -> 'true';
+        'true' ->
+            _ = kz_buckets:start_bucket(<<"callcenter">>, Bucket, PerMinute, PerMinute, 'minute'),
+            kz_buckets:consume_tokens(<<"callcenter">>, Bucket, 1)
     end.
 
 -spec loaded(atom()) -> boolean().

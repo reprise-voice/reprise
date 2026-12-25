@@ -260,7 +260,7 @@ fn agent(
 
 /// One agent as the listing shows them: who they are, what they chose, and
 /// what their phones are doing.
-fn summary(
+pub fn summary(
   kz: Kazoo,
   account_id: String,
   user: Value,

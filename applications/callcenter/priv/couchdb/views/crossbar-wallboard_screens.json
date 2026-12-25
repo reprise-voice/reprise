@@ -1,0 +1,27 @@
+{
+    "_id": "_design/wallboard_screens",
+    "kazoo": {
+        "view_map": [
+            {
+                "classification": "account"
+            }
+        ]
+    },
+    "language": "javascript",
+    "views": {
+        "crossbar_listing": {
+            "map": [
+                "function(doc) {",
+                "  if (doc.pvt_type != 'wallboard_screen' || doc.pvt_deleted) return;",
+                "  emit(doc._id, {",
+                "    'id': doc._id,",
+                "    'name': doc.name,",
+                "    'wallboard_id': doc.wallboard_id,",
+                "    'queue_id': doc.queue_id,",
+                "    'last_seen': doc.pvt_last_seen",
+                "  });",
+                "}"
+            ]
+        }
+    }
+}

@@ -4,4 +4,5 @@
     - 'applications/blackhole/doc/haproxy.md'
     - 'applications/blackhole/doc/maintenance.md'
     - 'applications/blackhole/doc/ping.md'
+    - 'applications/blackhole/doc/scoped_keys.md'
     - 'applications/blackhole/doc/troubleshooting.md'

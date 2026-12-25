@@ -1,0 +1,96 @@
+paths:
+  /accounts/{ACCOUNT_ID}/wallboard_screens:
+    get:
+      operationId: GetAccountsAccountIdWallboardScreens
+      parameters:
+        - $ref: '../oas3-parameters.yml#/auth_token_header'
+        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
+      responses:
+        200:
+          description: Successful operation
+      summary: Get all wallboard_screens
+      tags:
+        - wallboard_screens
+    put:
+      operationId: PutAccountsAccountIdWallboardScreens
+      parameters:
+        - $ref: '../oas3-parameters.yml#/auth_token_header'
+        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '../oas3-schemas.yml#/wallboard_screens'
+      responses:
+        200:
+          description: Successful operation
+        403:
+          description: Not an account administrator or a superduper administrator
+      summary: Add an instance of wallboard_screens
+      tags:
+        - wallboard_screens
+  /accounts/{ACCOUNT_ID}/wallboard_screens/{WALLBOARD_SCREEN_ID}:
+    delete:
+      operationId: DeleteAccountsAccountIdWallboardScreensWallboardScreenId
+      parameters:
+        - $ref: '../oas3-parameters.yml#/auth_token_header'
+        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
+        - $ref: '../oas3-parameters.yml#/WALLBOARD_SCREEN_ID'
+      responses:
+        200:
+          description: Successful operation
+        403:
+          description: Not an account administrator or a superduper administrator
+      summary: Delete an instance of wallboard_screens
+      tags:
+        - wallboard_screens
+    get:
+      operationId: GetAccountsAccountIdWallboardScreensWallboardScreenId
+      parameters:
+        - $ref: '../oas3-parameters.yml#/auth_token_header'
+        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
+        - $ref: '../oas3-parameters.yml#/WALLBOARD_SCREEN_ID'
+      responses:
+        200:
+          description: Successful operation
+      summary: Get a wallboard_screens by ID
+      tags:
+        - wallboard_screens
+    patch:
+      operationId: PatchAccountsAccountIdWallboardScreensWallboardScreenId
+      parameters:
+        - $ref: '../oas3-parameters.yml#/auth_token_header'
+        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
+        - $ref: '../oas3-parameters.yml#/WALLBOARD_SCREEN_ID'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '../oas3-schemas.yml#/wallboard_screens'
+      responses:
+        200:
+          description: Successful operation
+        403:
+          description: Not an account administrator or a superduper administrator
+      summary: Patch specific fields of wallboard_screens
+      tags:
+        - wallboard_screens
+    post:
+      operationId: PostAccountsAccountIdWallboardScreensWallboardScreenId
+      parameters:
+        - $ref: '../oas3-parameters.yml#/auth_token_header'
+        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
+        - $ref: '../oas3-parameters.yml#/WALLBOARD_SCREEN_ID'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '../oas3-schemas.yml#/wallboard_screens'
+      responses:
+        200:
+          description: Successful operation
+        403:
+          description: Not an account administrator or a superduper administrator
+      summary: Update an instance of wallboard_screens
+      tags:
+        - wallboard_screens

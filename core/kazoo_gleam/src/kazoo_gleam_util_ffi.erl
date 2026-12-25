@@ -14,6 +14,7 @@
 -module(kazoo_gleam_util_ffi).
 
 -export([digest/1
+        ,sha256/1
         ,secure_compare/2
         ,from_iso8601/1
         ,atom_name/1
@@ -24,6 +25,11 @@
 digest(Content) ->
     <<Head:4/binary, _/binary>> = crypto:hash('md5', Content),
     string:lowercase(binary:encode_hex(Head)).
+
+%% @doc The SHA-256 of a string, in lowercase hexadecimal.
+-spec sha256(binary()) -> binary().
+sha256(Content) ->
+    string:lowercase(binary:encode_hex(crypto:hash('sha256', Content))).
 
 %% @doc Compare two secrets in time that depends on their length but not on
 %% where they first differ.

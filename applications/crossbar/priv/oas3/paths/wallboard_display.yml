@@ -1,0 +1,24 @@
+paths:
+  /wallboard_display:
+    get:
+      operationId: GetWallboardDisplay
+      parameters:
+        - $ref: '../oas3-parameters.yml#/wallboard_key_header'
+      responses:
+        200:
+          description: Successful operation
+        401:
+          description: The key is not one, or its screen has been removed
+      summary: Get what a wallboard screen shows
+      tags:
+        - wallboard_display
+    put:
+      operationId: PutWallboardDisplay
+      responses:
+        200:
+          description: Successful operation
+        429:
+          description: Too many codes asked for from this address
+      summary: Ask for a code to pair a wallboard screen with
+      tags:
+        - wallboard_display

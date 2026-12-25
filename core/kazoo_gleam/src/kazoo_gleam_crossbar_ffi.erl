@@ -29,6 +29,8 @@
         ,req_value/2
         ,req_param/2
         ,query_string/1
+        ,req_header/2
+        ,client_ip/1, client_ip/4
         ,account_id/1
         ,db_name/1
         ,account_modb/1
@@ -146,6 +148,111 @@ req_param(Context, Key) ->
 -spec query_string(context()) -> map().
 query_string(?FAKE(Map)) -> maps:get(<<"query_string">>, Map, #{});
 query_string(Context) -> as_map(read(Context, 'query_string', #{})).
+
+%% @doc A header of the request, by its name in lower case.
+-spec req_header(context(), binary()) -> {'ok', binary()} | {'error', 'nil'}.
+req_header(?FAKE(Map), Name) ->
+    text(maps:get(Name, maps:get(<<"req_headers">>, Map, #{}), 'undefined'));
+req_header(Context, Name) ->
+    case read(Context, 'req_headers', #{}) of
+        #{Name := Value} -> text(Value);
+        _ -> {'error', 'nil'}
+    end.
+
+%% @doc The address the request came from, for telling callers apart.
+%% `cb_context:client_ip/1' is not that: behind a proxy it is the whole
+%% `X-Forwarded-For' header, which starts with whatever the caller sent.
+-spec client_ip(context()) -> {'ok', binary()} | {'error', 'nil'}.
+client_ip(?FAKE(Map)) -> text(maps:get(<<"client_ip">>, Map, 'undefined'));
+client_ip(Context) ->
+    case read(Context, 'proxy_ips', []) of
+        [Peer | _] ->
+            Forwarded = case req_header(Context, <<"x-forwarded-for">>) of
+                            {'ok', Header} -> Header;
+                            {'error', 'nil'} -> <<>>
+                        end,
+            {'ok', client_ip(Peer, Forwarded, checks_proxies(), fun is_listed_proxy/1)};
+        _ -> text(read(Context, 'client_ip', 'undefined'))
+    end.
+
+%% @doc The same, from the address that connected and what it said.
+%%
+%% Each proxy adds the address it was called from to the end of the header,
+%% so it is read from the end, past the proxies that are listed. A header is
+%% believed when it comes from a listed proxy, from a private address, which
+%% nobody on the internet has, or from anybody if Crossbar is set not to
+%% check. An IPv6 address is cut to its /64, which is what one caller has.
+-spec client_ip(binary(), binary(), boolean(), fun((binary()) -> boolean())) -> binary().
+client_ip(Peer, Forwarded, Checks, IsListed) ->
+    Hops = [string:trim(Hop) || Hop <- binary:split(Forwarded, <<",">>, ['global'])],
+    Client = case not Checks
+                 orelse IsListed(Peer)
+                 orelse is_private(address(Peer))
+             of
+                 'true' -> last_unlisted(lists:reverse(Hops), Peer, IsListed);
+                 'false' -> Peer
+             end,
+    network(address(Client), Client).
+
+%% What is not an address ends the search: nothing before it can be trusted.
+-spec last_unlisted([binary()], binary(), fun((binary()) -> boolean())) -> binary().
+last_unlisted([], Nearest, _IsListed) -> Nearest;
+last_unlisted([Hop | Hops], Nearest, IsListed) ->
+    case address(Hop) of
+        'undefined' -> Nearest;
+        _Address ->
+            case IsListed(Hop) of
+                'true' -> last_unlisted(Hops, Hop, IsListed);
+                'false' -> Hop
+            end
+    end.
+
+-spec address(binary()) -> inet:ip_address() | 'undefined'.
+address(Text) ->
+    case inet:parse_strict_address(binary_to_list(Text)) of
+        {'ok', Address} -> Address;
+        {'error', _} -> 'undefined'
+    end.
+
+-spec is_private(inet:ip_address() | 'undefined') -> boolean().
+is_private({127, _, _, _}) -> 'true';
+is_private({10, _, _, _}) -> 'true';
+is_private({172, B, _, _}) when B >= 16, B =< 31 -> 'true';
+is_private({192, 168, _, _}) -> 'true';
+is_private({0, 0, 0, 0, 0, 0, 0, 1}) -> 'true';
+is_private({A, _, _, _, _, _, _, _}) -> A band 16#FE00 =:= 16#FC00;
+is_private(_) -> 'false'.
+
+-spec network(inet:ip_address() | 'undefined', binary()) -> binary().
+network({A, B, C, D, _, _, _, _}, _Client) ->
+    <<(list_to_binary(inet:ntoa({A, B, C, D, 0, 0, 0, 0})))/binary, "/64">>;
+network(_Address, Client) -> Client.
+
+-spec checks_proxies() -> boolean().
+checks_proxies() ->
+    case kazoo_gleam_ffi:config_get_string(<<"crossbar">>, <<"check_reverse_proxies">>, <<"true">>) of
+        <<"false">> -> 'false';
+        _ -> 'true'
+    end.
+
+%% @doc Whether an address is one of `crossbar.reverse_proxies'.
+-spec is_listed_proxy(binary()) -> boolean().
+is_listed_proxy(Address) ->
+    try kapps_config:get(<<"crossbar">>, <<"reverse_proxies">>) of
+        Proxies when is_list(Proxies) ->
+            lists:any(fun(Proxy) ->
+                              kz_network_utils:verify_cidr(Address, kz_network_utils:to_cidr(Proxy))
+                      end
+                     ,Proxies
+                     );
+        _ -> 'false'
+    catch
+        _E:_R -> 'false'
+    end.
+
+-spec text(any()) -> {'ok', binary()} | {'error', 'nil'}.
+text(<<_, _/binary>>=Text) -> {'ok', Text};
+text(_Other) -> {'error', 'nil'}.
 
 %% @doc The account the request is against, which is not the account the
 %% token belongs to.

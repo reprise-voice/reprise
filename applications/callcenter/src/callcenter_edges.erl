@@ -42,6 +42,7 @@
 %% `kz_module:application_integrations/1' takes.
 -define(INTEGRATIONS
        ,[{'bh_callcenter', 'blackhole_maintenance', 'start_module'}
+        ,{'bh_wallboard_screens', 'blackhole_maintenance', 'start_module'}
         ,{'webhooks_callcenter', 'webhooks_maintenance', 'start_module'}
         ]
        ).

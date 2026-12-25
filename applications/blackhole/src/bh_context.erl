@@ -51,6 +51,7 @@
 
 -export([async_reply/1, set_async_reply/2]).
 -export([authorized/1, set_authorized/1]).
+-export([scope/1, set_scope/2]).
 
 -include("blackhole.hrl").
 
@@ -77,6 +78,7 @@
                     ,resp_data :: kz_term:api_object() | '_'
                     ,async_reply = 'false' :: boolean() | '_'
                     ,authorized = 'false' :: boolean() | '_'
+                    ,scope :: blackhole_scope:scope() | 'undefined' | '_'
                     }).
 
 -type context() :: #bh_context{}.
@@ -203,6 +205,19 @@ authorized(#bh_context{authorized=Authorized}) ->
 -spec set_authorized(context()) -> context().
 set_authorized(#bh_context{}=Context) ->
     Context#bh_context{authorized = 'true'}.
+
+%%------------------------------------------------------------------------------
+%% @doc What a socket opened with an application's own key is limited to. A
+%% socket opened with a Kazoo token has none. See {@link blackhole_scope}.
+%% @end
+%%------------------------------------------------------------------------------
+-spec scope(context()) -> blackhole_scope:scope() | 'undefined'.
+scope(#bh_context{scope=Scope}) ->
+    Scope.
+
+-spec set_scope(context(), blackhole_scope:scope()) -> context().
+set_scope(#bh_context{}=Context, #{}=Scope) ->
+    Context#bh_context{scope=Scope}.
 
 %%------------------------------------------------------------------------------
 %% @doc

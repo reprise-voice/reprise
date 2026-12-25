@@ -2,9 +2,10 @@
 ////
 //// A wallboard is the settings of a screen that shows live queues to a
 //// room: which queues, which numbers, and the limits at which a number
-//// changes colour. It is an ordinary account document and nothing in the
-//// call center reads one; the client drawing the board does, and takes the
-//// numbers themselves from `queues`, `agents` and the blackhole events.
+//// changes colour. It is an ordinary account document. The client drawing
+//// the board reads it, and takes the numbers themselves from `queues`,
+//// `agents` and the blackhole events. A television with nobody signed in to
+//// it is answered both by `cb_wallboard_display`.
 ////
 //// Who may do what is as it is for a queue (`cb_queues`): anybody with a
 //// token for the account reads the boards, and only an account

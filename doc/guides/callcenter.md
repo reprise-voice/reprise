@@ -22,6 +22,8 @@ it are in [applications/callcenter/README.md](../../applications/callcenter/READ
 - **Wallboards**: the settings of screens that show live queues to a room,
   kept with the `wallboards` API
   ([applications/crossbar/doc/wallboards.md](../../applications/crossbar/doc/wallboards.md)).
+  A television can show one with nobody signed in to it
+  ([applications/crossbar/doc/wallboard_screens.md](../../applications/crossbar/doc/wallboard_screens.md)).
 - Live state over the API and blackhole, eavesdrop, whisper and pickup for
   administrators.
 

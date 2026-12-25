@@ -234,6 +234,24 @@ pub fn query_string(context: Context) -> Value {
   doc.from_dynamic(ffi_query_string(context))
 }
 
+/// A header of the request, by its name in lower case.
+///
+/// A noun with keys of its own reads them from a header of its own. Crossbar
+/// takes whatever is in `X-Auth-Token` for one of Kazoo's tokens, and crashes
+/// on one that is not before the noun is asked.
+pub fn req_header(context: Context, name: String) -> Option(String) {
+  option.from_result(ffi_req_header(context, name))
+}
+
+/// The address the request came from, for telling callers apart: behind a
+/// proxy, the one the proxy was called from and not one the caller made up.
+/// Callers behind a proxy that Crossbar does not know of
+/// (`crossbar.reverse_proxies`), and that has a public address, all have the
+/// proxy's.
+pub fn client_ip(context: Context) -> Option(String) {
+  option.from_result(ffi_client_ip(context))
+}
+
 /// The account the request is against, which is not the account the token
 /// belongs to.
 pub fn account_id(context: Context) -> Option(String) {
@@ -479,6 +497,12 @@ fn ffi_req_value(context: Context, path: List(String)) -> Result(Dynamic, Nil)
 
 @external(erlang, "kazoo_gleam_crossbar_ffi", "req_param")
 fn ffi_req_param(context: Context, key: String) -> Result(Dynamic, Nil)
+
+@external(erlang, "kazoo_gleam_crossbar_ffi", "req_header")
+fn ffi_req_header(context: Context, name: String) -> Result(String, Nil)
+
+@external(erlang, "kazoo_gleam_crossbar_ffi", "client_ip")
+fn ffi_client_ip(context: Context) -> Result(String, Nil)
 
 @external(erlang, "kazoo_gleam_crossbar_ffi", "query_string")
 fn ffi_query_string(context: Context) -> Dynamic

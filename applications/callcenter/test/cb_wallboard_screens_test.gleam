@@ -1,0 +1,110 @@
+//// Adding a television with its code, and changing what it shows.
+
+import gleam/list
+import gleam/result
+import gleam/string
+import kazoo/crossbar.{type Context}
+import kazoo/doc.{type Value}
+import kazoo/kazoo.{type Kazoo}
+import kazoo/testing/fake
+
+import callcenter/screens
+import cb_wallboard_screens
+import support/screen_store.{account, sales, support}
+
+@external(erlang, "crossbar_context_ffi", "context")
+fn context_as(
+  account_id: String,
+  account_admin: Bool,
+  superduper_admin: Bool,
+) -> Context
+
+@external(erlang, "crossbar_context_ffi", "with_verb")
+fn with_verb(context: Context, verb: String) -> Context
+
+@external(erlang, "crossbar_context_ffi", "validation_errors")
+fn validation_errors(context: Context) -> List(#(List(String), String))
+
+const screen = "1c3e5a7b9d0f2a4c6e8b0d1f3a5c7e90"
+
+/// An administrator's request. Outside a release the schema passes the
+/// document the context has, which is what the body would have become.
+fn ask(kz: Kazoo, verb: String, body: List(#(String, Value))) -> Context {
+  context_as(account, True, False)
+  |> with_verb(verb)
+  |> crossbar.set_doc(doc.object([#("name", doc.String("Lobby")), ..body]))
+  |> crossbar.set_resp_status_success
+  |> cb_wallboard_screens.validate_with(kz, _, case verb {
+    "PUT" -> []
+    _ -> [screen]
+  })
+}
+
+pub fn allowed_methods_test() {
+  assert cb_wallboard_screens.allowed_methods([]) == ["GET", "PUT"]
+  assert cb_wallboard_screens.allowed_methods([screen])
+    == ["GET", "POST", "PATCH", "DELETE"]
+  assert !cb_wallboard_screens.resource_exists([screen, "key"])
+}
+
+pub fn a_screen_is_added_with_its_code_test() {
+  let kz = fake.kazoo(screen_store.new())
+  let assert Ok(#(code, key)) = screens.ask(kz)
+  let typed = string.lowercase(screens.shown_code(code.code))
+  let checked =
+    ask(kz, "PUT", [
+      #("code", doc.String(typed)),
+      #("queue_id", doc.String(support)),
+    ])
+  assert crossbar.is_success(checked)
+  let document = crossbar.doc(checked)
+  assert doc.get(document, ["code"]) == Error(Nil)
+  assert doc.get_string(document, ["pvt_type"]) == Ok(screens.doc_type)
+  assert kazoo.is_id(doc.get_string(document, ["_id"]) |> result.unwrap(""))
+
+  // Outside a release Crossbar saves nothing, so it is saved here.
+  let _ = cb_wallboard_screens.put_with(kz, checked)
+  let assert Ok(_) = kz.datamgr.save_doc(kazoo.account_db(account), document)
+  let assert Ok(screens.Paired(paired, ..)) = screens.place(kz, key)
+  assert Ok(paired.id) == doc.get_string(document, ["_id"])
+}
+
+pub fn a_screen_is_not_added_without_a_good_code_test() {
+  let kz = fake.kazoo(screen_store.new())
+  let refused = fn(body) { validation_errors(ask(kz, "PUT", body)) }
+  assert refused([]) == [#(["code"], "required")]
+  assert refused([#("code", doc.String("BCDF-2345"))])
+    == [#(["code"], "not_found")]
+  assert refused([#("code", doc.String("nonsense"))])
+    == [#(["code"], "not_found")]
+}
+
+/// Two administrators, one code: both were checked before either was saved.
+pub fn the_second_to_type_a_code_in_is_refused_test() {
+  let kz = fake.kazoo(screen_store.new())
+  let assert Ok(#(code, _)) = screens.ask(kz)
+  let body = [#("code", doc.String(code.code))]
+  let one = ask(kz, "PUT", body)
+  let two = ask(kz, "PUT", body)
+  assert validation_errors(cb_wallboard_screens.put_with(kz, one)) == []
+  assert validation_errors(cb_wallboard_screens.put_with(kz, two))
+    == [#(["code"], "not_found")]
+}
+
+pub fn what_a_screen_shows_has_to_be_there_test() {
+  let kz = fake.kazoo(screen_store.new())
+  let board = #("wallboard_id", doc.String(screen_store.support_board))
+  let queue = #("queue_id", doc.String(sales))
+  list.each(["POST", "PATCH"], fn(verb) {
+    let refused = fn(body) { validation_errors(ask(kz, verb, body)) }
+    assert refused([]) == []
+    assert refused([board]) == []
+    assert refused([queue]) == []
+    assert refused([board, queue]) == [#(["queue_id"], "disallowed")]
+    assert refused([#("queue_id", doc.String("gone"))])
+      == [#(["queue_id"], "not_found")]
+    // A queue is not a wallboard.
+    assert refused([#("wallboard_id", doc.String(sales))])
+      == [#(["wallboard_id"], "not_found")]
+  })
+}

@@ -18637,6 +18637,30 @@
   'maxLength': 1
   'minLength': 1
   'type': string
+'wallboard_screens':
+  'description': |-
+    Wallboard screens - a television that shows a wallboard with nobody signed in to it
+  'properties':
+    'code':
+      'description': The code the screen is showing. Needed to add a screen, and not kept
+      'type': string
+    'name':
+      'description': A friendly name for the screen, such as where it hangs
+      'maxLength': 128
+      'minLength': 1
+      'type': string
+    'queue_id':
+      'description': |-
+        ID of the one queue to show, in place of a saved wallboard. With neither, the screen shows every queue of the account
+      'minLength': 1
+      'type': string
+    'wallboard_id':
+      'description': ID of the wallboard to show
+      'minLength': 1
+      'type': string
+  'required':
+    - name
+  'type': object
 'wallboards':
   'description': |-
     Wallboards - the settings of a screen that shows live call queues to a room

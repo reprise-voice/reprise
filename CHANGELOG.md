@@ -20,6 +20,19 @@ All notable changes to Reprise are recorded here. The format follows
   new numbers. See "Fetch a queue's totals for today" in
   [applications/crossbar/doc/queues.md](applications/crossbar/doc/queues.md).
 
+- `callcenter`: a television can show a wallboard with nobody signed in to
+  it. It shows a code from `/v2/wallboard_display`, an account administrator
+  adds it with that code at `/v2/accounts/{id}/wallboard_screens`, and it
+  then has a key that reads its own board's queues and nothing else, until it
+  is removed. After an upgrade, refresh the account databases' views so that
+  the screens can be listed. See
+  [applications/crossbar/doc/wallboard_screens.md](applications/crossbar/doc/wallboard_screens.md)
+  and
+  [applications/crossbar/doc/wallboard_display.md](applications/crossbar/doc/wallboard_display.md).
+- `blackhole`: an application can hand out websocket keys of its own that are
+  limited to what the application allows. See
+  [applications/blackhole/doc/scoped_keys.md](applications/blackhole/doc/scoped_keys.md).
+
 ### Changed
 
 - `callcenter`: a user on a queue is an agent. They used to need a

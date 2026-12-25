@@ -12,14 +12,17 @@
 import callcenter/system
 
 /// The nouns this application claims.
-pub const modules = ["cb_queues", "cb_agents", "cb_wallboards"]
+pub const modules = [
+  "cb_queues", "cb_agents", "cb_wallboards", "cb_wallboard_screens",
+  "cb_wallboard_display",
+]
 
 /// Claim the nouns and register the views. Called once, while the
 /// application starts, after `mark_kazoo_app`.
 pub fn start() -> Nil {
   start_modules(modules)
   register_views()
-  system.log("registered the queues, agents and wallboards API")
+  system.log("registered the queues, agents, wallboards and screens API")
 }
 
 fn start_modules(modules: List(String)) -> Nil {
