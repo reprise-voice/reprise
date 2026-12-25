@@ -1,0 +1,53 @@
+{
+    "_": {
+        "wallboard_screens": [
+            {
+                "allowed_accounts": ["{AUTH_ACCOUNT_ID}"],
+                "rules": {
+                    "*": ["GET"]
+                }
+            }
+        ],
+        "wallboards": [
+            {
+                "allowed_accounts": ["{AUTH_ACCOUNT_ID}"],
+                "rules": {
+                    "*": ["GET"]
+                }
+            }
+        ],
+        "queues": [
+            {
+                "allowed_accounts": ["{AUTH_ACCOUNT_ID}"],
+                "rules": {
+                    "/": ["GET"],
+                    "*/status": ["GET"],
+                    "*/stats": ["GET"]
+                }
+            }
+        ],
+        "agents": [
+            {
+                "allowed_accounts": ["{AUTH_ACCOUNT_ID}"],
+                "rules": {
+                    "/": ["GET"]
+                }
+            }
+        ],
+        "blackhole": [
+            {
+                "allowed_accounts": ["{AUTH_ACCOUNT_ID}"],
+                "rules": {
+                    "callcenter/#": ["GET"]
+                }
+            }
+        ],
+        "_": [
+            {
+                "rules": {
+                    "#": []
+                }
+            }
+        ]
+    }
+}

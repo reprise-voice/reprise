@@ -16,6 +16,13 @@ pub fn digest_test() {
   assert util.digest("") == util.digest("")
 }
 
+/// The hash of nothing, as FIPS 180-4 gives it.
+pub fn sha256_test() {
+  assert util.sha256("")
+    == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  assert util.sha256("a") != util.sha256("b")
+}
+
 pub fn secure_compare_test() {
   assert util.secure_compare("s3cret", "s3cret")
   assert !util.secure_compare("s3cret", "s3crets")

@@ -24,6 +24,7 @@
 -export([setters/2
         ,auth_token/1, set_auth_token/2
         ,auth_account_id/1, set_auth_account_id/2
+        ,auth_doc/1, set_auth_doc/2
         ,bindings/1, set_bindings/2
         ,client_bindings/1
         ,bindings_from_json/1
@@ -61,6 +62,7 @@
 
 -record(bh_context, {auth_token = <<>> :: kz_term:api_binary() | '_'
                     ,auth_account_id :: kz_term:api_binary() | '_'
+                    ,auth_doc :: kz_term:api_object() | '_'
                     ,bindings = [] :: bindings() | '_'
                     ,websocket_session_id :: kz_term:api_binary() | '_'
                     ,websocket_pid :: kz_term:api_pid() | '_'
@@ -187,6 +189,18 @@ auth_account_id(#bh_context{auth_account_id=AuthBy}) ->
 -spec set_auth_account_id(context(), kz_term:ne_binary()) -> context().
 set_auth_account_id(#bh_context{}=Context, AuthBy) ->
     Context#bh_context{auth_account_id=AuthBy}.
+
+%%------------------------------------------------------------------------------
+%% @doc The claims of the token the socket was authenticated with.
+%% @end
+%%------------------------------------------------------------------------------
+-spec auth_doc(context()) -> kz_term:api_object().
+auth_doc(#bh_context{auth_doc=AuthDoc}) ->
+    AuthDoc.
+
+-spec set_auth_doc(context(), kz_json:object()) -> context().
+set_auth_doc(#bh_context{}=Context, AuthDoc) ->
+    Context#bh_context{auth_doc=AuthDoc}.
 
 -spec is_superduper_admin(context()) -> boolean().
 is_superduper_admin(#bh_context{auth_account_id=AccountId}) ->

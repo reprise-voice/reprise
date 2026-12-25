@@ -114,6 +114,7 @@ authenticate_token(Req, HandlerOpts, Context, Token) ->
             AccountId = kz_json:get_ne_value(<<"account_id">>, JObj),
             Setters = [{fun bh_context:set_auth_token/2, Token}
                       ,{fun bh_context:set_auth_account_id/2, AccountId}
+                      ,{fun bh_context:set_auth_doc/2, JObj}
                       ,fun bh_context:set_authorized/1
                       ],
             bh_context:setters(Context, Setters);

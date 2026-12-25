@@ -67,6 +67,25 @@ Now, when someone logs into this account (via user\_auth) and who's user\_doc is
 
 The following sections break down what's happening here.
 
+#### Websockets
+
+The rules also apply to a websocket opened with the token, when they have an entry named `blackhole`. It is written as an endpoint's is. Each rule is an event binding ([websockets.md](websockets.md)) with `/` in place of its dots, and `GET` allows subscribing to it:
+
+```json
+{
+    "blackhole": [
+        {
+            "allowed_accounts": ["{AUTH_ACCOUNT_ID}"],
+            "rules": {
+                "callcenter/#": ["GET"]
+            }
+        }
+    ]
+}
+```
+
+A socket with such an entry may subscribe to what the rules allow, unsubscribe and ping, and nothing else. Without the entry, websockets are not restricted, whatever the rest of the rules say. The catch-all endpoint `_` does not count as one. The rules are read for each action, so a subscription made before they changed stays until the socket closes.
+
 #### Template structure
 
 Each template can have different rules for different authentication methods and user privilege levels.

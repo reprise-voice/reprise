@@ -89,6 +89,7 @@ curl -v -X GET \
         "user_auth_recovery",
         "users",
         "vmboxes",
+        "wallboard_screens",
         "wallboards",
         "webhook_attempts",
         "webhooks",

@@ -30,6 +30,21 @@ All notable changes to Reprise are recorded here. The format follows
   whatever its own enrollments or its reseller's overlay say. An account whose
   plans have no `entitlements` keeps its own enrollments, as before.
 
+- `callcenter`: a television can show a wallboard with nobody signed in to
+  it. It shows a code from `/v2/wallboard_display`, an account administrator
+  adds it with that code at `/v2/accounts/{id}/wallboard_screens`, and it is
+  then given a token of its own. Token restrictions, installed when the
+  application starts, let that token read the account's queues, agents and
+  wallboards and nothing else. Removing the screen ends it. After an upgrade,
+  refresh the account databases' views so that the screens can be listed. See
+  [applications/crossbar/doc/wallboard_screens.md](applications/crossbar/doc/wallboard_screens.md)
+  and
+  [applications/crossbar/doc/wallboard_display.md](applications/crossbar/doc/wallboard_display.md).
+- `blackhole`: token restrictions can say what a websocket may subscribe to,
+  under an endpoint named `blackhole`. Restrictions without one leave
+  websockets as they were. See
+  [applications/crossbar/doc/token_restrictions.md](applications/crossbar/doc/token_restrictions.md).
+
 ### Changed
 
 - `callcenter`: a user on a queue is an agent. They used to need a

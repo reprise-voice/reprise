@@ -1,0 +1,22 @@
+paths:
+  /wallboard_display:
+    post:
+      operationId: PostWallboardDisplay
+      responses:
+        200:
+          description: Successful operation
+        401:
+          description: The key is not one, or not any more
+      summary: Ask whether a wallboard screen's code has been typed in, and for its token
+      tags:
+        - wallboard_display
+    put:
+      operationId: PutWallboardDisplay
+      responses:
+        200:
+          description: Successful operation
+        429:
+          description: Too many codes asked for from this address
+      summary: Ask for a code to pair a wallboard screen with
+      tags:
+        - wallboard_display

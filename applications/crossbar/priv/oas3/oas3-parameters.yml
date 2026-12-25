@@ -763,6 +763,16 @@
     'minLength': 32
     'pattern': '^[0-9a-f]+$'
     'type': string
+'WALLBOARD_SCREEN_ID':
+  'description': request WALLBOARD_SCREEN_ID parameter
+  'in': path
+  'name': WALLBOARD_SCREEN_ID
+  'required': true
+  'schema':
+    'maxLength': 32
+    'minLength': 32
+    'pattern': '^[0-9a-f]+$'
+    'type': string
 'WEBHOOK_ID':
   'description': request WEBHOOK_ID parameter
   'in': path

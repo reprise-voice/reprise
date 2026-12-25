@@ -268,3 +268,44 @@ pub fn binary_answer_test() {
   assert crossbar.resp_body(crossbar.new() |> crossbar.respond(doc.Null))
     == None
 }
+
+@external(erlang, "kazoo_gleam_crossbar_ffi", "client_ip")
+fn client_ip_of(
+  peer: String,
+  forwarded: String,
+  checks: Bool,
+  is_listed: fn(String) -> Bool,
+) -> String
+
+/// The address a proxy added, whatever the caller put in front of it.
+pub fn client_ip_test() {
+  let is_listed = fn(address) { address == "203.0.113.1" }
+  let from = fn(peer, forwarded) {
+    client_ip_of(peer, forwarded, True, is_listed)
+  }
+  assert from("198.51.100.7", "") == "198.51.100.7"
+  // Nobody has said this one is a proxy.
+  assert from("198.51.100.7", "192.0.2.9") == "198.51.100.7"
+  assert client_ip_of("198.51.100.7", "192.0.2.9", False, is_listed)
+    == "192.0.2.9"
+  // Listed, and private.
+  assert from("203.0.113.1", "192.0.2.9") == "192.0.2.9"
+  assert from("10.93.128.44", "192.0.2.9") == "192.0.2.9"
+  assert from("fd00::1", "192.0.2.9") == "192.0.2.9"
+  // Made up in front, and through two proxies.
+  assert from("10.0.0.1", "1.1.1.1, 192.0.2.9") == "192.0.2.9"
+  assert from("10.0.0.1", "1.1.1.1,192.0.2.9 , 203.0.113.1") == "192.0.2.9"
+  assert from("10.0.0.1", "203.0.113.1") == "203.0.113.1"
+  // Not an address.
+  assert from("10.0.0.1", "unknown") == "10.0.0.1"
+  assert from("10.0.0.1", "192.0.2.9, x, 203.0.113.1") == "203.0.113.1"
+  // One caller has a whole /64.
+  assert from("2001:db8:1:2:3:4:5:6", "") == "2001:db8:1:2::/64"
+  assert from("10.0.0.1", "2001:db8:1:2::9") == "2001:db8:1:2::/64"
+}
+
+/// A request with no credential and no address says so.
+pub fn a_bare_request_test() {
+  assert crossbar.auth_doc(crossbar.new()) == doc.object([])
+  assert crossbar.client_ip(crossbar.new()) == None
+}

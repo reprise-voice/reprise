@@ -234,6 +234,15 @@ pub fn query_string(context: Context) -> Value {
   doc.from_dynamic(ffi_query_string(context))
 }
 
+/// The address the request came from, for telling callers apart: behind a
+/// proxy, the one the proxy was called from and not one the caller made up.
+/// Callers behind a proxy that Crossbar does not know of
+/// (`crossbar.reverse_proxies`), and that has a public address, all have the
+/// proxy's.
+pub fn client_ip(context: Context) -> Option(String) {
+  option.from_result(ffi_client_ip(context))
+}
+
 /// The account the request is against, which is not the account the token
 /// belongs to.
 pub fn account_id(context: Context) -> Option(String) {
@@ -257,6 +266,11 @@ pub fn auth_account_id(context: Context) -> Option(String) {
 
 pub fn auth_user_id(context: Context) -> Option(String) {
   option.from_result(ffi_auth_user_id(context))
+}
+
+/// The claims of the request's token, and an empty object without one.
+pub fn auth_doc(context: Context) -> Value {
+  doc.from_dynamic(ffi_auth_doc(context))
 }
 
 @external(erlang, "kazoo_gleam_crossbar_ffi", "is_account_admin")
@@ -480,6 +494,9 @@ fn ffi_req_value(context: Context, path: List(String)) -> Result(Dynamic, Nil)
 @external(erlang, "kazoo_gleam_crossbar_ffi", "req_param")
 fn ffi_req_param(context: Context, key: String) -> Result(Dynamic, Nil)
 
+@external(erlang, "kazoo_gleam_crossbar_ffi", "client_ip")
+fn ffi_client_ip(context: Context) -> Result(String, Nil)
+
 @external(erlang, "kazoo_gleam_crossbar_ffi", "query_string")
 fn ffi_query_string(context: Context) -> Dynamic
 
@@ -497,6 +514,9 @@ fn ffi_auth_account_id(context: Context) -> Result(String, Nil)
 
 @external(erlang, "kazoo_gleam_crossbar_ffi", "auth_user_id")
 fn ffi_auth_user_id(context: Context) -> Result(String, Nil)
+
+@external(erlang, "kazoo_gleam_crossbar_ffi", "auth_doc")
+fn ffi_auth_doc(context: Context) -> Dynamic
 
 @external(erlang, "kazoo_gleam_crossbar_ffi", "doc")
 fn ffi_doc(context: Context) -> Dynamic

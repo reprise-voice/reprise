@@ -60,7 +60,7 @@ authenticate_token(Context, <<Token/binary>>) ->
         {'ok', JObj} ->
             AccountId = kz_json:get_ne_value(<<"account_id">>, JObj),
             lager:info("token auth is valid, authenticating account is ~s", [AccountId]),
-            bh_context:set_auth_account_id(Context, AccountId);
+            bh_context:set_auth_doc(bh_context:set_auth_account_id(Context, AccountId), JObj);
         {'error', R} ->
             lager:debug("failed to authenticate token auth, ~p", [R]),
             %% clients go by this text, and the reply is logged

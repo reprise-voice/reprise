@@ -38,6 +38,7 @@ recv({Action, Payload}, Context) ->
                ),
     Routines = [fun rate/3
                ,fun authenticate/3
+               ,fun blackhole_token_rules:allow/3
                ,fun validate/3
                ,fun authorize/3
                ,fun limits/3

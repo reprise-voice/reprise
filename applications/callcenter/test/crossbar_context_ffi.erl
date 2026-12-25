@@ -12,7 +12,7 @@
 %% Crossbar parsed it. And the error a phase left on it, which Gleam only
 %% sees as a status.
 -module(crossbar_context_ffi).
--export([context/3, with_verb/2, with_nouns/2, with_auth_user_id/2
+-export([context/3, with_verb/2, with_nouns/2, with_auth_user_id/2, with_auth_doc/2
         ,system_error/1, error_code/1, validation_errors/1
         ]).
 
@@ -31,6 +31,10 @@ with_nouns({'kazoo_gleam_context', Map}, Nouns) ->
 
 with_auth_user_id({'kazoo_gleam_context', Map}, UserId) ->
     {'kazoo_gleam_context', Map#{<<"auth_user_id">> => UserId}}.
+
+%% The token's claims, as JSON.
+with_auth_doc({'kazoo_gleam_context', Map}, Claims) ->
+    {'kazoo_gleam_context', Map#{<<"auth_doc">> => json:decode(Claims)}}.
 
 system_error({'kazoo_gleam_context', Map}) ->
     case maps:find(<<"system_error">>, Map) of

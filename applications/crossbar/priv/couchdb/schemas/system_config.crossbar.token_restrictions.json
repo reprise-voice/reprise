@@ -7,6 +7,10 @@
             "description": "crossbar.token_restrictions  ",
             "type": "object"
         },
+        "cb_wallboard_auth": {
+            "description": "crossbar token_restrictions cb_wallboard_auth",
+            "type": "object"
+        },
         "default_priv_level": {
             "default": "admin",
             "description": "crossbar.token_restrictions default priv level",
