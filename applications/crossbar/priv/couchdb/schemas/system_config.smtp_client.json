@@ -52,6 +52,11 @@
             "default": "",
             "description": "smtp_client username",
             "type": "string"
+        },
+        "verify_certificate": {
+            "default": true,
+            "description": "Refuse to send email through a relay whose TLS certificate is not from a trusted CA or does not name the relay",
+            "type": "boolean"
         }
     },
     "type": "object"

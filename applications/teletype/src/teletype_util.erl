@@ -55,6 +55,11 @@
         ,get_template_account_id/2
         ]).
 
+-ifdef(TEST).
+-export([smtp_options/0, smtp_tls_options/4]).
+-export([trace_args/1]).
+-endif.
+
 -include("teletype.hrl").
 
 -define(TEMPLATE_RENDERING_ORDER, [{?TEXT_PLAIN, 3}
@@ -103,9 +108,11 @@ send_email(Emails0, Subject, RenderedTemplates, AccountId, Attachments) ->
     case relay_email(To, From, Email, Options) of
         {'ok', Receipt} ->
             maybe_log_smtp(Emails, Subject, RenderedTemplates, Receipt, 'undefined');
-        {'error', {'error', Reason} = E} ->
-            maybe_log_smtp(Emails, Subject, RenderedTemplates, 'undefined', kz_term:to_binary(Reason)),
-            E;
+        {'error', {'error', Reason}} ->
+            %% the reason is a tuple when the relay's certificate is refused
+            Error = send_error_reason(Reason),
+            maybe_log_smtp(Emails, Subject, RenderedTemplates, 'undefined', Error),
+            {'error', Error};
         {'error', Reason} = E ->
             maybe_log_smtp(Emails, Subject, RenderedTemplates, 'undefined', send_error_reason(Reason)),
             E
@@ -250,10 +257,17 @@ relay_encoded_email(To, From, Encoded) ->
 -spec send(kz_term:ne_binaries(), kz_term:ne_binary(), kz_term:ne_binary()) -> gen_smtp_send_resp().
 send(To, From, Encoded) ->
     Self = self(),
-    gen_smtp_client:send({From, To, Encoded}
-                        ,smtp_options()
-                        ,fun(X) -> Self ! {'relay_response', X} end
-                        ).
+    try smtp_options() of
+        Options ->
+            gen_smtp_client:send({From, To, Encoded}
+                                ,Options
+                                ,fun(X) -> Self ! {'relay_response', X} end
+                                )
+    catch
+        'error':{'failed_load_cacerts', _Reason} ->
+            lager:error("no email is sent: the system has no CA bundle to check the relay's certificate with: ~p", [_Reason]),
+            {'error', 'no_ca_bundle'}
+    end.
 
 -spec handle_send(kz_term:binaries(), kz_term:ne_binary(), gen_smtp_send_resp()) ->
           {'ok', kz_term:ne_binary()} |
@@ -317,10 +331,10 @@ smtp_options() ->
     Port = kapps_config:get_integer(<<"smtp_client">>, <<"port">>, 25),
     Retries = kapps_config:get_integer(<<"smtp_client">>, <<"retries">>, 1),
     NoMxLookups = kapps_config:get_is_true(<<"smtp_client">>, <<"no_mx_lookups">>, 'true'),
-    TLS = kapps_config:get_ne_binary(<<"smtp_client">>, <<"tls">>),
+    TLS = smtp_tls_option(kapps_config:get_ne_binary(<<"smtp_client">>, <<"tls">>)),
     SSL = kapps_config:get_is_true(<<"smtp_client">>, <<"use_ssl">>, 'false'),
-
-    SSLSockOpts = ssl_sock_opts(SSL),
+    %% only `false' turns the check off, a typo does not
+    VerifyCert = not kz_term:is_false(kapps_config:get(<<"smtp_client">>, <<"verify_certificate">>, 'true')),
 
     lager:debug("relaying via ~s", [Relay]),
 
@@ -332,17 +346,53 @@ smtp_options() ->
       ,{'auth', smtp_auth_option(Auth)}
       ,{'retries', Retries}
       ,{'no_mx_lookups', NoMxLookups}
-      ,{'tls', smtp_tls_option(TLS)}
-      ,{'trace_fun', fun(Format, Args) -> lager:info(Format, Args) end}
-      | SSLSockOpts
+      ,{'tls', TLS}
+      ,{'trace_fun', fun(Format, Args) -> lager:info(Format, trace_args(Args)) end}
+      | smtp_tls_options(Relay, TLS, SSL, VerifyCert)
       ]).
 
-ssl_sock_opts('false') ->
-    [{'tls_options', [{'verify', 'verify_none'}]}];
-ssl_sock_opts('true') ->
-    [{'sockopts', [{'verify', 'verify_none'}]}
+%% `gen_smtp' traces all its options when it does not use STARTTLS. They have the
+%% relay's password in them, and every CA certificate of the system.
+-spec trace_args(list()) -> list().
+trace_args(Args) ->
+    [trace_arg(Arg) || Arg <- Args].
+
+trace_arg([_|_]=Arg) ->
+    case lists:keymember('relay', 1, Arg) of
+        'true' -> props:delete_keys(['password', 'sockopts', 'tls_options', 'trace_fun'], Arg);
+        'false' -> Arg
+    end;
+trace_arg(Arg) -> Arg.
+
+%% `use_ssl' starts TLS on connecting, `tls' asks for it with STARTTLS. Without
+%% either there are no options to give.
+-spec smtp_tls_options(string(), atom(), boolean(), boolean()) -> kz_term:proplist().
+smtp_tls_options(Relay, _TLS, 'true', VerifyCert) ->
+    [{'sockopts', smtp_cert_options(Relay, VerifyCert)}
     ,{'ssl', 'true'}
-    ].
+    ];
+smtp_tls_options(_Relay, 'never', 'false', _VerifyCert) -> [];
+smtp_tls_options(Relay, _TLS, 'false', VerifyCert) ->
+    [{'tls_options', smtp_cert_options(Relay, VerifyCert)}].
+
+-spec smtp_cert_options(string(), boolean()) -> [ssl:tls_client_option()].
+smtp_cert_options(_Relay, 'false') ->
+    lager:warning("the relay's certificate is not checked, smtp_client.verify_certificate is off"),
+    [{'verify', 'verify_none'}];
+smtp_cert_options(Relay, 'true') ->
+    %% `gen_smtp' sets a depth of 0, which refuses any certificate that is
+    %% issued through an intermediate CA. 10 is the default in `ssl'.
+    kz_ssl:https_opts([{'depth', 10} | smtp_host_options(Relay)]).
+
+%% STARTTLS upgrades a socket that is already connected, so `ssl' has to be told
+%% which name to expect. It checks an IP address against the socket's peer. The
+%% dot that may end a host name in DNS is in no certificate.
+-spec smtp_host_options(string()) -> [ssl:tls_client_option()].
+smtp_host_options(Relay) ->
+    case inet:parse_address(Relay) of
+        {'ok', _IP} -> [];
+        {'error', _} -> [{'server_name_indication', string:trim(Relay, 'trailing', ".")}]
+    end.
 
 -spec smtp_auth_option(kz_term:ne_binary()) -> atom().
 smtp_auth_option(<<"if_available">>) -> 'if_available';

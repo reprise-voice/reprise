@@ -12,6 +12,10 @@
 
 -export([request/2]).
 
+-ifdef(TEST).
+-export([get_http_options/1]).
+-endif.
+
 -include("cnam.hrl").
 
 -define(DEFAULT_METHOD, <<"get">>).
@@ -30,11 +34,21 @@
 -spec request(kz_term:ne_binary(), kz_json:object()) -> kz_term:api_binary().
 request(Number, JObj) ->
     Url = kz_term:to_list(get_http_url(JObj)),
+    try get_http_options(Url) of
+        Options -> request(Number, JObj, Url, Options)
+    catch
+        'error':{'failed_load_cacerts', _Reason} ->
+            lager:error("no cnam lookup for ~s: the system has no CA bundle to check the server's certificate with: ~p", [Number, _Reason]),
+            'undefined'
+    end.
+
+-spec request(kz_term:ne_binary(), kz_json:object(), nonempty_string(), kz_term:proplist()) -> kz_term:api_binary().
+request(Number, JObj, Url, Options) ->
     case kz_http:req(get_http_method()
                     ,Url
                     ,get_http_headers()
                     ,get_http_body(JObj)
-                    ,get_http_options(Url)
+                    ,Options
                     )
     of
         {'ok', 404, _, _} ->
@@ -98,7 +112,7 @@ get_http_options(Url) ->
 
 -spec maybe_enable_ssl(nonempty_string(), kz_term:proplist()) -> kz_term:proplist().
 maybe_enable_ssl("https://" ++ _, Props) ->
-    [{'ssl', [{'verify', 'verify_none'}]} | Props];
+    [{'ssl', kz_ssl:https_opts()} | Props];
 maybe_enable_ssl(_Url, Props) -> Props.
 
 -spec maybe_enable_auth([{nonempty_string(), nonempty_string()}]) ->

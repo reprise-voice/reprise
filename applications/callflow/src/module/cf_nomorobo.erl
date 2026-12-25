@@ -105,7 +105,7 @@ nomorobo_req(URI, Data) ->
     Username = kz_json:get_binary_value(<<"username">>, Data),
     Password = kz_json:get_binary_value(<<"password">>, Data),
     Options = [{'basic_auth', {Username, Password}}
-              ,{'ssl', [{'verify', 'verify_none'}]}
+              ,{'ssl', kz_ssl:https_opts()}
               ],
 
     kz_http:get(kz_term:to_list(URI), [], Options).
