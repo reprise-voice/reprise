@@ -118,6 +118,8 @@ This email will contain a link that one then click to verify identity & proceed 
 
 A user that another application signs in gets no email, and the response is the same as for an unknown username. These are the users whose `ui_metadata.origin` is the name in a method listed in `system_config/crossbar.auth` `external_auth_methods`: `example` for `cb_example_auth`. A reset would give them a token that the restrictions for that method do not apply to.
 
+A disabled user gets no email either, with the same response. A link sent before the user was disabled no longer works, and the response is the same as for an unknown `reset_id`.
+
 #### Schema
 
 Send a reset-your-password email via user credentials

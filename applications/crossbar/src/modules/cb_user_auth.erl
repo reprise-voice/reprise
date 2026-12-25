@@ -673,25 +673,21 @@ maybe_load_user_doc_by_username(Account, Context) ->
                   ],
     case find_user_with_password(AccountDb, ViewOptions) of
         {'ok', [User]} ->
-            case kz_json:is_false([<<"doc">>, <<"enabled">>], JObj) of
-                'false' ->
+            Doc = kz_json:get_json_value(<<"doc">>, User),
+            case kzd_users:enabled(Doc) of
+                'true' ->
                     lager:debug("user name '~s' was found and is not disabled, continue", [Username]),
-                    Doc = kz_json:get_value(<<"doc">>, User),
                     cb_context:setters(Context, [{fun cb_context:set_db_name/2, Account}
                                                 ,{fun cb_context:set_doc/2, Doc}
                                                 ,{fun cb_context:set_resp_status/2, 'success'}
                                                 ,{fun cb_context:store/3, 'auth_type', AuthType}
                                                 ]);
-                'true' ->
+                'false' ->
                     Reason = kz_term:to_binary(io_lib:format("user name '~s' was found but is disabled", [Username])),
                     lager:debug("~s", [Reason]),
                     crossbar_auth:log_failed_auth(?MODULE, AuthType, Reason, Context, Account),
-                    Msg =
-                        kz_json:from_list(
-                          [{<<"message">>, <<"The provided user name is disabled">>}
-                          ,{<<"cause">>, Username}
-                          ]),
-                    cb_context:add_validation_error(<<"username">>, <<"forbidden">>, Msg, Context)
+                    %% the response for an unknown username, so it does not say that this one exists
+                    crossbar_doc:handle_json_success(kz_json:new(), Context)
             end;
         _ ->
             Reason = kz_term:to_binary(io_lib:format("The provided user name ~s was not found", [Username])),
@@ -793,13 +789,17 @@ maybe_load_user_doc_via_reset_id(Context) ->
             cb_context:add_validation_error(<<"user">>, <<"not_found">>, Msg, Context)
     end.
 
-%% A reset sent before the user was handed to another application is void.
+%% A reset sent before the user was disabled, or handed to another application,
+%% is void.
 reset_user_status(Context) ->
     case cb_context:resp_status(Context) of
         'success' ->
-            case signs_in_elsewhere(cb_context:doc(Context)) of
-                'true' -> 'error';
-                'false' -> 'success'
+            UserDoc = cb_context:doc(Context),
+            case kzd_users:enabled(UserDoc)
+                andalso not signs_in_elsewhere(UserDoc)
+            of
+                'true' -> 'success';
+                'false' -> 'error'
             end;
         Status -> Status
     end.

@@ -56,31 +56,77 @@ reset_test_() ->
     ,{"nor does one whose method is not listed", ?_assertEqual({'found', 'found'}, reset(Elsewhere, []))}
     ].
 
+%% A disabled user cannot sign in, and a reset must not be a way around that.
+%% The one used may have been sent before the user was disabled.
+reset_disabled_test_() ->
+    Enabled = [{<<"enabled">>, 'true'}],
+    Disabled = [{<<"enabled">>, 'false'}],
+    [{"an enabled user gets a reset", ?_assertEqual({'found', 'found'}, reset(Enabled, []))}
+    ,{"a disabled one does not", ?_assertEqual({'not_found', 'not_found'}, reset(Disabled, []))}
+    ,{"nor do they learn that the user exists", ?_assertEqual(asked_response([]), asked_response([disabled_user()]))}
+    ,{"and a reset they use is answered as one that was never sent"
+     ,fun() ->
+              ResetId = with_mocks([], 'undefined', sent(), [], fun reset_id/0),
+              NeverSent = used_response(ResetId, {'error', 'not_found'}),
+              ?assertMatch({'error', 400, _}, NeverSent),
+              ?assertEqual(NeverSent, used_response(ResetId, sent()))
+      end
+     }
+    ].
+
+disabled_user() -> user([{<<"enabled">>, 'false'}]).
+
 %% Asks for a reset, then uses one that was sent.
 reset(UserProps, Methods) ->
-    User = kz_json:from_list([{<<"_id">>, ?USER_ID}
-                             ,{<<"pvt_type">>, <<"user">>}
-                             ,{<<"username">>, <<"ann">>}
-                              | UserProps
-                             ]),
+    User = user(UserProps),
+    with_mocks([User], User, sent(), Methods, fun() -> {asked(), used()} end).
+
+%% What the caller is told when these users have the username.
+asked_response(Users) ->
+    Ask = fun() ->
+                  Context = ask(),
+                  {response(Context), cb_context:db_name(Context)}
+          end,
+    with_mocks(Users, 'undefined', sent(), [], Ask).
+
+%% What the caller is told when a disabled user uses a reset, given what the
+%% lookup of its id finds.
+used_response(ResetId, Reset) ->
+    User = disabled_user(),
+    with_mocks([User], User, Reset, [], fun() -> response(use(ResetId)) end).
+
+response(Context) ->
+    {cb_context:resp_status(Context)
+    ,cb_context:resp_error_code(Context)
+    ,cb_context:response(Context)
+    }.
+
+user(Props) ->
+    kz_json:from_list([{<<"_id">>, ?USER_ID}
+                      ,{<<"pvt_type">>, <<"user">>}
+                      ,{<<"username">>, <<"ann">>}
+                       | Props
+                      ]).
+
+sent() ->
+    {'ok', kz_json:from_list([{<<"pvt_userid">>, ?USER_ID}, {<<"pvt_created">>, kz_time:now_s()}])}.
+
+with_mocks(Users, User, Reset, Methods, Fun) ->
     meck:new(['kz_datamgr', 'kazoo_modb', 'crossbar_auth', 'kapps_config'], ['passthrough']),
     meck:expect('kapps_config', 'get_integer', fun(_, _, Default) -> Default end),
     meck:expect('crossbar_auth', 'external_auth_methods', fun() -> Methods end),
     meck:expect('crossbar_auth', 'log_failed_auth', fun(_, _, _, _) -> 'ok' end),
     meck:expect('crossbar_auth', 'log_failed_auth', fun(_, _, _, _, _) -> 'ok' end),
-    meck:expect('kz_datamgr', 'get_results', fun(_, _, _) -> {'ok', [kz_json:from_list([{<<"doc">>, User}])]} end),
+    meck:expect('kz_datamgr', 'get_results', fun(_, _, _) -> {'ok', [kz_json:from_list([{<<"doc">>, U}]) || U <- Users]} end),
     meck:expect('kz_datamgr', 'open_cache_doc', fun(_, _) -> {'ok', User} end),
     meck:expect('kz_datamgr', 'open_cache_doc', fun(_, _, _) -> {'ok', User} end),
-    meck:expect('kazoo_modb', 'open_doc'
-               ,fun(_, _) -> {'ok', kz_json:from_list([{<<"pvt_userid">>, ?USER_ID}, {<<"pvt_created">>, kz_time:now_s()}])} end
-               ),
-    try {asked(), used()}
+    meck:expect('kazoo_modb', 'open_doc', fun(_, _) -> Reset end),
+    try Fun()
     after meck:unload()
     end.
 
 asked() ->
-    Req = kz_json:from_list([{<<"username">>, <<"ann">>}]),
-    Context = cb_user_auth:maybe_load_user_doc_by_username(?ACCOUNT_ID, cb_context:set_doc(cb_context:new(), Req)),
+    Context = ask(),
     'success' = cb_context:resp_status(Context),
     %% without a database no email is sent, and the response does not say so
     case cb_context:db_name(Context) of
@@ -88,15 +134,24 @@ asked() ->
         ?ACCOUNT_ID -> 'found'
     end.
 
+ask() ->
+    Req = kz_json:from_list([{<<"username">>, <<"ann">>}]),
+    cb_user_auth:maybe_load_user_doc_by_username(?ACCOUNT_ID, cb_context:set_doc(cb_context:new(), Req)).
+
 used() ->
-    ResetId = cb_user_auth:reset_id(kazoo_modb:get_modb(?ACCOUNT_ID, 2026, 12)),
+    case cb_context:resp_status(use(reset_id())) of
+        'success' -> 'found';
+        'error' -> 'not_found'
+    end.
+
+use(ResetId) ->
     Context = cb_context:setters(cb_context:new()
                                 ,[{fun cb_context:set_req_nouns/2, [{<<"user_auth">>, [<<"recovery">>]}]}
                                  ,{fun cb_context:set_req_data/2, kz_json:from_list([{<<"reset_id">>, ResetId}])}
                                  ,{fun cb_context:set_resp_status/2, 'success'}
                                  ]
                                 ),
-    case cb_context:resp_status(cb_user_auth:maybe_load_user_doc_via_reset_id(Context)) of
-        'success' -> 'found';
-        'error' -> 'not_found'
-    end.
+    cb_user_auth:maybe_load_user_doc_via_reset_id(Context).
+
+reset_id() ->
+    cb_user_auth:reset_id(kazoo_modb:get_modb(?ACCOUNT_ID, 2026, 12)).
