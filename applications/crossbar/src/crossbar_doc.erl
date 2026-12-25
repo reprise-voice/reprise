@@ -33,9 +33,7 @@
         ,handle_datamgr_errors/3
         ]).
 
--ifdef(TEST).
 -export([patch_the_doc/2]).
--endif.
 
 -include("crossbar.hrl").
 
@@ -316,6 +314,10 @@ patch_and_validate_doc(Id, Context, ValidateFun, _RespStatus) ->
     %% FIXME: Why calling ValidateFun when load has failed?
     ValidateFun(Id, Context).
 
+%%------------------------------------------------------------------------------
+%% @doc What a PATCH with this request data makes of the document.
+%% @end
+%%------------------------------------------------------------------------------
 -spec patch_the_doc(kz_json:object(), kz_json:object()) -> kz_json:object().
 patch_the_doc(RequestData, ExistingDoc) ->
     PubJObj = kz_doc:public_fields(RequestData),

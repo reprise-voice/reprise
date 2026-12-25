@@ -508,7 +508,6 @@
         "event_name": "new_user",
         "msg_id": "123qwe",
         "node": "kazoo_apps@greate_host.com",
-        "password": "is.this_a-secure+password?",
         "server_id": "wer34qt43",
         "system_log_id": "dgj3453",
         "user_id": "d240bf3a1937301cee910193a54ba0d2"
@@ -651,7 +650,6 @@
         "last_name": "deserunt ullamco esse",
         "msg_id": "123qwe",
         "node": "kazoo_apps@greate_host.com",
-        "password_reset_link": "http://a_magic_link.com",
         "server_id": "wer34qt43",
         "system_log_id": "dgj3453",
         "timezone": "America/Los_Angeles",

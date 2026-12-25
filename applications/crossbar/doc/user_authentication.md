@@ -116,6 +116,8 @@ Sometimes it is necessary to recover a password.
 Similar to user authentication, you can supply the account realm, the account name, or a phone number associated with the account to send a password reset to the user's email.
 This email will contain a link that one then click to verify identity & proceed with recovery.
 
+A user that another application signs in gets no email, and the response is the same as for an unknown username. These are the users whose `ui_metadata.origin` is the name in a method listed in `system_config/crossbar.auth` `external_auth_methods`: `example` for `cb_example_auth`. A reset would give them a token that the restrictions for that method do not apply to.
+
 #### Schema
 
 Send a reset-your-password email via user credentials

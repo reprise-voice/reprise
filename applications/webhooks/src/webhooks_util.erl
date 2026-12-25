@@ -49,7 +49,9 @@
         ,gift_data/0
         ]).
 
--export([sanitize_event/1]).
+-export([sanitize_event/1
+        ,remove_secrets/1
+        ]).
 
 -include("webhooks.hrl").
 
@@ -90,6 +92,7 @@
                              ]).
 
 -define(SENSITIVE_AMQP_FIELDS, [<<"Password">>
+                               ,<<"Password-Reset-Link">>
                                ]).
 
 -define(SENSITIVE_EVENT_FIELDS, ?PRIVATE_AMQP_FIELDS ++ ?SENSITIVE_AMQP_FIELDS).
@@ -944,6 +947,14 @@ sanitize_event(Event) ->
         kz_json:delete_keys(?SENSITIVE_EVENT_FIELDS, Event)
        )
      ).
+
+%%------------------------------------------------------------------------------
+%% @doc Remove what would let the receiver sign in as a user.
+%% @end
+%%------------------------------------------------------------------------------
+-spec remove_secrets(kz_json:object()) -> kz_json:object().
+remove_secrets(Event) ->
+    kz_json:delete_keys(?SENSITIVE_AMQP_FIELDS, Event).
 
 -spec custom_request_headers(kz_term:api_object()) -> kz_term:proplist().
 custom_request_headers('undefined') -> [];

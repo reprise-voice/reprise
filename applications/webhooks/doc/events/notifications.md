@@ -289,8 +289,9 @@ This event is triggered when an end user creates a new user.
 
 * `account_id`
 * `event_name`: `new_user`
-* `password`
 * `user_id`
+
+The user's password is not sent.
 
 ## Successful Fax Transmission: outbound_fax
 
@@ -364,9 +365,10 @@ This event is triggered when an end user requests a password recovery link.
 * `event_name`: `password_recovery`
 * `first_name`
 * `last_name`
-* `password_reset_link`
 * `timezone`
 * `user_id`
+
+The reset link is not sent. It goes only to the user's email address.
 
 ## Port Cancel: port_cancel
 

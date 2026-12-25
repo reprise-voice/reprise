@@ -40,6 +40,36 @@
 -define(PHOTO, <<"photo">>).
 -define(QRCODE, <<"qrcode">>).
 
+%% What decides whether and how a user signs in, and what their token may do.
+%% `email' is where a password reset is sent; `credentials' is imported as the
+%% password hash.
+-define(SIGN_IN_FIELDS, [<<"credentials">>
+                        ,<<"email">>
+                        ,<<"enabled">>
+                        ,<<"password">>
+                        ,<<"priv_level">>
+                        ,<<"require_password_update">>
+                        ,<<"scope_restrictions">>
+                        ,<<"username">>
+                        ]).
+
+%% The sign-in fields that decide who the user is to a login form, and not what
+%% the token they get may do.
+-define(OWN_SIGN_IN_FIELDS, [<<"email">>
+                            ,<<"password">>
+                            ,<<"require_password_update">>
+                            ,<<"username">>
+                            ]).
+
+%% `ui_metadata' also holds what a system that manages the user recorded about
+%% it. These are the keys that only say which client saved the user last.
+-define(UI_METADATA, <<"ui_metadata">>).
+-define(CLIENT_METADATA, [<<"ui">>, <<"version">>]).
+
+-ifdef(TEST).
+-export([check_sign_in_fields/2]).
+-endif.
+
 %%%=============================================================================
 %%% API
 %%%=============================================================================
@@ -204,16 +234,28 @@ validate_user_id(UserId, Context) ->
 
 -spec validate_user_id(kz_term:api_binary(), cb_context:context(), kz_json:object()) -> cb_context:context().
 validate_user_id(UserId, Context, Doc) ->
-    case kz_doc:is_soft_deleted(Doc) of
-        'true' ->
+    case is_user(Doc)
+        andalso not kz_doc:is_soft_deleted(Doc)
+    of
+        'false' ->
             Msg = kz_json:from_list([{<<"cause">>, UserId}]),
             cb_context:add_system_error('bad_identifier', Msg, Context);
-        'false'->
+        'true'->
             cb_context:setters(Context
                               ,[{fun cb_context:set_user_id/2, UserId}
                                ,{fun cb_context:set_resp_status/2, 'success'}
                                ])
     end.
+
+%%------------------------------------------------------------------------------
+%% @doc Whether a document opened by a user id is a user. Every document of the
+%% account can be opened by its id, and the rules for `users' must not apply to
+%% the others.
+%% @end
+%%------------------------------------------------------------------------------
+-spec is_user(kz_json:object()) -> boolean().
+is_user(Doc) ->
+    kz_doc:type(Doc) =:= kzd_users:type().
 
 %%------------------------------------------------------------------------------
 %% @doc This function determines if the parameters and content are correct
@@ -738,20 +780,31 @@ load_users_summary(Context) ->
 -spec load_user(kz_term:api_binary(), cb_context:context()) -> cb_context:context().
 load_user(UserId, Context0) ->
     case kzd_users:fetch(cb_context:account_id(Context0), UserId) of
-        {'ok', UserJObj0} ->
-            lager:info("fetched user ~s", [UserId]),
-            %% Migrate old-format vcard addresses (pre KZOO-310) to new format addresses object
-            UserJObj1 = kzd_users:maybe_migrate_user_addresses(UserJObj0),
-
-            Context1 = cb_context:setters(crossbar_doc:handle_json_success(UserJObj1, Context0)
-                                         ,[{fun cb_context:add_metadata_values/2, user_metadata(UserJObj1)}
-                                          ,{fun cb_context:store/3, 'db_doc', UserJObj0}
-                                          ]
-                                         ),
-            add_has_avatar(Context1);
+        {'ok', UserJObj} ->
+            load_user(UserId, Context0, UserJObj, is_user(UserJObj));
         {'error', Error} ->
             crossbar_doc:handle_datamgr_errors(Error, UserId, Context0)
     end.
+
+-spec load_user(kz_term:ne_binary(), cb_context:context(), kz_json:object(), boolean()) ->
+          cb_context:context().
+load_user(UserId, Context, JObj, 'false') ->
+    lager:info("~s is not a user but a ~s", [UserId, kz_doc:type(JObj)]),
+    cb_context:add_system_error('bad_identifier'
+                               ,kz_json:from_list([{<<"cause">>, UserId}])
+                               ,Context
+                               );
+load_user(UserId, Context0, UserJObj0, 'true') ->
+    lager:info("fetched user ~s", [UserId]),
+    %% Migrate old-format vcard addresses (pre KZOO-310) to new format addresses object
+    UserJObj1 = kzd_users:maybe_migrate_user_addresses(UserJObj0),
+
+    Context1 = cb_context:setters(crossbar_doc:handle_json_success(UserJObj1, Context0)
+                                 ,[{fun cb_context:add_metadata_values/2, user_metadata(UserJObj1)}
+                                  ,{fun cb_context:store/3, 'db_doc', UserJObj0}
+                                  ]
+                                 ),
+    add_has_avatar(Context1).
 
 user_metadata(UserJObj) ->
     [{<<"password_expiration_timestamp">>, kzd_users:password_expiration_timestamp(UserJObj)}
@@ -832,7 +885,98 @@ load_user_objects_options(UserId, ObjectTypes) ->
 validate_patch(UserId, Context) ->
     UserJObj = kzd_users:maybe_migrate_user_addresses(cb_context:req_data(Context)),
     Context1 = load_user(UserId, cb_context:set_req_data(Context, UserJObj)),
-    crossbar_doc:patch_and_validate_doc(UserId, Context1, fun validate_request/2).
+    Context2 = check_sign_in_fields(UserId, Context1),
+    case cb_context:resp_status(Context2) of
+        'success' ->
+            crossbar_doc:patch_and_validate_doc(UserId, Context2, fun validate_request/2);
+        _Status -> Context2
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Refuse a PATCH that changes how the user signs in, or what the system
+%% that manages the user recorded about it, when the token's restrictions let it
+%% PATCH the user but not replace it (POST). Signing in as the user gives a
+%% token judged by the rules for `cb_user_auth', so a token that could set a
+%% password could shed its own restrictions. A token without restrictions may
+%% change every field, and users who signed in with their password may change it
+%% and the name they sign in with.
+%% @end
+%%------------------------------------------------------------------------------
+-spec check_sign_in_fields(kz_term:ne_binary(), cb_context:context()) -> cb_context:context().
+check_sign_in_fields(UserId, Context) ->
+    case cb_context:resp_status(Context) =:= 'success'
+        andalso changed_sign_in_fields(Context) -- own_sign_in_fields(UserId, Context)
+    of
+        'false' -> Context;
+        [] -> Context;
+        Fields ->
+            case is_replace_allowed(UserId, Context) of
+                'true' -> Context;
+                'false' ->
+                    lager:info("token may not change ~s of user ~s", [kz_binary:join(Fields), UserId]),
+                    Cause = kz_json:from_list([{<<"cause">>, <<"access denied by token restrictions">>}
+                                              ,{<<"fields">>, Fields}
+                                              ]),
+                    cb_context:add_system_error('forbidden', Cause, Context)
+            end
+    end.
+
+%% Compares the user with what the PATCH makes of it, not with the request: an
+%% empty object in a request, for one, removes every key of the object it is
+%% merged with.
+-spec changed_sign_in_fields(cb_context:context()) -> kz_term:ne_binaries().
+changed_sign_in_fields(Context) ->
+    %% a merge also drops the nulls a user was stored with
+    Current = crossbar_doc:patch_the_doc(kz_json:new(), cb_context:doc(Context)),
+    Patched = crossbar_doc:patch_the_doc(cb_context:req_data(Context), Current),
+    [Field || Field <- [?UI_METADATA | ?SIGN_IN_FIELDS]
+                  ,not kz_json:are_equal(sign_in_field(Field, Patched), sign_in_field(Field, Current))
+    ].
+
+%% The field as an object of its own, without what any client may change in it.
+-spec sign_in_field(kz_term:ne_binary(), kz_json:object()) -> kz_json:object().
+sign_in_field(?UI_METADATA, Doc) ->
+    ClientKeys = [[?UI_METADATA, Key] || Key <- ?CLIENT_METADATA],
+    sign_in_field_value(?UI_METADATA, kz_json:delete_keys(ClientKeys, Doc));
+sign_in_field(Field, Doc) ->
+    sign_in_field_value(Field, Doc).
+
+-spec sign_in_field_value(kz_term:ne_binary(), kz_json:object()) -> kz_json:object().
+sign_in_field_value(Field, Doc) ->
+    case kz_json:get_value(Field, Doc) of
+        'undefined' -> kz_json:new();
+        Value ->
+            case kz_json:is_json_object(Value)
+                andalso kz_json:is_empty(Value)
+            of
+                'true' -> kz_json:new();
+                'false' -> kz_json:from_list([{Field, Value}])
+            end
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc The sign-in fields a token may change because it came from the user's
+%% own password: signing in again gives a token with the same restrictions.
+%% @end
+%%------------------------------------------------------------------------------
+-spec own_sign_in_fields(kz_term:ne_binary(), cb_context:context()) -> kz_term:ne_binaries().
+own_sign_in_fields(UserId, Context) ->
+    AccountId = cb_context:account_id(Context),
+    case kz_json:get_ne_binary_value(<<"method">>, cb_context:auth_doc(Context)) =:= <<"cb_user_auth">>
+        andalso cb_context:auth_account_id(Context) =:= AccountId
+        andalso cb_context:auth_user_id(Context) =:= UserId
+    of
+        'true' -> ?OWN_SIGN_IN_FIELDS;
+        'false' -> []
+    end.
+
+-spec is_replace_allowed(kz_term:ne_binary(), cb_context:context()) -> boolean().
+is_replace_allowed(UserId, Context) ->
+    cb_token_restrictions:is_request_allowed(Context
+                                            ,cb_context:account_id(Context)
+                                            ,?HTTP_POST
+                                            ,[{<<"users">>, [UserId]}]
+                                            ).
 
 %%------------------------------------------------------------------------------
 %% @doc Validate the request JObj passes all validation checks and add / alter
