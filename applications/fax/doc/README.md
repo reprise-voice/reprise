@@ -89,6 +89,7 @@ Key | Description | Type | Default | Required | Support Level
 `serialize_outbound_numbers` | Serialize fax transmissions by outbound number globally | `boolean()` | `true` | `false` |
 `smtp_max_msg_size` | fax smtp maximum msg size | `integer()` | `10485670` | `false` |
 `smtp_port` | fax smtp port | `integer()` | `19025` | `false` |
+`smtp_refusals_logged_per_hour` | how many emails an hour from senders who are not allowed are saved in an account's database | `integer()` | `20` | `false` |
 `smtp_sessions` | fax smtp sessions | `integer()` | `50` | `false` |
 `store_fax_pdf` | store the post processed fax document | `boolean()` | `true` | `false` |
 `store_fax_tiff` | store a pdf copy of the post processed fax document | `boolean()` | `true` | `false` |

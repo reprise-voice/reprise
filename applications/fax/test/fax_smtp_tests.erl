@@ -126,8 +126,81 @@ sender_paths() ->
     ,{"the realm", ?REALM}
     ].
 
+%% A 554 makes the sender's mail server give up, and a 451 makes it try again.
+lookup_failure_test_() ->
+    Lookups = [{"the faxbox", ?FAXBOX_DOMAIN, <<"faxbox/email_address">>}
+              ,{"the realm", ?REALM, <<"accounts/listing_by_realm">>}
+              ,{"the faxboxes of the account", ?REALM, <<"faxbox/email_permissions">>}
+              ],
+    {'foreach'
+    ,fun setup/0
+    ,fun cleanup/1
+    ,[{"an error looking for " ++ Name ++ " is temporary"
+      ,fun() -> ?assertMatch({'error', "451" ++ _, _}, send_without(View, Domain, <<"pat@example.com">>)) end
+      }
+      || {Name, Domain, View} <- Lookups
+     ]
+     ++ [{"an error looking for the user does not matter when a rule lets the sender in"
+         ,fun() -> ?assertMatch({'ok', _}, send_without(<<"users/list_by_email">>, ?REALM, <<"pat@example.com">>)) end
+         }
+        ,{"and is temporary when none does"
+         ,fun() -> ?assertMatch({'error', "451" ++ _, _}, send_without(<<"users/list_by_email">>, ?REALM, <<"sam@example.com">>)) end
+         }
+        ,{"an address that is not there is refused for good"
+         ,fun() -> ?assertMatch({'error', "554" ++ _, _}, send_from(<<"pat@example.com">>, <<"nobody.example.com">>, [<<"pat@example.com">>])) end
+         }
+        ,{"an error opening the owner is temporary for a sender who may be the owner"
+         ,fun() ->
+                  ?assertMatch({'error', "451" ++ _, _}, send_to_owned(<<"owner@example.com">>, {'error', 'timeout'})),
+                  'ok' = meck:wait('kazoo_modb', 'save_doc', '_', 1000)
+          end
+         }
+        ,{"but not for one who is allowed anyway"
+         ,fun() -> ?assertMatch({'ok', _}, send_to_owned(<<"pat@example.com">>, {'error', 'timeout'})) end
+         }
+        ,{"an owner who was deleted is no error"
+         ,fun() -> ?assertMatch({'error', "554" ++ _, _}, send_to_owned(<<"owner@example.com">>, {'error', 'not_found'})) end
+         }
+        ]
+    }.
+
+send_without(View, Domain, From) ->
+    faxbox_allows([<<"pat@example.com">>], [], View),
+    try_to_send(From, Domain).
+
+send_to_owned(From, Opened) ->
+    faxbox_allows([<<"pat@example.com">>], [{<<"owner_id">>, <<"owner1">>}], 'undefined'),
+    meck:expect('kz_datamgr', 'open_cache_doc', fun(_Db, <<"owner1">>) -> Opened end),
+    try_to_send(From, ?FAXBOX_DOMAIN).
+
+%% Anybody can be refused, as often as they like.
+refusals_logged_test_() ->
+    {'foreach'
+    ,fun setup/0
+    ,fun cleanup/1
+    ,[{"a refusal is saved while there are few", fun() -> ?assertEqual(1, logged(<<"sam@attacker.net">>, 'true')) end}
+     ,{"and not once there are too many", fun() -> ?assertEqual(0, logged(<<"sam@attacker.net">>, 'false')) end}
+     ,{"what goes wrong for an allowed sender always is", fun() -> ?assertEqual(1, logged(<<"pat@example.com">>, 'false')) end}
+     ]
+    }.
+
+%% How many documents an email without a fax in it leaves
+logged(From, FewRefused) ->
+    meck:expect('kz_buckets', 'consume_tokens', fun(<<"fax">>, <<"smtp_refusals/", _/binary>>, 1) -> FewRefused end),
+    case send_from(From, ?FAXBOX_DOMAIN, [<<"pat@example.com">>]) of
+        {'error', "554" ++ _, _State} -> 'ok';
+        {'ok', State} ->
+            Email = <<"From: pat@example.com\r\nContent-Type: text/plain\r\n\r\nhello">>,
+            _ = fax_smtp:handle_DATA(From, [<<"5551234567@", ?FAXBOX_DOMAIN/binary>>], Email, State)
+    end,
+    timer:sleep(100), %% errors are reported by another process
+    meck:num_calls('kazoo_modb', 'save_doc', '_').
+
 send_from(From, Domain, Entries) ->
     faxbox_allows(Entries),
+    try_to_send(From, Domain).
+
+try_to_send(From, Domain) ->
     {'ok', State} = fax_smtp:handle_MAIL(From, new_session()),
     fax_smtp:handle_RCPT(<<"5551234567@", Domain/binary>>, State).
 
@@ -323,10 +396,13 @@ new_session() ->
 
 setup() ->
     Mocked = ['kapps_account_config', 'kapps_config', 'kapps_notify_publisher', 'kazoo_modb'
-             ,'knm_converters', 'kz_amqp_worker', 'kz_datamgr', 'kz_json_schema', 'kzd_fax_box'
+             ,'knm_converters', 'kz_amqp_worker', 'kz_buckets', 'kz_datamgr', 'kz_json_schema', 'kzd_fax_box'
              ],
     [meck:new(Module, ['non_strict']) || Module <- Mocked],
     meck:expect('kapps_config', 'get_integer', fun(_Cat, _Key, Default) -> Default end),
+    meck:expect('kapps_config', 'get_pos_integer', fun(_Cat, _Key, Default) -> Default end),
+    meck:expect('kz_buckets', 'start_bucket', fun(_App, _Name, 20, 20, 'hour') -> 'exists' end),
+    meck:expect('kz_buckets', 'consume_tokens', fun(_App, _Name, 1) -> 'true' end),
     meck:expect('kapps_config', 'get_is_true', fun(_Cat, _Key, Default) -> Default end),
     meck:expect('knm_converters', 'is_reconcilable', fun(_Number, ?ACCOUNT_ID) -> 'true' end),
     meck:expect('knm_converters', 'normalize', fun(Number, ?ACCOUNT_ID) -> <<"+1", Number/binary>> end),
@@ -346,20 +422,26 @@ cleanup(Mocked) ->
     meck:unload(Mocked).
 
 faxbox_allows(Entries) ->
+    faxbox_allows(Entries, [], 'undefined').
+
+faxbox_allows(Entries, Props, FailingView) ->
     Faxbox = kz_json:from_list([{<<"_id">>, <<"faxbox1">>}
                                ,{<<"pvt_account_id">>, ?ACCOUNT_ID}
                                ,{<<"pvt_reseller_id">>, ?ACCOUNT_ID}
                                ,{<<"smtp_permission_list">>, Entries}
+                                | Props
                                ]),
     ByEntry = [kz_json:from_list([{<<"key">>, kz_term:to_lower_binary(Entry)}, {<<"doc">>, Faxbox}])
                || Entry <- Entries
               ],
     meck:expect('kz_datamgr', 'get_results'
-               ,fun(_Db, <<"faxbox/email_address">>, [{'key', ?FAXBOX_DOMAIN} | _]) ->
+               ,fun(_Db, View, _Options) when View =:= FailingView -> {'error', 'timeout'};
+                   (_Db, <<"faxbox/email_address">>, [{'key', ?FAXBOX_DOMAIN} | _]) ->
                         {'ok', [kz_json:from_list([{<<"doc">>, Faxbox}])]};
                    (_Db, <<"faxbox/email_address">>, _Options) -> {'ok', []};
                    (_Db, <<"accounts/listing_by_realm">>, [{'key', ?REALM}]) ->
                         {'ok', [kz_json:from_list([{<<"id">>, ?ACCOUNT_ID}])]};
+                   (_Db, <<"accounts/listing_by_realm">>, _Options) -> {'ok', []};
                    (_Db, <<"users/list_by_email">>, _Options) -> {'ok', []};
                    (_Db, <<"faxbox/email_permissions">>, _Options) -> {'ok', ByEntry}
                 end

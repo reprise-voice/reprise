@@ -47,6 +47,13 @@
 -define(ERROR_NO_VALID_ATTACHMENT, <<"no valid attachment">>).
 -define(ERROR_NO_ATTACHMENT, <<"no fax attachment to save">>).
 
+-define(REFUSALS_LOGGED_PER_HOUR
+       ,kapps_config:get_pos_integer(?CONFIG_CAT, <<"smtp_refusals_logged_per_hour">>, 20)
+       ).
+
+%% For a lookup that failed. The sender's mail server tries again.
+-define(TRY_AGAIN, "451 Temporary failure, try again later").
+
 -record(state, {options = [] :: kz_term:proplist()
                ,from :: kz_term:api_ne_binary()
                ,to :: kz_term:api_ne_binary()
@@ -60,6 +67,8 @@
                ,faxbox :: kz_term:api_object()
                ,has_smtp_errors = 'false' :: boolean()
                ,errors = [] :: kz_term:ne_binaries()
+               ,lookup_failed = 'false' :: boolean() %% the database did not answer
+               ,sender_allowed = 'false' :: boolean()
                ,original_number :: kz_term:api_binary()
                ,number :: kz_term:api_binary()
                ,account_id :: kz_term:api_binary()
@@ -370,13 +379,30 @@ maybe_system_report(State) ->
         'false' -> 'ok'
     end.
 
+%% Anybody can write to a faxbox, and each email that is refused would leave a
+%% document in the account's database. So those of senders who are not allowed
+%% are saved only so many times an hour. What goes wrong once the sender is known
+%% to be allowed always is.
 -spec maybe_faxbox_log(state()) -> 'ok'.
 maybe_faxbox_log(#state{account_id='undefined'}=State) ->
     maybe_system_report(State);
+maybe_faxbox_log(#state{account_id=AccountId, sender_allowed='false', errors=Errors, from=_From}=State) ->
+    case may_log_refusal(AccountId) of
+        'true' -> maybe_faxbox_log(State#state{sender_allowed='true'});
+        'false' ->
+            lager:info("not saving that ~s was refused by account ~s, there are too many: ~p", [_From, AccountId, Errors])
+    end;
 maybe_faxbox_log(#state{faxbox='undefined', account_id=AccountId}=State) ->
     maybe_faxbox_log(AccountId, kz_json:new(), State);
 maybe_faxbox_log(#state{faxbox=JObj, account_id=AccountId}=State) ->
     maybe_faxbox_log(AccountId, JObj, State).
+
+-spec may_log_refusal(kz_term:ne_binary()) -> boolean().
+may_log_refusal(AccountId) ->
+    Bucket = <<"smtp_refusals/", AccountId/binary>>,
+    PerHour = ?REFUSALS_LOGGED_PER_HOUR,
+    _ = kz_buckets:start_bucket(?APP_NAME, Bucket, PerHour, PerHour, 'hour'),
+    kz_buckets:consume_tokens(?APP_NAME, Bucket, 1).
 
 -spec maybe_faxbox_log(kz_term:ne_binary(), kz_json:object(), state()) -> 'ok'.
 maybe_faxbox_log(AccountId, JObj, State) ->
@@ -478,6 +504,8 @@ check_faxbox(#state{to=To}=State) ->
               maybe_faxbox(State#state{faxbox_email=Domain
                                       ,original_number=FaxNumber
                                       ,number=Number
+                                      ,lookup_failed='false'
+                                      ,sender_allowed='false'
                                       }
                           )
              );
@@ -491,6 +519,8 @@ check_faxbox(#state{to=To}=State) ->
 -spec check_number(state()) ->
           {'ok', state()} |
           {'error', string(), state()}.
+check_number(#state{lookup_failed='true', faxbox='undefined'}=State) ->
+    {'error', ?TRY_AGAIN, State};
 check_number(#state{number= <<>>
                    ,original_number=Number
                    ,faxbox='undefined'
@@ -532,7 +562,7 @@ check_permissions(#state{from=_From
                ,[_From, kz_json:get_value(<<"name">>, FaxBoxDoc)]
                ),
     case kz_json:get_value(<<"smtp_permission_list">>, FaxBoxDoc, []) of
-        [] when OwnerEmail =:= 'undefined' ->
+        [] when OwnerEmail =:= 'undefined', not State#state.lookup_failed ->
             check_empty_permissions(State);
         Permissions ->
             check_permissions(State, Permissions)
@@ -549,7 +579,11 @@ check_permissions(#state{from=From
     case lists:any(fun(A) -> match(From, A) end, Permissions)
         orelse From =:= kz_term:to_lower_binary(OwnerEmail)
     of
-        'true' -> add_fax_document(State);
+        'true' -> add_fax_document(State#state{sender_allowed='true'});
+        'false' when State#state.lookup_failed ->
+            %% the sender may be the owner, who could not be looked up
+            Error = <<"error looking up the owner of faxbox ", (kz_doc:id(FaxBoxDoc))/binary>>,
+            {'error', ?TRY_AGAIN, State#state{errors=[Error | Errors]}};
         'false' ->
             Error = kz_term:to_binary(
                       io_lib:format("address ~s is not allowed on faxbox ~s"
@@ -567,7 +601,7 @@ check_empty_permissions(#state{errors=Errors
                               ,doc=Doc
                               }=State) ->
     case kapps_config:get_is_true(?CONFIG_CAT, <<"allow_all_addresses_when_empty">>, 'false') of
-        'true' when Doc =:= 'undefined' -> add_fax_document(State);
+        'true' when Doc =:= 'undefined' -> add_fax_document(State#state{sender_allowed='true'});
         'true' -> State;
         'false' ->
             Error = <<"faxbox permissions is empty and policy doesn't allow it">>,
@@ -617,7 +651,11 @@ maybe_faxbox(#state{faxbox_email=Domain}=State) ->
             FaxBoxDoc= kz_json:get_value(<<"doc">>,JObj),
             AccountId = kz_doc:account_id(FaxBoxDoc),
             maybe_faxbox_owner(State#state{faxbox=FaxBoxDoc, account_id=AccountId});
-        _ -> maybe_faxbox_domain(State)
+        {'ok', _} -> maybe_faxbox_domain(State);
+        {'error', _E} ->
+            Error = <<"error searching faxbox ", Domain/binary>>,
+            lager:error("error ~p looking up faxbox by domain ~s", [_E, Domain]),
+            State#state{errors=[Error], lookup_failed='true'}
     end.
 
 -spec maybe_faxbox_owner(state()) -> state().
@@ -631,7 +669,10 @@ maybe_faxbox_owner(#state{faxbox=FaxBoxDoc}=State) ->
                 {'ok', OwnerDoc} ->
                     OwnerEmail = kz_json:get_value(<<"email">>, OwnerDoc),
                     State#state{owner_id=OwnerId, owner_email=OwnerEmail};
-                _ -> State
+                {'error', 'not_found'} -> State;
+                {'error', _E} ->
+                    lager:error("error ~p opening owner ~s of faxbox ~s", [_E, OwnerId, kz_doc:id(FaxBoxDoc)]),
+                    State#state{lookup_failed='true'}
             end
     end.
 
@@ -652,8 +693,8 @@ maybe_faxbox_domain(#state{faxbox_email=Domain}=State) ->
             State#state{errors=[Error]};
         {'error', _E} ->
             Error = <<"error searching realm ", Domain/binary>>,
-            lager:debug("error ~p querying realm in accounts database",[_E]),
-            State#state{errors=[Error]}
+            lager:error("error ~p querying realm in accounts database",[_E]),
+            State#state{errors=[Error], lookup_failed='true'}
     end.
 
 -spec maybe_faxbox_by_owner_email(kz_term:ne_binary(), state()) -> state().
@@ -676,8 +717,8 @@ maybe_faxbox_by_owner_email(AccountId, #state{errors=Errors
             maybe_faxbox_by_rules(AccountId, State#state{errors=[Error | Errors]});
         {'error', _E} ->
             Error = kz_term:to_binary(io_lib:format("error ~p getting user by email ~s  in account ~s, trying by rules",[_E, From, AccountId])),
-            lager:debug(Error),
-            maybe_faxbox_by_rules(AccountId, State#state{errors=[Error | Errors]})
+            lager:error(Error),
+            maybe_faxbox_by_rules(AccountId, State#state{errors=[Error | Errors], lookup_failed='true'})
     end.
 
 -spec maybe_faxbox_by_owner_id(kz_term:ne_binary(), kz_term:ne_binary(),state()) -> state().
@@ -699,7 +740,17 @@ maybe_faxbox_by_owner_id(AccountId, OwnerId, #state{errors=Errors, from=From}=St
                                              ,errors=[Error | Errors]
                                              }
                                  );
-        _ ->
+        {'error', _E} ->
+            Error = kz_term:to_binary(io_lib:format("error ~p getting faxbox of user ~s : ~s", [_E, OwnerId, From])),
+            lager:error(Error),
+            maybe_faxbox_by_rules(AccountId
+                                 ,State#state{owner_id=OwnerId
+                                             ,owner_email=From
+                                             ,errors=[Error | Errors]
+                                             ,lookup_failed='true'
+                                             }
+                                 );
+        {'ok', []} ->
             Error = kz_term:to_binary(io_lib:format("user ~s : ~s does not have a faxbox", [OwnerId, From])),
             lager:debug("user ~s : ~s from account ~s does not have a faxbox, trying by rules"
                        ,[OwnerId, From, AccountId]
@@ -725,8 +776,8 @@ maybe_faxbox_by_rules(AccountId, #state{errors=Errors}=State)
         {'ok', JObjs} -> maybe_faxbox_by_rules(JObjs, State#state{account_id=AccountId});
         {'error', _E} ->
             Error = <<"error getting faxbox email permissions for account ", AccountId/binary>>,
-            lager:debug("error getting faxbox email permissions for account ~s : ~p", [AccountId, _E]),
-            State#state{errors=[Error | Errors]}
+            lager:error("error getting faxbox email permissions for account ~s : ~p", [AccountId, _E]),
+            State#state{errors=[Error | Errors], lookup_failed='true'}
     end;
 maybe_faxbox_by_rules([], #state{account_id=AccountId
                                 ,from=From
