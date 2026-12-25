@@ -112,6 +112,53 @@ reset_ui_url_test_() ->
            ++ [{"nor anywhere while no UI is set", ?_assertEqual({'error', 400}, Leads([], <<"https://ui.example.com">>))}]
           ).
 
+%% A system that set whitelabel domains has said there where its UIs are. An
+%% account may set any domain, so its domain is only for its own users and those
+%% of the accounts under it.
+reset_whitelabel_test_() ->
+    UIURL = <<"https://portal.reseller.com/#/login">>,
+    Reseller = <<"5b2f0a6c1d3e4f708192a3b4c5d6e7f8">>,
+    Under = account([{<<"pvt_tree">>, [<<"0a1b2c3d4e5f60718293a4b5c6d7e8f9">>, Reseller]}]),
+    Sent = fun(URL, DomainOwners, Account) ->
+                   put('ui_urls', []),
+                   put('domains', [{<<"portal.reseller.com">>, DomainOwners}]),
+                   put('account', Account),
+                   answer_with([user([])], user([]), sent(), []),
+                   Data = kz_json:from_list([{<<"ui_url">>, URL}
+                                            ,{<<"username">>, <<"ann">>}
+                                            ,{<<"account_id">>, ?ACCOUNT_ID}
+                                            ]),
+                   Context = cb_context:setters(cb_context:new()
+                                               ,[{fun cb_context:set_req_data/2, Data}
+                                                ,{fun cb_context:set_doc/2, Data}
+                                                ,{fun cb_context:set_resp_status/2, 'success'}
+                                                ]
+                                               ),
+                   Checked = cb_user_auth:check_ui_url(Context),
+                   %% without a database no email is sent
+                   {cb_context:resp_status(Checked), cb_context:db_name(Checked) =/= 'undefined'}
+           end,
+    mocked([{"the account's own domain", ?_assertEqual({'success', 'true'}, Sent(UIURL, [?ACCOUNT_ID], account([])))}
+           ,{"that of an account above it", ?_assertEqual({'success', 'true'}, Sent(UIURL, [Reseller], Under))}
+           ,{"whatever its case", ?_assertEqual({'success', 'true'}, Sent(<<"https://Portal.Reseller.com">>, [Reseller], Under))}
+           ,{"also when an unrelated account has it too"
+            ,?_assertEqual({'success', 'true'}, Sent(UIURL, [<<"unrelated">>, Reseller], Under))
+            }
+           ,{"for an unrelated account's no email is sent, and the answer does not say so"
+            ,?_assertEqual({'success', 'false'}, Sent(UIURL, [Reseller], account([])))
+            }
+           ]
+           ++ [{"but not " ++ binary_to_list(URL), ?_assertEqual({'error', 'false'}, Sent(URL, [Reseller], Under))}
+               || URL <- [<<"http://portal.reseller.com/">>
+                         ,<<"https://portal.reseller.com.attacker.net/">>
+                         ,<<"https://portal.reseller.com@attacker.net/">>
+                         ,<<"https://portal.reseller.com\\@attacker.net/">>
+                         ,<<"https://attacker.net/portal.reseller.com">>
+                         ,<<"https://">>
+                         ]
+              ]
+          ).
+
 %% Nor must it be a way around the checks a login makes on the account and on
 %% where the request comes from.
 reset_account_test_() ->
@@ -190,7 +237,11 @@ token(UserProps, Deleted) ->
     Context = cb_user_auth:post(use(reset_id()), <<"recovery">>),
     {cb_context:resp_status(Context), get('deleted_reset'), get('claims')}.
 
-account(Props) -> kz_json:from_list([{<<"_id">>, ?ACCOUNT_ID} | Props]).
+account(Props) ->
+    kz_json:from_list([{<<"_id">>, ?ACCOUNT_ID}
+                      ,{<<"pvt_account_db">>, kzs_util:format_account_db(?ACCOUNT_ID)}
+                       | Props
+                      ]).
 
 reset_in(Account, UserProps, ProxyIPs) ->
     put('account', Account),
@@ -249,7 +300,14 @@ mock() ->
     meck:expect('crossbar_auth', 'external_auth_methods', fun() -> get('methods') end),
     meck:expect('crossbar_auth', 'log_failed_auth', fun(_, _, _, _) -> 'ok' end),
     meck:expect('crossbar_auth', 'log_failed_auth', fun(_, _, _, _, _) -> 'ok' end),
-    meck:expect('kz_datamgr', 'get_results', fun(_, _, _) -> {'ok', [kz_json:from_list([{<<"doc">>, User}]) || User <- get('users')]} end),
+    meck:expect('kz_datamgr', 'get_results'
+               ,fun(_, <<"accounts/list_by_whitelabel_domain">>, [{'key', Domain}]) ->
+                        {'ok', [kz_json:from_list([{<<"value">>, kz_json:from_list([{<<"account_id">>, Id}])}])
+                                || Id <- props:get_value(Domain, domains(), [])
+                               ]};
+                   (_, _, _) -> {'ok', [kz_json:from_list([{<<"doc">>, User}]) || User <- get('users')]}
+                end
+               ),
     meck:expect('kz_datamgr', 'open_cache_doc', fun(_, Id) -> open(Id) end),
     meck:expect('kz_datamgr', 'open_cache_doc', fun(_, Id, _) -> open(Id) end),
     meck:expect('kz_datamgr', 'save_doc', fun(_, Doc) -> {'ok', Doc} end),
@@ -266,6 +324,12 @@ mock() ->
                 end
                ),
     meck:expect('kazoo_modb', 'open_doc', fun(_, _) -> get('reset') end).
+
+domains() ->
+    case get('domains') of
+        'undefined' -> [];
+        Domains -> Domains
+    end.
 
 open(?ACCOUNT_ID) ->
     case get('account') of
