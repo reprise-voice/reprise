@@ -24,6 +24,7 @@
         ]).
 -export([redactor/1
         ,redact_term/1
+        ,redact_query_string/1
         ]).
 
 -elvis([{elvis_style, no_debug_call, disable}]).
@@ -78,6 +79,7 @@
                               ,<<"secret">>, <<"token">>, <<"credential">>
                               ,<<"cookie">>, <<"apikey">>, <<"accesskey">>
                               ,<<"privkey">>, <<"privatekey">>
+                              ,<<"reset_id">>
                               ]).
 %% ...or one of its words is one of these, which are too short to look for
 %% inside other words (`keepalive', `passive', `ping', `oauth_doc_id').
@@ -89,6 +91,9 @@
 %% the last @ before the path, query or fragment, because kz_couch_util puts
 %% the password in its URL without percent-encoding it.
 -define(URI_PASSWORD_REGEX, <<"([A-Za-z][A-Za-z0-9+.-]*://[^\\s:/@]*:)[^\\s/?#\"'<>]+@">>).
+
+%% Query parameters that page through a listing: the key is a view's.
+-define(PAGING_PARAMS, [<<"start_key">>, <<"end_key">>]).
 
 %% @doc Usage: kz_log:change_sink_level(amqp, debug)
 %% or sup kz_log change_sink_level amqp debug
@@ -380,6 +385,38 @@ name_words(Name) ->
     [Word || Word <- re:split(kz_term:to_lower_binary(Split), <<"[^a-z0-9]+">>, [{'return', 'binary'}]),
              Word =/= <<>>
     ].
+
+%%------------------------------------------------------------------------------
+%% @doc Replace the credentials in a query string so it can be logged.
+%%
+%% A parameter is a credential when its name is one for `redact_term/1'. The
+%% name is decoded first, as the server does it.
+%% @end
+%%------------------------------------------------------------------------------
+-spec redact_query_string(binary()) -> binary().
+redact_query_string(QueryString) ->
+    Params = binary:split(QueryString, <<"&">>, ['global']),
+    kz_binary:join([redact_param(Param) || Param <- Params], <<"&">>).
+
+-spec redact_param(binary()) -> binary().
+redact_param(Param) ->
+    case binary:split(Param, <<"=">>) of
+        [Name, Value] when Value =/= <<>> ->
+            case is_credential_param(Name) of
+                'true' -> <<Name/binary, "=", ?REDACTED_REPLACEMENT>>;
+                'false' -> Param
+            end;
+        _ -> Param
+    end.
+
+-spec is_credential_param(binary()) -> boolean().
+is_credential_param(Encoded) ->
+    try uri_string:percent_decode(Encoded) of
+        Name -> not lists:member(Name, ?PAGING_PARAMS)
+                    andalso is_credential_name(Name)
+    catch
+        _E:_R -> 'true'
+    end.
 
 -spec redact_uri_password(binary() | string()) -> binary() | string().
 redact_uri_password(<<Text/binary>>) ->

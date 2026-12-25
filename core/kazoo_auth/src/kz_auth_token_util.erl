@@ -61,7 +61,7 @@ access_code(#{code := Code
     AppId = kz_json:get_first_defined(?APPID_KEYS, JObj),
     RedirectURI = kz_json:get_first_defined(?REDIRECT_URI_KEYS, JObj, <<"postmessage">>),
     CodeVerifier = kz_json:get_ne_binary_value(<<"code_verifier">>, JObj),
-    lager:debug("trying to get access_code ~p for ~p with redirect ~p", [Code, AppId, RedirectURI]),
+    lager:debug("trying to exchange the access code for ~p with redirect ~p", [AppId, RedirectURI]),
     case kz_auth_util:fetch_access_code(AppId, Code, RedirectURI, CodeVerifier) of
         {'ok', CodeJObj} ->
             %% access_token and id_token JWTs typically included
@@ -122,7 +122,7 @@ verify(TokenInfoUrl, AccessToken) ->
             lager:info("unable to verify oauth token: ~p: ~s", [_RespCode, _RespBody]),
             undefined;
         {'error', _E} ->
-            lager:info("error contacting ~s: ~p", [URL, _E]),
+            lager:info("error contacting ~s: ~p", [TokenInfoUrl, _E]),
             undefined
     end.
 

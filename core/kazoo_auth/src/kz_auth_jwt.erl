@@ -189,13 +189,13 @@ encode(Map) when is_map(Map) ->
             lager:debug("JWT encoded"),
             {'ok', Token};
         {'ok', _M} ->
-            lager:debug("JWT encode incomplete : ~p", [_M]),
+            lager:debug("JWT encode incomplete"),
             {'error', <<"no jwt token encoded">>};
-        {'error', #{error := Error} = _M} ->
-            lager:debug("JWT encode error : ~p", [_M]),
+        {'error', #{error := Error}} ->
+            lager:debug("JWT encode error : ~p", [Error]),
             {'error', Error};
         {'error', _M} ->
-            lager:debug("JWT encode unknown error : ~p", [_M]),
+            lager:debug("JWT encode unknown error"),
             {'error', <<"unknown error">>}
     end.
 

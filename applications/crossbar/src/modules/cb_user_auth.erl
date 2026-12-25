@@ -368,7 +368,7 @@ use_reset(Context, UserDoc) ->
         {'error', Used} when Used =:= 'conflict'; Used =:= 'not_found' ->
             reset_not_found(Context, ResetId);
         {'error', Reason} ->
-            lager:info("failed to delete reset_id ~s, no token is created: ~p", [ResetId, Reason]),
+            lager:info("failed to delete reset_id, no token is created: ~p", [Reason]),
             crossbar_doc:handle_datamgr_errors(Reason, ResetId, Context)
     end.
 
@@ -797,7 +797,6 @@ save_reset_id_then_send_email(Context, MoDb) ->
             lager:debug("created recovery id, sending email to '~s'", [Email]),
             UIURL = kz_json:get_ne_binary_value(<<"ui_url">>, cb_context:req_data(Context)),
             Link = reset_link(UIURL, ResetId),
-            lager:debug("created password reset link: ~s", [Link]),
             Notify = [{<<"Email">>, Email}
                      ,{<<"First-Name">>, kzd_users:first_name(UserDoc)}
                      ,{<<"Last-Name">>,  kzd_users:last_name(UserDoc)}
@@ -819,7 +818,7 @@ save_reset_id_then_send_email(Context, MoDb) ->
 maybe_load_user_doc_via_reset_id(Context) ->
     ResetId = kz_json:get_ne_binary_value(?RESET_ID, cb_context:req_data(Context)),
     MoDb = reset_id(ResetId),
-    lager:debug("looking up password reset doc: ~s", [ResetId]),
+    lager:debug("looking up password reset doc in ~s", [MoDb]),
     case kazoo_modb:open_doc(MoDb, ResetId) of
         {'ok', ResetIdDoc} ->
             lager:debug("found password reset doc"),
@@ -835,7 +834,7 @@ maybe_load_user_doc_via_reset_id(Context) ->
                                             ,is_resetid_expired(ResetIdDoc)
                                             );
         {'error', _Reason} ->
-            lager:debug("failed to find password recovery with reset_id ~s: ~p", [ResetId, _Reason]),
+            lager:debug("failed to find password recovery with that reset_id: ~p", [_Reason]),
             reset_not_found(Context, ResetId)
     end.
 

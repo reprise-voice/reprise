@@ -115,3 +115,19 @@ registered_issuer_verified(_Key, JWT) ->
     ?assertEqual(?ACCOUNT_ID, kz_json:get_value(<<"account_id">>, Claims)),
     ?assert(meck:called('kz_auth_util', 'get_json_from_url', [?DISCOVERY_URL])),
     ?assert(meck:called('kz_auth_util', 'get_json_from_url', [?JWKS_URL])).
+
+%% What is logged in place of a token when there is no key for it. Whoever sent
+%% the token chose what is in it.
+key_source_test_() ->
+    [?_assertEqual(Expected, lists:flatten(kz_auth_keys:key_source(Token)))
+     || {Expected, Token} <-
+            [{"issuer <<\"idp\">> key id <<\"k1\">>"
+             ,#{header => #{<<"kid">> => <<"k1">>}, payload => #{<<"iss">> => <<"idp">>}, original => <<"h.p.s">>}
+             }
+            ,{"issuer undefined key id undefined", #{}}
+            ,{"issuer undefined key id undefined", #{header => #{}, payload => #{}}}
+             | [{"issuer undefined key id undefined", #{header => Part, payload => Part}}
+                || Part <- [[], [1], 1, <<"text">>, 'null', 'true']
+               ]
+            ]
+    ].

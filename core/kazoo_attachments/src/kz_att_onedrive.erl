@@ -151,7 +151,7 @@ do_fetch_attachment({'ok', #{'token' := #{'authorization' := Authorization}}},
                     DriveId, ContentId, HandlerProps, DbName, DocId, AName) ->
     Headers = [{<<"Authorization">>, Authorization}],
     Url = ?DRV_FETCH_URL(DriveId, ContentId),
-    lager:debug("getting ~p : ~p", [Url, Headers]),
+    lager:debug("getting ~p", [Url]),
     %% case kz_http:get(Url, Headers, ?GRAPH_HTTP_OPTIONS) of
     %% SEEMS HTTPC IS BROKEN IN OTP 21.2.5
     case hackney:request('get', Url, Headers, <<>>, ?GRAPH_HTTP_OPTIONS) of

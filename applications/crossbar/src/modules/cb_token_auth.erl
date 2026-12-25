@@ -89,7 +89,7 @@ delete(Context) ->
                                ,{fun cb_context:set_auth_account_id/2, 'undefined'}
                                ]);
         {'error', Error} ->
-            lager:debug("failed to delete auth token ~s: ~p", [AuthToken, Error]),
+            lager:debug("failed to delete auth token: ~p", [Error]),
             crossbar_doc:handle_datamgr_errors(Error, AuthToken, Context)
     end.
 

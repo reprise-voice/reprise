@@ -137,8 +137,10 @@ identity_secret(#{auth_provider := #{jwt_user_id_claim := IdentityField
                                       })
     end;
 
-identity_secret(#{}=_Token) ->
-    lager:info("no identity secret to confirm in ~p", [_Token]),
+identity_secret(#{}=Token) ->
+    lager:info("no identity secret to confirm for provider ~p"
+              ,[kz_maps:get(['auth_provider', 'name'], Token)]
+              ),
     {'error', {500, 'invalid_identity_provider'}}.
 
 %%------------------------------------------------------------------------------

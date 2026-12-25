@@ -28,6 +28,10 @@
 
 -export([jwt_alg_for_key/1]).
 
+-ifdef(TEST).
+-export([key_source/1]).
+-endif.
+
 -include("kazoo_auth.hrl").
 -include_lib("public_key/include/OTP-PUB-KEY.hrl").
 
@@ -178,7 +182,7 @@ from_token(#{}=Token) ->
             store(KeyId, Key),
             {'ok', Key};
         _Other ->
-            lager:debug("public key not found : ~p", [_Other]),
+            lager:debug("public key not found for ~s", [key_source(Token)]),
             {'error', 'not_found'}
     end.
 
@@ -343,6 +347,23 @@ fetch_key(#{key_id := KeyId
     end;
 fetch_key(#{}=Token) -> Token.
 
+%% The issuer and the key id of a token, to log in place of the token. They are
+%% whatever its sender put there, and the header and the payload can be any
+%% JSON, not only objects.
+-spec key_source(map()) -> iolist().
+key_source(Token) ->
+    io_lib:format("issuer ~p key id ~p"
+                 ,[token_field('payload', <<"iss">>, Token)
+                  ,token_field('header', <<"kid">>, Token)
+                  ]).
+
+-spec token_field(atom(), kz_term:ne_binary(), map()) -> any().
+token_field(Part, Field, Token) ->
+    case Token of
+        #{Part := #{Field := Value}} -> Value;
+        _ -> 'undefined'
+    end.
+
 -spec extract_key(map()) -> map().
 extract_key(#{key_value := #{<<"n">> := N0, <<"e">> := E0}} = Token) ->
     N1 = kz_base64url:decode(N0),
@@ -354,7 +375,7 @@ extract_key(#{key_value := Pem} = Token) ->
     lager:debug("decoding public key from obtained pem : ~p", [Pem]),
     Token#{key => from_pem(Pem)};
 extract_key(#{}=Token) ->
-    lager:debug("public key not obtained : ~p", [Token]),
+    lager:debug("public key not obtained for ~s", [key_source(Token)]),
     Token.
 
 -spec public_key(kz_term:ne_binary()) -> public_key:public_key().

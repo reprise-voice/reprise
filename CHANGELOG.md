@@ -73,6 +73,16 @@ All notable changes to Reprise are recorded here. The format follows
   that took either from a webhook has to get it another way.
 - Crossbar no longer logs the values it adds to response metadata, which
   included the account's API key.
+- Most of the places that logged auth tokens, API keys, basic auth credentials
+  or password reset ids no longer do. Crossbar logged the query string of each
+  request at level `info`, with an `auth_token` or `token` in it. With `debug`
+  on it also logged them from the `Authorization` header, the request body and
+  the body of a refused request, and `kazoo_auth` and `blackhole` logged tokens
+  too. A token in the path of `GET /v2/user_auth/{AUTH_TOKEN}` is still logged,
+  and with `debug` on so are the values in a request that fails validation. Old
+  logs may still hold tokens that are valid, and API keys do not expire.
+- `blackhole` no longer repeats the token in the error for a token it refuses.
+  The error is now `failed to authenticate token`, with nothing after it.
 - The `knm_telnyx2` debug file, `/tmp/telnyx2.json`, no longer holds the
   request headers, which carry the API token. Delete the file from nodes that
   ran with `debug` on in `number_manager.telnyx2`.

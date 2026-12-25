@@ -115,7 +115,7 @@ rest_init(Req, Opts) ->
     lager:info("~s: ~s?~s from ~s"
               ,[cb_context:method(Context0)
                ,Path
-               ,cb_context:raw_qs(Context0)
+               ,kz_log:redact_query_string(cb_context:raw_qs(Context0))
                ,cb_context:client_ip(Context0)
                ]
               ),
