@@ -256,12 +256,22 @@ handle_cast('attempt_transmission', #state{job_id = JobId}=State) ->
                                   ,stage = ?FAX_PREPARE
                                   },
             send_status(NewState, <<"job acquired">>, ?FAX_START, 'undefined'),
-            gen_server:cast(self(), 'send'),
+            gen_server:cast(self(), 'prepare'),
             {'noreply', NewState};
         {'error', Reason} ->
             lager:debug("failed to acquire job ~s: ~p", [JobId, Reason]),
             gen_server:cast(self(), 'error'),
             {'noreply', State#state{error=kz_term:to_binary(Reason)}}
+    end;
+handle_cast('prepare', #state{job=JObj}=State) ->
+    case kz_fax_attachment:convert_original(?KZ_FAXES_DB, JObj) of
+        {'ok', NewJObj} ->
+            gen_server:cast(self(), 'send'),
+            {'noreply', State#state{job=NewJObj}};
+        {'error', Reason} ->
+            lager:error("failed to convert the document of the fax: ~p", [Reason]),
+            send_error_status(State, <<"error converting document">>),
+            {'noreply', release(State, release_failed_job('conversion', Reason, JObj))}
     end;
 handle_cast('send', #state{job_id=JobId
                           ,job=JObj
@@ -421,6 +431,14 @@ release_failed_job('notify', Message, JObj) ->
     Result = [{<<"success">>, 'false'}
              ,{<<"result_code">>, 400}
              ,{<<"result_text">>, Msg}
+             ,{<<"pages_sent">>, 0}
+             ,{<<"time_elapsed">>, elapsed_time(JObj)}
+             ],
+    release_job(Result, JObj);
+release_failed_job('conversion', _Reason, JObj) ->
+    Result = [{<<"success">>, 'false'}
+             ,{<<"result_code">>, 500}
+             ,{<<"result_text">>, <<"the document could not be converted to a fax">>}
              ,{<<"pages_sent">>, 0}
              ,{<<"time_elapsed">>, elapsed_time(JObj)}
              ],

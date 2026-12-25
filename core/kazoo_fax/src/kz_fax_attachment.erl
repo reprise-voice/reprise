@@ -10,6 +10,7 @@
 -module(kz_fax_attachment).
 
 -export([save_outbound/4, fetch/3]).
+-export([save_original/4, convert_original/2]).
 
 
 -export([fetch_faxable/2
@@ -66,8 +67,7 @@ save_outbound(Db, Doc, Original, ContentType) ->
     Id = kz_doc:id(Doc),
     Name = <<?ORIGINAL_FILE_PREFIX, ".", (kz_mime:to_extension(ContentType))/binary>>,
     Att = {Original, ContentType, Name},
-    case kapps_config:get_is_true(?FAX_CONFIG_CAT, <<"store_fax_tiff">>, 'true')
-        orelse kapps_config:get_is_true(?FAX_CONFIG_CAT, <<"store_fax_pdf">>, 'true') of
+    case should_convert() of
         'true' ->
             case convert_to_fax(ContentType, Original, Id) of
                 {'ok', Tiff, Props} ->
@@ -79,6 +79,78 @@ save_outbound(Db, Doc, Original, ContentType) ->
         'false' ->
             store_attachments(Db, Doc, [Att])
     end.
+
+%%------------------------------------------------------------------------------
+%% @doc Saves a new outbound fax with its document as it came, for a caller that
+%% cannot wait for the conversion. `convert_original/2' does the rest.
+%%
+%% An error is returned at once and not tried again here.
+%% @end
+%%------------------------------------------------------------------------------
+-spec save_original(kz_term:ne_binary(), kz_json:object(), binary(), kz_term:ne_binary()) ->
+          'ok' | {'error', any()}.
+save_original(Db, Doc, Original, ContentType) ->
+    Name = <<?ORIGINAL_FILE_PREFIX, ".", (kz_mime:to_extension(ContentType))/binary>>,
+    case kz_datamgr:save_doc(Db, Doc) of
+        {'ok', _Saved} ->
+            case kz_datamgr:put_attachment(Db, kz_doc:id(Doc), Name, Original, [{'content_type', ContentType}]) of
+                {'ok', _JObj} -> 'ok';
+                {'ok', _JObj, _Props} -> 'ok';
+                {'error', _}=Error -> Error;
+                {'error', Reason, _Details} -> {'error', Reason}
+            end;
+        {'error', _}=Error -> Error
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Converts the document of a fax saved with `save_original/4' and stores
+%% the results that the configuration asks for. A fax that has been converted, or
+%% has no original stored, is returned as it is.
+%% @end
+%%------------------------------------------------------------------------------
+-spec convert_original(kz_term:ne_binary(), kz_json:object()) ->
+          {'ok', kz_json:object()} |
+          {'error', any()}.
+convert_original(Db, Doc) ->
+    Originals = [Name || <<?ORIGINAL_FILE_PREFIX, _/binary>>=Name <- kz_doc:attachment_names(Doc)],
+    case kzd_fax:pages(Doc) =:= 'undefined'
+        andalso Originals =/= []
+        andalso should_convert()
+    of
+        'true' -> convert_original(Db, Doc, hd(Originals));
+        'false' -> {'ok', Doc}
+    end.
+
+-spec convert_original(kz_term:ne_binary(), kz_json:object(), kz_term:ne_binary()) ->
+          {'ok', kz_json:object()} |
+          {'error', any()}.
+convert_original(Db, Doc, Name) ->
+    Id = kz_doc:id(Doc),
+    lager:debug("converting ~s of fax ~s", [Name, Id]),
+    case kz_datamgr:fetch_attachment(Db, Id, Name) of
+        {'ok', Original} ->
+            case convert_to_fax(kz_doc:attachment_content_type(Doc, Name), Original, Id) of
+                {'ok', Tiff, Props} -> save_converted(Db, Doc, Tiff, Props);
+                Error -> Error
+            end;
+        Error -> Error
+    end.
+
+%% The page count is saved last, because it marks the fax as converted
+-spec save_converted(kz_term:ne_binary(), kz_json:object(), kz_term:ne_binary(), kz_term:proplist()) ->
+          {'ok', kz_json:object()} |
+          {'error', any()}.
+save_converted(Db, Doc, Tiff, Props) ->
+    Atts = maybe_store_fax_tiff(Tiff) ++ maybe_convert_to_pdf(<<"image/tiff">>, Tiff, kz_doc:id(Doc)),
+    case store_attachments(Db, Doc, Atts) of
+        {'ok', NewDoc} -> kz_datamgr:save_doc(Db, update_fax_props(NewDoc, Props));
+        Error -> Error
+    end.
+
+-spec should_convert() -> boolean().
+should_convert() ->
+    kapps_config:get_is_true(?FAX_CONFIG_CAT, <<"store_fax_tiff">>, 'true')
+        orelse kapps_config:get_is_true(?FAX_CONFIG_CAT, <<"store_fax_pdf">>, 'true').
 
 -spec update_fax_props(kz_json:object(), kz_term:proplist())  -> kz_json:object().
 update_fax_props(Doc, Props) ->
@@ -231,7 +303,7 @@ fetch_faxable(Db, Doc, []) ->
             case convert_to_fax(ContentType, Content, kz_doc:id(NewDoc)) of
                 {'ok', Tiff, Props} ->
                     NewerDoc = update_fax_props(NewDoc, Props),
-                    NewestDoc = maybe_save_faxable(Db, NewerDoc, Content),
+                    NewestDoc = maybe_save_faxable(Db, NewerDoc, Tiff),
                     {'ok', Tiff, <<"image/tiff">>, NewestDoc};
                 Error -> Error
             end;
