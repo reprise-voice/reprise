@@ -64,6 +64,10 @@ All notable changes to Reprise are recorded here. The format follows
 - A disabled user can no longer reset their password and get a token. No email
   is sent, and a link sent before the user was disabled no longer works. The
   responses are the same as for an unknown username and an unknown `reset_id`.
+  The same goes for a user of a disabled or expired account, and for a request
+  that does not come through a proxy in `allowed_proxy_ips`.
+- The link of a password reset works once. It used to give a new token each
+  time it was used, for an hour.
 - `notifications` webhooks no longer send the link of a password reset, or the
   password of a new user, which only version 1 hooks still sent. An integration
   that took either from a webhook has to get it another way.

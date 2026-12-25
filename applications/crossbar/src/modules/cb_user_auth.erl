@@ -352,21 +352,54 @@ maybe_do_recovery(Context, DB) ->
 post(Context, ?RECOVERY) ->
     UserDoc = crossbar_doc:update_pvt_parameters(cb_context:doc(Context), Context),
     case kz_datamgr:save_doc(cb_context:account_id(Context), UserDoc) of
-        {'ok', NewDoc} ->
-            DocForCreation =
-                kz_json:from_list(
-                  [{<<"account_id">>, cb_context:account_id(Context)}
-                  ,{<<"owner_id">>, kz_doc:id(NewDoc)}
-                  ]),
-            Context1 = crossbar_doc:handle_datamgr_success(NewDoc, Context),
-            Setters = [{fun cb_context:set_doc/2, DocForCreation}
-                      ,{fun cb_context:store/3, 'bypass_multi_factor', 'true'}
-                      ],
-            crossbar_auth:create_auth_token(cb_context:setters(Context1, Setters), ?MODULE);
+        {'ok', NewDoc} -> use_reset(Context, NewDoc);
         {'error', Reason} ->
             lager:debug("failed to update user doc: ~p", [Reason]),
             crossbar_doc:handle_datamgr_errors(Reason, kz_doc:id(UserDoc), Context)
     end.
+
+%% A reset gets one token. The request that deletes it is the one to get it.
+-spec use_reset(cb_context:context(), kzd_users:doc()) -> cb_context:context().
+use_reset(Context, UserDoc) ->
+    ResetIdDoc = cb_context:fetch(Context, 'reset_id_doc'),
+    ResetId = kz_doc:id(ResetIdDoc),
+    case delete_reset(reset_id(ResetId), ResetIdDoc) of
+        'ok' -> create_reset_token(Context, UserDoc);
+        {'error', Used} when Used =:= 'conflict'; Used =:= 'not_found' ->
+            reset_not_found(Context, ResetId);
+        {'error', Reason} ->
+            lager:info("failed to delete reset_id ~s, no token is created: ~p", [ResetId, Reason]),
+            crossbar_doc:handle_datamgr_errors(Reason, ResetId, Context)
+    end.
+
+%% A conflict is in the document of an `ok'.
+-spec delete_reset(kz_term:ne_binary(), kz_json:object()) -> 'ok' | kz_datamgr:data_error().
+delete_reset(MoDb, ResetIdDoc) ->
+    case kz_datamgr:del_doc(MoDb, ResetIdDoc) of
+        {'ok', Deleted} ->
+            case kz_json:get_ne_binary_value(<<"error">>, Deleted) of
+                'undefined' -> 'ok';
+                <<"conflict">> -> {'error', 'conflict'};
+                <<"not_found">> -> {'error', 'not_found'};
+                _Error -> {'error', 'datastore_fault'}
+            end;
+        {'error', _}=Error -> Error;
+        'failed' -> {'error', 'datastore_fault'}
+    end.
+
+-spec create_reset_token(cb_context:context(), kzd_users:doc()) -> cb_context:context().
+create_reset_token(Context, UserDoc) ->
+    AccountId = cb_context:account_id(Context),
+    Creds = kz_json:from_list([{<<"account_id">>, AccountId}
+                              ,{<<"owner_id">>, kz_doc:id(UserDoc)}
+                              ]),
+    AllowedProxies = kzd_users:allowed_proxy_ips(UserDoc) ++ kzd_accounts:allowed_proxy_ips(AccountId),
+    DocForCreation = kz_json:set_value(<<"Claims">>, base_claims(Creds, AllowedProxies), Creds),
+    Context1 = crossbar_doc:handle_datamgr_success(UserDoc, Context),
+    Setters = [{fun cb_context:set_doc/2, DocForCreation}
+              ,{fun cb_context:store/3, 'bypass_multi_factor', 'true'}
+              ],
+    crossbar_auth:create_auth_token(cb_context:setters(Context1, Setters), ?MODULE).
 
 %%%=============================================================================
 %%% Internal functions
@@ -674,16 +707,16 @@ maybe_load_user_doc_by_username(Account, Context) ->
     case find_user_with_password(AccountDb, ViewOptions) of
         {'ok', [User]} ->
             Doc = kz_json:get_json_value(<<"doc">>, User),
-            case kzd_users:enabled(Doc) of
-                'true' ->
-                    lager:debug("user name '~s' was found and is not disabled, continue", [Username]),
+            case reset_refused(Context, kzs_util:format_account_id(Account), Doc) of
+                'undefined' ->
+                    lager:debug("user name '~s' was found and may sign in, continue", [Username]),
                     cb_context:setters(Context, [{fun cb_context:set_db_name/2, Account}
                                                 ,{fun cb_context:set_doc/2, Doc}
                                                 ,{fun cb_context:set_resp_status/2, 'success'}
                                                 ,{fun cb_context:store/3, 'auth_type', AuthType}
                                                 ]);
-                'false' ->
-                    Reason = kz_term:to_binary(io_lib:format("user name '~s' was found but is disabled", [Username])),
+                Refused ->
+                    Reason = kz_term:to_binary(io_lib:format("user name '~s' was found but ~s", [Username, Refused])),
                     lager:debug("~s", [Reason]),
                     crossbar_auth:log_failed_auth(?MODULE, AuthType, Reason, Context, Account),
                     %% the response for an unknown username, so it does not say that this one exists
@@ -727,6 +760,30 @@ signs_in_elsewhere(UserDoc) ->
             lists:member(<<"cb_", Origin/binary, "_auth">>, crossbar_auth:external_auth_methods())
     end.
 
+%%------------------------------------------------------------------------------
+%% @doc Why this user gets no password reset, if so. A reset ends in a token, so
+%% it asks for what a login does: a user and an account that are enabled, and a
+%% request that comes through a proxy that both allow.
+%% @end
+%%------------------------------------------------------------------------------
+-spec reset_refused(cb_context:context(), kz_term:ne_binary(), kz_term:api_object()) -> kz_term:api_ne_binary().
+reset_refused(Context, AccountId, UserDoc) ->
+    ProxyIPs = cb_context:proxy_ips(Context),
+    Checks = [{fun() -> kzd_users:enabled(UserDoc) end, <<"the user is disabled">>}
+             ,{fun() -> kzd_accounts:is_expired(AccountId) =:= 'false' end, <<"the account has expired">>}
+             ,{fun() -> kzd_accounts:is_enabled(AccountId) end, <<"the account is disabled">>}
+             ,{fun() -> maybe_proxy_auth(ProxyIPs, kzd_users:allowed_proxy_ips(UserDoc)) end
+              ,<<"the request is not from a proxy the user allows">>
+              }
+             ,{fun() -> maybe_proxy_auth(ProxyIPs, kzd_accounts:allowed_proxy_ips(AccountId)) end
+              ,<<"the request is not from a proxy the account allows">>
+              }
+             ],
+    case lists:dropwhile(fun({Allows, _}) -> Allows() end, Checks) of
+        [] -> 'undefined';
+        [{_, Reason} | _] -> Reason
+    end.
+
 -spec save_reset_id_then_send_email(cb_context:context(), kz_term:ne_binary()) ->
           cb_context:context().
 save_reset_id_then_send_email(Context, MoDb) ->
@@ -762,7 +819,6 @@ save_reset_id_then_send_email(Context, MoDb) ->
 maybe_load_user_doc_via_reset_id(Context) ->
     ResetId = kz_json:get_ne_binary_value(?RESET_ID, cb_context:req_data(Context)),
     MoDb = reset_id(ResetId),
-    AuthType = <<"user_auth_recovery_reset">>,
     lager:debug("looking up password reset doc: ~s", [ResetId]),
     case kazoo_modb:open_doc(MoDb, ResetId) of
         {'ok', ResetIdDoc} ->
@@ -772,34 +828,31 @@ maybe_load_user_doc_via_reset_id(Context) ->
                                         ,cb_context:set_db_name(Context, AccountId)
                                         ,?TYPE_CHECK_OPTION(kzd_users:type())
                                         ),
-            maybe_load_user_doc_via_reset_id(Context1
+            maybe_load_user_doc_via_reset_id(cb_context:store(Context1, 'reset_id_doc', ResetIdDoc)
                                             ,AccountId
                                             ,ResetId
-                                            ,reset_user_status(Context1)
+                                            ,reset_user_status(Context1, AccountId)
                                             ,is_resetid_expired(ResetIdDoc)
                                             );
         {'error', _Reason} ->
             lager:debug("failed to find password recovery with reset_id ~s: ~p", [ResetId, _Reason]),
-            Reason = <<"The provided reset_id did not resolve to any user">>,
-            Msg = kz_json:from_list(
-                    [{<<"message">>, Reason}
-                    ,{<<"cause">>, ResetId}
-                    ]),
-            crossbar_auth:log_failed_auth(?MODULE, AuthType, Reason, Context),
-            cb_context:add_validation_error(<<"user">>, <<"not_found">>, Msg, Context)
+            reset_not_found(Context, ResetId)
     end.
 
-%% A reset sent before the user was disabled, or handed to another application,
-%% is void.
-reset_user_status(Context) ->
+%% A reset sent before the user or the account was disabled, or the user was
+%% handed to another application, is void.
+reset_user_status(Context, AccountId) ->
     case cb_context:resp_status(Context) of
         'success' ->
             UserDoc = cb_context:doc(Context),
-            case kzd_users:enabled(UserDoc)
-                andalso not signs_in_elsewhere(UserDoc)
+            case not signs_in_elsewhere(UserDoc)
+                andalso reset_refused(Context, AccountId, UserDoc)
             of
-                'true' -> 'success';
-                'false' -> 'error'
+                'undefined' -> 'success';
+                'false' -> 'error';
+                Refused ->
+                    lager:debug("the reset is void: ~s", [Refused]),
+                    'error'
             end;
         Status -> Status
     end.
@@ -824,6 +877,11 @@ maybe_load_user_doc_via_reset_id(Context, AccountId, _ResetId, 'success', _) ->
                                 ,{fun cb_context:set_account_id/2, AccountId}
                                 ]);
 maybe_load_user_doc_via_reset_id(Context, _, ResetId, _, _) ->
+    reset_not_found(Context, ResetId).
+
+%% The answer to a `reset_id' that was never sent, and to one that is void.
+-spec reset_not_found(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
+reset_not_found(Context, ResetId) ->
     Reason = <<"The provided reset_id did not resolve to any user">>,
     Msg = kz_json:from_list(
             [{<<"message">>, Reason}
