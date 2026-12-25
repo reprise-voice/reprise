@@ -22,7 +22,7 @@ curl -v -X GET \
 >
 * Mark bundle as not supporting multiuse
 < HTTP/1.1 302 Found
-< access-control-allow-headers: content-type, depth, user-agent, x-http-method-override, x-file-size, x-requested-with, if-modified-since, x-file-name, cache-control, x-auth-token, x-wallboard-key, x-kazoo-cluster-id, if-match, authorization
+< access-control-allow-headers: content-type, depth, user-agent, x-http-method-override, x-file-size, x-requested-with, if-modified-since, x-file-name, cache-control, x-auth-token, x-kazoo-cluster-id, if-match, authorization
 < access-control-allow-methods: OPTIONS, GET
 < access-control-allow-origin: *
 < access-control-expose-headers: content-type, x-auth-token, x-request-id, x-kazoo-cluster-id, location, etag

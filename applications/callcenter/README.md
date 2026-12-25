@@ -361,7 +361,7 @@ See also [doc/ref/maintenance.md](doc/ref/maintenance.md).
 |---|---|
 | `queue` | account |
 | `wallboard`: the settings of a screen that shows queues; read for a `wallboard_screen` | account |
-| `wallboard_screen`: a television that shows one, with the hash of its key | account |
+| `wallboard_screen`: a television that shows one, with the secret its token is signed with | account |
 | `wallboard_code`: the code a television shows until it is paired, for ten minutes | `callcenter` |
 | `callcenter_agent-<user_id>`: availability, counters, break end, lamp address | account |
 | `queue_call`, one per passage, id `<call_id>-<queue_id>-<joined>` | the month database of the second the passage joined |
@@ -409,9 +409,9 @@ subscriptions). The AMQP API is `kapi_callcenter`.
 | `callcenter/announce`, `callcenter/caller` | the waiting caller's announcements, clocks and exit keys |
 | `cf_callcenter`, `cf_callcenter_agent` | the callflow actions for callers and for agent feature codes |
 | `cb_queues`, `cb_agents`, `cb_wallboards`, `cb_wallboard_screens` | the Crossbar endpoints |
-| `cb_wallboard_display` | the endpoint a television asks with its own key |
-| `callcenter/screens` | pairing a television, its key, and what the key lets it see |
-| `bh_wallboard_screens` | the television's websocket: its own board's events and no others |
+| `cb_wallboard_display` | where a television gets its code and its token |
+| `callcenter/screens` | pairing a television, and its token |
+| `priv/token_restrictions.cb_wallboard_auth.json` | what that token may read, installed at every start |
 | `callcenter_maintenance` | the `sup` commands |
 | `kapi_callcenter.erl` | the AMQP event family |
 | `bh_callcenter.erl`, `webhooks_callcenter.erl` | blackhole and webhooks integration |

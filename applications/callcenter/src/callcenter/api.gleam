@@ -22,6 +22,7 @@ pub const modules = [
 pub fn start() -> Nil {
   start_modules(modules)
   register_views()
+  install_token_rules()
   system.log("registered the queues, agents, wallboards and screens API")
 }
 
@@ -42,3 +43,8 @@ fn start_module(module: String) -> Nil
 /// a later `kapps_maintenance refresh` registers them again.
 @external(erlang, "callcenter_api_ffi", "register_views")
 fn register_views() -> Nil
+
+/// Have Crossbar and blackhole hold a wallboard screen's token to the ruleset
+/// this release ships.
+@external(erlang, "callcenter_api_ffi", "install_token_rules")
+fn install_token_rules() -> Nil

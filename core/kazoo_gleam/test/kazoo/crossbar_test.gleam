@@ -306,6 +306,6 @@ pub fn client_ip_test() {
 
 /// A request with no credential and no address says so.
 pub fn a_bare_request_test() {
-  assert crossbar.req_header(crossbar.new(), "x-wallboard-key") == None
+  assert crossbar.auth_doc(crossbar.new()) == doc.object([])
   assert crossbar.client_ip(crossbar.new()) == None
 }

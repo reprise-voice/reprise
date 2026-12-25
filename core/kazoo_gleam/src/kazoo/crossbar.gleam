@@ -234,15 +234,6 @@ pub fn query_string(context: Context) -> Value {
   doc.from_dynamic(ffi_query_string(context))
 }
 
-/// A header of the request, by its name in lower case.
-///
-/// A noun with keys of its own reads them from a header of its own. Crossbar
-/// takes whatever is in `X-Auth-Token` for one of Kazoo's tokens, and crashes
-/// on one that is not before the noun is asked.
-pub fn req_header(context: Context, name: String) -> Option(String) {
-  option.from_result(ffi_req_header(context, name))
-}
-
 /// The address the request came from, for telling callers apart: behind a
 /// proxy, the one the proxy was called from and not one the caller made up.
 /// Callers behind a proxy that Crossbar does not know of
@@ -275,6 +266,11 @@ pub fn auth_account_id(context: Context) -> Option(String) {
 
 pub fn auth_user_id(context: Context) -> Option(String) {
   option.from_result(ffi_auth_user_id(context))
+}
+
+/// The claims of the request's token, and an empty object without one.
+pub fn auth_doc(context: Context) -> Value {
+  doc.from_dynamic(ffi_auth_doc(context))
 }
 
 @external(erlang, "kazoo_gleam_crossbar_ffi", "is_account_admin")
@@ -498,9 +494,6 @@ fn ffi_req_value(context: Context, path: List(String)) -> Result(Dynamic, Nil)
 @external(erlang, "kazoo_gleam_crossbar_ffi", "req_param")
 fn ffi_req_param(context: Context, key: String) -> Result(Dynamic, Nil)
 
-@external(erlang, "kazoo_gleam_crossbar_ffi", "req_header")
-fn ffi_req_header(context: Context, name: String) -> Result(String, Nil)
-
 @external(erlang, "kazoo_gleam_crossbar_ffi", "client_ip")
 fn ffi_client_ip(context: Context) -> Result(String, Nil)
 
@@ -521,6 +514,9 @@ fn ffi_auth_account_id(context: Context) -> Result(String, Nil)
 
 @external(erlang, "kazoo_gleam_crossbar_ffi", "auth_user_id")
 fn ffi_auth_user_id(context: Context) -> Result(String, Nil)
+
+@external(erlang, "kazoo_gleam_crossbar_ffi", "auth_doc")
+fn ffi_auth_doc(context: Context) -> Dynamic
 
 @external(erlang, "kazoo_gleam_crossbar_ffi", "doc")
 fn ffi_doc(context: Context) -> Dynamic

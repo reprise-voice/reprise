@@ -29,13 +29,13 @@
         ,req_value/2
         ,req_param/2
         ,query_string/1
-        ,req_header/2
         ,client_ip/1, client_ip/4
         ,account_id/1
         ,db_name/1
         ,account_modb/1
         ,auth_account_id/1
         ,auth_user_id/1
+        ,auth_doc/1
         ,is_account_admin/1
         ,is_superduper_admin/1
         ,doc/1
@@ -149,16 +149,6 @@ req_param(Context, Key) ->
 query_string(?FAKE(Map)) -> maps:get(<<"query_string">>, Map, #{});
 query_string(Context) -> as_map(read(Context, 'query_string', #{})).
 
-%% @doc A header of the request, by its name in lower case.
--spec req_header(context(), binary()) -> {'ok', binary()} | {'error', 'nil'}.
-req_header(?FAKE(Map), Name) ->
-    text(maps:get(Name, maps:get(<<"req_headers">>, Map, #{}), 'undefined'));
-req_header(Context, Name) ->
-    case read(Context, 'req_headers', #{}) of
-        #{Name := Value} -> text(Value);
-        _ -> {'error', 'nil'}
-    end.
-
 %% @doc The address the request came from, for telling callers apart.
 %% `cb_context:client_ip/1' is not that: behind a proxy it is the whole
 %% `X-Forwarded-For' header, which starts with whatever the caller sent.
@@ -167,9 +157,9 @@ client_ip(?FAKE(Map)) -> text(maps:get(<<"client_ip">>, Map, 'undefined'));
 client_ip(Context) ->
     case read(Context, 'proxy_ips', []) of
         [Peer | _] ->
-            Forwarded = case req_header(Context, <<"x-forwarded-for">>) of
-                            {'ok', Header} -> Header;
-                            {'error', 'nil'} -> <<>>
+            Forwarded = case read(Context, 'req_headers', #{}) of
+                            #{<<"x-forwarded-for">> := <<Header/binary>>} -> Header;
+                            _ -> <<>>
                         end,
             {'ok', client_ip(Peer, Forwarded, checks_proxies(), fun is_listed_proxy/1)};
         _ -> text(read(Context, 'client_ip', 'undefined'))
@@ -280,6 +270,11 @@ auth_account_id(Context) -> present(read(Context, 'auth_account_id', 'undefined'
 -spec auth_user_id(context()) -> {'ok', binary()} | {'error', 'nil'}.
 auth_user_id(?FAKE(Map)) -> present(maps:get(<<"auth_user_id">>, Map, 'undefined'));
 auth_user_id(Context) -> present(read(Context, 'auth_user_id', 'undefined')).
+
+%% @doc The claims of the request's token.
+-spec auth_doc(context()) -> map().
+auth_doc(?FAKE(Map)) -> maps:get(<<"auth_doc">>, Map, #{});
+auth_doc(Context) -> as_map(read(Context, 'auth_doc', #{})).
 
 -spec is_account_admin(context()) -> boolean().
 is_account_admin(?FAKE(Map)) -> maps:get(<<"is_account_admin">>, Map, 'false');

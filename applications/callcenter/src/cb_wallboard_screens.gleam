@@ -10,13 +10,15 @@
 //// administrator, or a superduper administrator, adds, changes or removes
 //// one, as it is for a wallboard.
 ////
-//// Nothing here answers a screen's key. The television was given it, and
-//// the document has only its hash.
+//// A television reads its own screen here too, to learn what to show. That is
+//// also where it is told that the account is disabled, and given a new token
+//// when it is due one.
 
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import kazoo/accounts.{type Account}
 import kazoo/crossbar.{type Context}
 import kazoo/doc.{type Value}
 import kazoo/kazoo.{type Kazoo}
@@ -81,7 +83,8 @@ pub fn validate_with(
         view: listing,
         options: doc.object([#("should_paginate", doc.Bool(True))]),
       ))
-    "GET", [screen_id] -> with_last_seen(load(context, screen_id))
+    "GET", [screen_id] ->
+      with_last_seen(load(context, screen_id)) |> for_itself(kz, _, screen_id)
     verb, _ -> {
       use <- permission.admin_only(context)
       case verb, tokens {
@@ -94,7 +97,8 @@ pub fn validate_with(
               True -> replace(kz, context, id)
             }
           })
-        "DELETE", [screen_id] -> load(context, screen_id)
+        "DELETE", [screen_id] ->
+          with_doc(load(context, screen_id), screens.withdrawn(kz, _))
         _, _ -> crossbar.add_system_error(context, "invalid_method")
       }
     }
@@ -133,6 +137,61 @@ fn with_last_seen(context: Context) -> Context {
   }
 }
 
+/// What only the television itself is answered, by its own token: the
+/// account's name, and a new token when it is due one.
+fn for_itself(kz: Kazoo, context: Context, screen_id: String) -> Context {
+  let claims = crossbar.auth_doc(context)
+  case
+    crossbar.is_success(context) && screens.is_token_of(claims, screen_id),
+    crossbar.account_id(context)
+  {
+    True, Some(account_id) ->
+      case accounts.fetch(kz, account_id) {
+        Error(_) -> crossbar.add_system_error(context, "datastore_unreachable")
+        // Not a 401, which would have the television forget a token that is
+        // good again as soon as the account is.
+        Ok(account) if !account.enabled ->
+          crossbar.add_error(
+            context,
+            403,
+            "account_disabled",
+            "The account is disabled",
+          )
+        Ok(account) -> {
+          screens.seen(kz, account_id, crossbar.doc(context))
+          crossbar.respond(
+            context,
+            crossbar.resp_data(context)
+              |> with("account_name", account.name)
+              |> with("auth_token", renewed(kz, claims, account, screen_id)),
+          )
+        }
+      }
+    _, _ -> context
+  }
+}
+
+/// One that cannot be made now is asked for again in a minute, and there are
+/// two weeks left.
+fn renewed(
+  kz: Kazoo,
+  claims: Value,
+  account: Account,
+  screen_id: String,
+) -> Option(String) {
+  case screens.is_due(kz, claims) {
+    True -> option.from_result(screens.token(kz, account.id, screen_id))
+    False -> None
+  }
+}
+
+fn with(data: Value, key: String, value: Option(String)) -> Value {
+  case value {
+    Some(text) -> doc.set(data, [key], doc.String(text))
+    None -> data
+  }
+}
+
 fn load(context: Context, screen_id: String) -> Context {
   crossbar.load_doc(context, screen_id, kind: Some(screens.doc_type))
 }
@@ -150,6 +209,7 @@ fn replace(kz: Kazoo, context: Context, screen_id: String) -> Context {
 fn add(kz: Kazoo, context: Context) -> Context {
   let account_id = crossbar.account_id(context) |> option.unwrap("")
   use <- within_tries(context, account_id)
+  use <- below_the_master(kz, context, account_id)
   use context <- checked(kz, context)
   case doc.get_string(crossbar.doc(context), ["code"]) {
     Error(Nil) | Ok("") ->
@@ -163,13 +223,7 @@ fn add(kz: Kazoo, context: Context) -> Context {
           context
           |> with_doc(doc.delete(_, ["code"]))
           |> with_doc(doc.set(_, ["_id"], doc.String(id)))
-          |> with_doc(fn(document) {
-            list.fold(
-              screens.private_fields(code),
-              document,
-              fn(document, field) { doc.set(document, [field.0], field.1) },
-            )
-          })
+          |> with_doc(doc.set(_, ["pvt_type"], doc.String(screens.doc_type)))
           |> crossbar.store(stored_code, code)
         }
       }
@@ -184,6 +238,27 @@ fn within_tries(
   case limit.within("wallboard_screens/" <> account_id, tries_per_minute) {
     True -> next()
     False -> crossbar.add_system_error(context, "too_many_requests")
+  }
+}
+
+/// Kazoo holds no token of a superduper administrator's account to a ruleset,
+/// so a television there could do anything to any account.
+fn below_the_master(
+  kz: Kazoo,
+  context: Context,
+  account_id: String,
+  next: fn() -> Context,
+) -> Context {
+  case accounts.fetch(kz, account_id) {
+    Ok(account) if !account.superduper -> next()
+    Ok(_) ->
+      crossbar.add_error(
+        context,
+        403,
+        "master_account",
+        "The master account cannot have wallboard screens",
+      )
+    Error(_) -> crossbar.add_system_error(context, "datastore_unreachable")
   }
 }
 
@@ -262,7 +337,7 @@ fn put(context: Context, _tokens: List(String)) -> Context {
 
 /// The code is written first: of two administrators typing one code in, the
 /// second is told it is taken, before there is a screen of theirs that no
-/// television has the key to. A screen that then fails to save is a code
+/// television has a token for. A screen that then fails to save is a code
 /// that leads nowhere, and the television asks for another.
 pub fn put_with(kz: Kazoo, context: Context) -> Context {
   let screen_id =

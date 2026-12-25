@@ -55,19 +55,12 @@ authenticate_token(Context, 'undefined') ->
     lager:debug("failed to authenticate with undefined token"),
     bh_context:add_error(Context, <<"authentication token required">>);
 authenticate_token(Context, <<Token/binary>>) ->
-    case blackhole_scope:is_scoped_token(Token) of
-        'true' -> blackhole_scope:authenticate(Context, Token);
-        'false' -> authenticate_account_token(Context, Token)
-    end.
-
--spec authenticate_account_token(bh_context:context(), kz_term:ne_binary()) -> bh_context:context().
-authenticate_account_token(Context, Token) ->
     lager:debug("trying to authenticate with token: ~s", [Token]),
     case kz_auth:validate_token(Token) of
         {'ok', JObj} ->
             AccountId = kz_json:get_ne_value(<<"account_id">>, JObj),
             lager:info("token auth is valid, authenticating account is ~s", [AccountId]),
-            bh_context:set_auth_account_id(Context, AccountId);
+            bh_context:set_auth_doc(bh_context:set_auth_account_id(Context, AccountId), JObj);
         {'error', R} ->
             lager:debug("failed to authenticate token auth, ~p", [R]),
             bh_context:add_error(Context, <<"failed to authenticate token ", Token/binary>>)

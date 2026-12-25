@@ -16,6 +16,8 @@
         ,unsubscribe/2
         ,close/1
         ,authorize/2
+        ,bindings/1
+        ,account_id/2
         ]).
 
 -spec init() -> 'ok'.
@@ -28,6 +30,7 @@ init() ->
     _ = blackhole_bindings:bind(<<"blackhole.session.close">>, ?MODULE, 'close'),
     'ok'.
 
+-spec bindings(kz_json:object()) -> kz_term:ne_binaries().
 bindings(Payload) ->
     Bindings = case kz_json:get_ne_binary_value([<<"data">>, <<"binding">>], Payload) of
                    'undefined' -> [];
@@ -35,6 +38,7 @@ bindings(Payload) ->
                end,
     kz_json:get_list_value([<<"data">>, <<"bindings">>], Payload, Bindings).
 
+-spec account_id(bh_context:context(), kz_json:object()) -> kz_term:api_ne_binary().
 account_id(Context, Payload) ->
     AccountId = bh_context:auth_account_id(Context),
     kz_json:get_ne_binary_value([<<"data">>, <<"account_id">>], Payload, AccountId).

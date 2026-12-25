@@ -214,7 +214,7 @@ add_cors_headers(Req, Context) ->
 get_cors_headers(Allow) ->
     [{<<"access-control-allow-origin">>, <<"*">>}
     ,{<<"access-control-allow-methods">>, kz_binary:join(Allow, <<", ">>)}
-    ,{<<"access-control-allow-headers">>, <<"content-type, depth, user-agent, x-http-method-override, x-file-size, x-requested-with, if-modified-since, x-file-name, cache-control, x-auth-token, x-wallboard-key, x-kazoo-cluster-id, if-match, authorization">>}
+    ,{<<"access-control-allow-headers">>, <<"content-type, depth, user-agent, x-http-method-override, x-file-size, x-requested-with, if-modified-since, x-file-name, cache-control, x-auth-token, x-kazoo-cluster-id, if-match, authorization">>}
     ,{<<"access-control-expose-headers">>, <<"content-type, x-auth-token, x-request-id, x-kazoo-cluster-id, location, etag">>}
     ,{<<"access-control-max-age">>, kz_term:to_binary(?SECONDS_IN_DAY)}
     ].
@@ -656,7 +656,7 @@ get_request_body(#{read_fun := ReadFun, read_options := Opts}=Params, Body, {'mo
     get_request_body(Params, iolist_to_binary([Body, Data]), ReadFun(Req1, Opts));
 get_request_body(_, Acc, {'ok', Data, Req1}) ->
     Body = iolist_to_binary([Acc, Data]),
-    lager:debug("received request body payload (size: ~b bytes)", [byte_size(Body)]),
+    lager:debug("received request body payload (size: ~b bytes)", [size(Body)]),
     {'ok', Body, Req1}.
 
 -type get_json_return() :: {'undefined', cowboy_req:req()} | decode_json_return().
@@ -1745,7 +1745,7 @@ create_json_chunk_response(Req, Context, JObjs, StartedChunk) ->
 do_encode_to_json(JObjs) ->
     Encoded = kz_json:encode(JObjs),
     %% remove first "[" and last "]" from json
-    binary:part(Encoded, 1, byte_size(Encoded) - 2).
+    binary:part(Encoded, 1, size(Encoded) - 2).
 
 %%------------------------------------------------------------------------------
 %% @doc Convert JSON and save to CSV file if resut is JSON boject, otherwise

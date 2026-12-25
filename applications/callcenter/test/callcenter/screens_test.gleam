@@ -1,29 +1,23 @@
-//// Pairing a television with an account, its key, and what the key lets it
-//// see.
+//// Pairing a television with an account, and the token it is given.
 
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{Some}
 import gleam/string
-import kazoo/accounts
-import kazoo/doc.{type Value}
-import kazoo/kazoo.{type Kazoo}
+import kazoo/doc
+import kazoo/kazoo
 import kazoo/modb
 import kazoo/testing/fake
 
-import callcenter/screens.{Disabled, Paired, Unknown, Unreachable, Waiting}
+import callcenter/screens.{Paired, Unknown, Unreachable, Waiting}
 import callcenter/system
-import support/screen_store.{account, jane, john, sales, support}
-
-fn paired_key(kz: Kazoo, shows: List(#(String, Value))) -> String {
-  screen_store.pair(kz, shows).1
-}
+import support/screen_store.{account, screen}
 
 pub fn a_code_can_be_read_across_a_room_test() {
   let kz = fake.kazoo(screen_store.new())
   let assert Ok(#(code, key)) = screens.ask(kz)
   assert string.length(code.code) == 8
   assert code.expires == kz.now() + screens.code_lifetime_s
-  assert string.starts_with(key, "wallboard_code:" <> code.code <> ".")
+  assert string.starts_with(key, code.code <> ".")
   assert screens.typed_code(code.code) == code.code
 }
 
@@ -39,37 +33,39 @@ pub fn a_screen_waits_until_its_code_is_typed_in_test() {
   let kz = fake.kazoo(store)
   let assert Ok(#(code, key)) = screens.ask(kz)
   assert screens.place(kz, key) == Ok(Waiting(code))
+  assert fake.minted(store) == []
 
-  let assert Ok(document) = screens.open_code(kz, code.code)
-  let id = "1c3e5a7b9d0f2a4c6e8b0d1f3a5c7e90"
-  assert screens.claim(kz, document, account, id) == Ok(Nil)
-  fake.put_doc(
-    store,
-    kazoo.account_db(account),
-    doc.object([
-      #("_id", doc.String(id)),
-      #("name", doc.String("Lobby")),
-      ..screens.private_fields(document)
-    ]),
-  )
-
-  let assert Ok(Paired(screen, key: lasting)) = screens.place(kz, key)
-  assert screen.id == id
-  assert string.starts_with(lasting, "wallboard:" <> account <> "." <> id)
-  let assert Ok(Paired(again, key: same)) = screens.place(kz, lasting)
-  assert again.id == id
-  assert same == lasting
-  // The answer may have been lost on its way, so asking again still works.
-  let assert Ok(Paired(_, key: repeated)) = screens.place(kz, key)
-  assert repeated == lasting
+  let key = screen_store.pair(kz)
+  let assert Ok(Paired(account_id:, screen_id:, token:)) =
+    screens.place(kz, key)
+  assert #(account_id, screen_id) == #(account, screen)
+  // What Crossbar finds the rules by, and what the token is signed with.
+  assert fake.minted(store)
+    == [
+      #(
+        token,
+        doc.object(screen_store.claims(kz, screen, screens.token_lifetime_s)),
+      ),
+    ]
 }
 
-/// Neither document can be used as the key.
-pub fn the_secret_is_not_kept_test() {
+/// The answer may be lost on its way, so asking again works, for a while.
+pub fn the_token_can_be_asked_for_again_test() {
   let store = screen_store.new()
   let kz = fake.kazoo(store)
-  let key = paired_key(kz, [])
-  let assert Ok(secret) = string.split(key, ".") |> list.last
+  let key = screen_store.pair(kz)
+  let start = kz.now()
+  let assert Ok(Paired(..)) = screens.place(kz, key)
+  fake.set_now(store, start + 2 * screens.code_lifetime_s - 1)
+  let assert Ok(Paired(..)) = screens.place(kz, key)
+  fake.set_now(store, start + 2 * screens.code_lifetime_s)
+  assert screens.place(kz, key) == Error(Unknown)
+}
+
+pub fn the_key_is_not_kept_test() {
+  let store = screen_store.new()
+  let kz = fake.kazoo(store)
+  let assert Ok(#(_, secret)) = string.split_once(screen_store.pair(kz), ".")
   list.each([system.category, kazoo.account_db(account)], fn(db) {
     list.each(fake.all_docs(store, db), fn(document) {
       assert !string.contains(doc.to_string(document), secret)
@@ -116,21 +112,9 @@ pub fn old_codes_are_removed_test() {
 
 pub fn a_key_that_is_not_one_test() {
   let kz = fake.kazoo(screen_store.new())
-  let key = paired_key(kz, [])
-  let assert Ok(#(_, bare)) = string.split_once(key, ":")
+  let key = screen_store.pair(kz)
   list.each(
-    [
-      "",
-      "wallboard:",
-      "wallboard_code:",
-      "wallboard:a.b.c",
-      "wallboard:" <> account <> "." <> support <> ".secret",
-      "wallboard_code:" <> bare,
-      "other:" <> bare,
-      bare,
-      key <> "x",
-      string.drop_end(key, 1),
-    ],
+    ["", ".", "BCDF2345", "BCDF2345.x", key <> "x", string.drop_end(key, 1)],
     fn(wrong) {
       assert screens.place(kz, wrong) == Error(Unknown)
     },
@@ -138,40 +122,33 @@ pub fn a_key_that_is_not_one_test() {
 }
 
 /// Crossbar removes a document by marking it.
-pub fn removing_a_screen_withdraws_its_key_test() {
+pub fn a_screen_that_was_removed_gets_no_token_test() {
   let store = screen_store.new()
   let kz = fake.kazoo(store)
-  let #(id, key) = screen_store.pair(kz, [])
+  let key = screen_store.pair(kz)
   let db = kazoo.account_db(account)
-  let assert Ok(document) = kz.datamgr.open_doc(db, id)
+  let assert Ok(document) = kz.datamgr.open_doc(db, screen)
   fake.put_doc(store, db, doc.set(document, ["pvt_deleted"], doc.Bool(True)))
   assert screens.place(kz, key) == Error(Unknown)
-  assert screens.scope_with(kz, screen_store.bare(key)) == Error(Unknown)
 }
 
-/// A disabled account's key opens nothing, and is not said to be a bad one:
-/// it is good again when the account is enabled.
-pub fn disabling_the_account_suspends_its_keys_test() {
-  let store = screen_store.new()
-  let kz = fake.kazoo(store)
-  let key = paired_key(kz, [])
-  let bare = screen_store.bare(key)
-  let enable = fn(enabled) { screen_store.enable(store, enabled) }
-  enable(False)
-  assert screens.place(kz, key) == Error(Disabled)
-  assert screens.scope_with(kz, bare) == Error(Disabled)
-  // Only to somebody who has the key.
-  assert screens.place(kz, key <> "x") == Error(Unknown)
-  enable(True)
-  let assert Ok(Paired(..)) = screens.place(kz, key)
-  let assert Ok(_) = screens.scope_with(kz, bare)
+/// Its secret is what a screen's token is signed with, and a removed
+/// document is still there to be read.
+pub fn removing_a_screen_changes_its_secret_test() {
+  let kz = fake.kazoo(screen_store.new())
+  let secret = fn(document) {
+    doc.get_string(document, ["pvt_signature_secret"])
+  }
+  let document = doc.object([#("pvt_signature_secret", doc.String("old"))])
+  let assert Ok(new) = secret(screens.withdrawn(kz, document))
+  assert new != "old"
+  assert string.length(new) == 32
 }
 
-/// A database that is down has not said the key is a bad one, and a
-/// television told that it was would throw its key away.
+/// A television told that its key was a bad one would throw it away.
 pub fn a_database_that_is_down_is_not_a_bad_key_test() {
   let kz = fake.kazoo(screen_store.new())
-  let key = paired_key(kz, [])
+  let key = screen_store.pair(kz)
   let down =
     kazoo.Kazoo(
       ..kz,
@@ -180,70 +157,48 @@ pub fn a_database_that_is_down_is_not_a_bad_key_test() {
       }),
     )
   assert screens.place(down, key) == Error(Unreachable)
-  assert screens.scope_with(down, screen_store.bare(key)) == Error(Unreachable)
 }
 
-// --- What a screen may see ---------------------------------------------------
-
-fn scope(shows: List(#(String, Value))) -> #(List(String), List(String)) {
+pub fn a_token_is_due_at_half_its_time_test() {
   let kz = fake.kazoo(screen_store.new())
-  let key = paired_key(kz, shows)
-  let assert Ok(scope) = screens.scope_with(kz, screen_store.bare(key))
-  assert scope.account_id == account
-  #(scope.queues, scope.agents)
+  let half = screens.token_lifetime_s / 2
+  let due = fn(left) {
+    screens.is_due(kz, doc.object(screen_store.claims(kz, screen, left)))
+  }
+  assert !due(half)
+  assert due(half - 1)
 }
 
-pub fn a_screen_with_no_board_sees_every_queue_test() {
-  assert scope([]) == #([sales, support], [john, jane])
+pub fn a_token_is_one_screens_own_test() {
+  let kz = fake.kazoo(screen_store.new())
+  let claims = doc.object(screen_store.claims(kz, screen, 60))
+  assert screens.is_token_of(claims, screen)
+  assert !screens.is_token_of(claims, "another")
+  assert !screens.is_token_of(
+    doc.set(claims, ["method"], doc.String("cb_user_auth")),
+    screen,
+  )
+  assert !screens.is_token_of(doc.object([]), screen)
 }
-
-pub fn a_screen_of_one_queue_sees_that_queue_test() {
-  assert scope([#("queue_id", doc.String(support))]) == #([support], [jane])
-  assert scope([#("queue_id", doc.String("gone"))]) == #([], [])
-}
-
-pub fn a_screen_of_a_board_sees_the_boards_queues_test() {
-  let shows = fn(id) { [#("wallboard_id", doc.String(id))] }
-  assert scope(shows(screen_store.support_board)) == #([support], [jane])
-  assert scope(shows(screen_store.every_board))
-    == #([sales, support], [john, jane])
-}
-
-/// Not every queue, which is what no board at all is.
-pub fn a_screen_whose_board_was_removed_sees_nothing_test() {
-  assert scope([#("wallboard_id", doc.String("gone"))]) == #([], [])
-  // Nor another document that happens to have the id.
-  assert scope([#("wallboard_id", doc.String(support))]) == #([], [])
-}
-
-/// An agent added to a queue is one the next answer has.
-pub fn what_a_screen_sees_is_read_afresh_test() {
-  let store = screen_store.new()
-  let kz = fake.kazoo(store)
-  let key = paired_key(kz, [#("queue_id", doc.String(support))])
-  screen_store.put_queue(store, support, "Support", [jane, john])
-  let assert Ok(scope) = screens.scope_with(kz, screen_store.bare(key))
-  assert scope.agents == [jane, john]
-}
-
-// --- Last seen ---------------------------------------------------------------
 
 pub fn last_seen_is_written_now_and_then_test() {
   let store = screen_store.new()
   let kz = fake.kazoo(store)
-  let #(id, key) = screen_store.pair(kz, [])
-  let ask = fn() {
-    let assert Ok(_) = screens.scope_with(kz, screen_store.bare(key))
-    let assert Ok(document) = kz.datamgr.open_doc(kazoo.account_db(account), id)
-    screens.last_seen(document)
+  let _ = screen_store.pair(kz)
+  let seen = fn() {
+    let read = fn() {
+      let assert Ok(document) =
+        kz.datamgr.open_doc(kazoo.account_db(account), screen)
+      document
+    }
+    screens.seen(kz, account, read())
+    screens.last_seen(read())
   }
   let start = kz.now()
   let at = fn(after) { Some(modb.from_unix(start + after)) }
-  assert ask() == at(0)
+  assert seen() == at(0)
   fake.set_now(store, start + screens.seen_every_s - 1)
-  assert ask() == at(0)
+  assert seen() == at(0)
   fake.set_now(store, start + screens.seen_every_s)
-  assert ask() == at(screens.seen_every_s)
-  let assert Ok(accounts.Account(name: name, ..)) = accounts.fetch(kz, account)
-  assert name != None
+  assert seen() == at(screens.seen_every_s)
 }

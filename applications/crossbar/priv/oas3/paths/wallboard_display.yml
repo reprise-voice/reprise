@@ -1,15 +1,13 @@
 paths:
   /wallboard_display:
-    get:
-      operationId: GetWallboardDisplay
-      parameters:
-        - $ref: '../oas3-parameters.yml#/wallboard_key_header'
+    post:
+      operationId: PostWallboardDisplay
       responses:
         200:
           description: Successful operation
         401:
-          description: The key is not one, or its screen has been removed
-      summary: Get what a wallboard screen shows
+          description: The key is not one, or not any more
+      summary: Ask whether a wallboard screen's code has been typed in, and for its token
       tags:
         - wallboard_display
     put:

@@ -20,11 +20,6 @@ pub fn integrations_test() {
         atom.create("start_module"),
       ),
       #(
-        atom.create("bh_wallboard_screens"),
-        atom.create("blackhole_maintenance"),
-        atom.create("start_module"),
-      ),
-      #(
         atom.create("webhooks_callcenter"),
         atom.create("webhooks_maintenance"),
         atom.create("start_module"),

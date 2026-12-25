@@ -24,6 +24,7 @@
 -export([setters/2
         ,auth_token/1, set_auth_token/2
         ,auth_account_id/1, set_auth_account_id/2
+        ,auth_doc/1, set_auth_doc/2
         ,bindings/1, set_bindings/2
         ,client_bindings/1
         ,bindings_from_json/1
@@ -51,7 +52,6 @@
 
 -export([async_reply/1, set_async_reply/2]).
 -export([authorized/1, set_authorized/1]).
--export([scope/1, set_scope/2]).
 
 -include("blackhole.hrl").
 
@@ -62,6 +62,7 @@
 
 -record(bh_context, {auth_token = <<>> :: kz_term:api_binary() | '_'
                     ,auth_account_id :: kz_term:api_binary() | '_'
+                    ,auth_doc :: kz_term:api_object() | '_'
                     ,bindings = [] :: bindings() | '_'
                     ,websocket_session_id :: kz_term:api_binary() | '_'
                     ,websocket_pid :: kz_term:api_pid() | '_'
@@ -78,7 +79,6 @@
                     ,resp_data :: kz_term:api_object() | '_'
                     ,async_reply = 'false' :: boolean() | '_'
                     ,authorized = 'false' :: boolean() | '_'
-                    ,scope :: blackhole_scope:scope() | 'undefined' | '_'
                     }).
 
 -type context() :: #bh_context{}.
@@ -190,6 +190,18 @@ auth_account_id(#bh_context{auth_account_id=AuthBy}) ->
 set_auth_account_id(#bh_context{}=Context, AuthBy) ->
     Context#bh_context{auth_account_id=AuthBy}.
 
+%%------------------------------------------------------------------------------
+%% @doc The claims of the token the socket was authenticated with.
+%% @end
+%%------------------------------------------------------------------------------
+-spec auth_doc(context()) -> kz_term:api_object().
+auth_doc(#bh_context{auth_doc=AuthDoc}) ->
+    AuthDoc.
+
+-spec set_auth_doc(context(), kz_json:object()) -> context().
+set_auth_doc(#bh_context{}=Context, AuthDoc) ->
+    Context#bh_context{auth_doc=AuthDoc}.
+
 -spec is_superduper_admin(context()) -> boolean().
 is_superduper_admin(#bh_context{auth_account_id=AccountId}) ->
     kzd_accounts:is_superduper_admin(AccountId).
@@ -205,19 +217,6 @@ authorized(#bh_context{authorized=Authorized}) ->
 -spec set_authorized(context()) -> context().
 set_authorized(#bh_context{}=Context) ->
     Context#bh_context{authorized = 'true'}.
-
-%%------------------------------------------------------------------------------
-%% @doc What a socket opened with an application's own key is limited to. A
-%% socket opened with a Kazoo token has none. See {@link blackhole_scope}.
-%% @end
-%%------------------------------------------------------------------------------
--spec scope(context()) -> blackhole_scope:scope() | 'undefined'.
-scope(#bh_context{scope=Scope}) ->
-    Scope.
-
--spec set_scope(context(), blackhole_scope:scope()) -> context().
-set_scope(#bh_context{}=Context, #{}=Scope) ->
-    Context#bh_context{scope=Scope}.
 
 %%------------------------------------------------------------------------------
 %% @doc

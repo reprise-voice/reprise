@@ -826,11 +826,3 @@
   'schema':
     'minLength': 32
     'type': string
-'wallboard_key_header':
-  'description': key of a wallboard screen
-  'in': header
-  'name': X-Wallboard-Key
-  'required': true
-  'schema':
-    'minLength': 32
-    'type': string
