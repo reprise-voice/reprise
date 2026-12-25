@@ -100,7 +100,11 @@
 -define(CNAM_DISPLAY_NAME, <<"display_name">>).
 -define(CNAM_INBOUND_LOOKUP, <<"inbound_lookup">>).
 
+%% Key in a number's carrier data: feature name to the settings it was sent with
+-define(PENDING_FEATURES, <<"pending_features">>).
+
 -define(E911_CITY, <<"locality">>).
+-define(E911_COUNTRY, <<"country">>).
 -define(E911_NAME, <<"caller_name">>).
 -define(E911_NAME_DEFAULT, <<"Valued Customer">>).
 -define(E911_STATE, <<"region">>).

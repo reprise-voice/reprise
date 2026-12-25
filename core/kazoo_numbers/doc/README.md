@@ -165,8 +165,13 @@ These provider modules can be configured on the reseller document.
 
 Here are their defaults and possible values:
 
-* `"cnam_provider"`: `"knm_cnam_notifier"` (other possible values: `"knm_telnyx_cnam"`, "`knm_vitelity_cnam`")
-* `"e911_provider"`: `"knm_dash_e911"` (other possible values: `"knm_telnyx_e911"`, "`knm_vitelity_e911`")
+* `"cnam_provider"`: `"knm_cnam_notifier"` (other possible values: `"knm_telnyx_cnam"`, `"knm_telnyx2_cnam"`, `"knm_vitelity_cnam"`)
+* `"e911_provider"`: `"knm_intrado_e911"`, which is not part of this codebase (other possible values: `"knm_dash_e911"`, `"knm_telnyx_e911"`, `"knm_telnyx2_e911"`, `"knm_vitelity_e911"`)
+
+!!! warning
+    `"e911_provider"` has to be set to a module that exists on the system before E911 works. While it names one that does not, which includes the default, an address is saved on the number but registered with nobody: the save succeeds, the number does not get the `"e911"` feature, and an error is logged for each save.
+
+`sup knm_providers set_e911_provider {MODULE}` sets the provider for the system, and `sup knm_providers set_account_e911_provider {MODULE} {ACCOUNT_ID}` for the reseller of an account. Both refuse a module that does not exist. A reseller's own value takes precedence over the system's.
 
 So in order for a reseller's sub-accounts to be able to use Telnyx's E911 feature, one must:
 
@@ -174,6 +179,19 @@ So in order for a reseller's sub-accounts to be able to use Telnyx's E911 featur
 1. Set `"e911_provider"` to `"knm_telnyx_e911"`
 
 Then, these accounts' numbers which have an `"e911"` public field will be querying Telnyx' E911 services.
+
+Changing the provider does not register the addresses that numbers already have. Each number has to be saved again for that.
+
+
+##### E911 through the Telnyx API v2
+
+`"knm_telnyx2_e911"` uses the `"token"` in `system_config/number_manager.telnyx2`. It registers an address with Telnyx, assigns it to the number, and sets the `"e911"` feature once Telnyx reports it active for the number.
+
+* The provider is set per reseller, not per carrier. It looks the number up at Telnyx whatever its carrier module is, and saving an address on a number Telnyx does not carry fails with a `400`. A number in the `port_in` state is saved without the feature instead, and is registered when it is next saved after Telnyx has it.
+* When Telnyx refuses an address, the save fails with a `400` that carries Telnyx's reason, in `message` and in `address.invalid.message`. Nothing is saved.
+* Telnyx may take a while to activate an address. The save checks `"emergency_poll_attempts"` times (5), `"emergency_poll_interval_ms"` apart (2000). If the address is not active by then, the number is saved without the `"e911"` feature. Saving it again later sets the feature if the address has become active, without registering it twice.
+* An address without a `"country"` is taken to be in `"default_country_code"` (`"US"`).
+* In service plans the feature counts as `number_services.e911`, like that of any other provider.
 
 
 ### Converters

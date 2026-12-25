@@ -121,6 +121,10 @@
             "description": "regular expressions to convert numbers to E164 format",
             "type": "object"
         },
+        "e911_provider": {
+            "description": "module that registers E911 addresses with a carrier, such as knm_telnyx2_e911; it must exist on the system, or addresses are saved without being registered",
+            "type": "string"
+        },
         "features": {
             "properties": {
                 "allow": {
