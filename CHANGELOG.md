@@ -61,6 +61,9 @@ All notable changes to Reprise are recorded here. The format follows
   method. These are the users whose `ui_metadata.origin` is `example` when
   `cb_example_auth` is in `external_auth_methods`. See "Password Recovery" in
   [applications/crossbar/doc/user_authentication.md](applications/crossbar/doc/user_authentication.md).
+- A disabled user can no longer reset their password and get a token. No email
+  is sent, and a link sent before the user was disabled no longer works. The
+  responses are the same as for an unknown username and an unknown `reset_id`.
 - `notifications` webhooks no longer send the link of a password reset, or the
   password of a new user, which only version 1 hooks still sent. An integration
   that took either from a webhook has to get it another way.
