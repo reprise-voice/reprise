@@ -104,6 +104,8 @@ All notable changes to Reprise are recorded here. The format follows
 - Telnyx API v1 (`knm_telnyx`): a failed connection gives the carrier error
   `no_response` instead of a crash. When an E911 address could not be assigned
   or removed, any error from Telnyx was a crash, and is now reported too.
+- Bandwidth v2 (`knm_bandwidth2`): a failed connection while a number is
+  ordered gives a carrier error instead of a crash.
 
 ## [5.4.2] - 2026-12-18
 

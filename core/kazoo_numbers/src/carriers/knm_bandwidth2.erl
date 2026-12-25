@@ -352,22 +352,31 @@ api_post(Url, Body) ->
     Response = kz_http:post(Url, Headers, UnicodeBody, http_options()),
     handle_response(Response).
 -else.
+%% A test can answer for Bandwidth itself by putting a fun in the process
+%% dictionary; otherwise the fixtures below do.
 -spec api_get(nonempty_string()) -> api_res().
-api_get("https://dashboard.bandwidth.com/api/accounts//availableNumbers?areaCode="++_) ->
-    Resp = knm_util:fixture("bandwidth2_find_by_npa_no_detail.xml"),
-    handle_response({'ok', 200, [], Resp});
-api_get("https://dashboard.bandwidth.com/api/accounts//availableNumbers?tollFreeWildCardPattern="++_) ->
-    Resp = knm_util:fixture("bandwidth2_find_tollfree.xml"),
-    handle_response({'ok', 200, [], Resp});
-api_get("https://dashboard.bandwidth.com/api/accounts//orders/" ++ _) ->
-    Resp = knm_util:fixture("bandwidth2_check_order.xml"),
-    handle_response({'ok', 200, [], Resp}).
+api_get(Url) -> handle_response(http('get', Url)).
 
 -spec api_post(nonempty_string(), binary()) -> api_res().
-api_post("https://dashboard.bandwidth.com/api/accounts//orders", Body) ->
+api_post(Url, Body) ->
     _UnicodeBody = unicode:characters_to_binary(Body),
-    Resp = knm_util:fixture("bandwidth2_buy_a_number.xml"),
-    handle_response({'ok', 200, [], Resp}).
+    handle_response(http('post', Url)).
+
+-spec http('get' | 'post', nonempty_string()) -> kz_http:ret().
+http(Method, "https://dashboard.bandwidth.com/api/accounts//" ++ Path) ->
+    case get('bandwidth2_http') of
+        'undefined' -> {'ok', 200, [], fixture(Method, Path)};
+        Fun -> Fun(Method, Path)
+    end.
+
+fixture('get', "availableNumbers?areaCode=" ++ _) ->
+    knm_util:fixture("bandwidth2_find_by_npa_no_detail.xml");
+fixture('get', "availableNumbers?tollFreeWildCardPattern=" ++ _) ->
+    knm_util:fixture("bandwidth2_find_tollfree.xml");
+fixture('get', "orders/" ++ _) ->
+    knm_util:fixture("bandwidth2_check_order.xml");
+fixture('post', "orders") ->
+    knm_util:fixture("bandwidth2_buy_a_number.xml").
 -endif.
 
 %%------------------------------------------------------------------------------
@@ -421,9 +430,10 @@ handle_response({'ok', Code, _, _Response}) ->
     lager:debug("bandwidth.com empty response: ~p", [Code]),
     {'error', 'empty_response'};
 
-handle_response({'error', _}=E) ->
-    lager:debug("bandwidth.com request error: ~p", [E]),
-    E.
+handle_response({'error', Reason}=E) ->
+    lager:warning("bandwidth.com request error: ~p", [E]),
+    %% most reasons for a failed connection are tuples
+    {'error', kz_term:safe_cast(Reason, <<"no_response">>, fun kz_term:to_binary/1)}.
 
 %%------------------------------------------------------------------------------
 %% @doc Convert a number order response to json
