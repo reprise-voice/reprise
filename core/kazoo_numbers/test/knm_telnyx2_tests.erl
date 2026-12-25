@@ -32,6 +32,7 @@ db_dependant() ->
     ,e911_registered()
     ,e911_changed()
     ,e911_removed()
+    ,e911_removed_slowly()
     ,e911_provisioning()
     ,e911_provisioning_failed()
     ,e911_pending_failed()
@@ -311,7 +312,7 @@ e911_removed() ->
     ,[{"Verify the released address is no longer referenced"
       ,?_assert(kz_json:is_empty(knm_phone_number:carrier_data(PN)))
       }
-      || PN <- [Removed, Deleted, StuckPN, GonePN]
+      || PN <- [Removed, Deleted, GonePN]
      ]
     ,{"Verify the address is deleted once a slow disarm is done"
      ,?_assertEqual([], SlowAddresses)
@@ -335,6 +336,105 @@ e911_removed() ->
      ,?_assertEqual([<<"address1">>], DownAddresses)
      }
     ].
+
+%%------------------------------------------------------------------------------
+%% @doc If Telnyx is not done disarming when we stop waiting, the number has to
+%% remember the address, or nothing would ever delete it.
+%% @end
+%%------------------------------------------------------------------------------
+e911_removed_slowly() ->
+    Removing = removing(),
+    {'ok', StillRemoving} = save(Removing),
+    WaitingWrites = writes(),
+    telnyx_update(#{find => {'error', 'timeout'}}),
+    {'ok', Unreachable} = save(Removing),
+    telnyx_update(#{find => 'undefined'}),
+    telnyx_settle(<<"disabled">>),
+    {'ok', Done} = save(StillRemoving),
+    DoneWrites = writes(),
+
+    Rearmed = removing(),
+    telnyx_settle(<<"active">>),
+    telnyx_update(#{on_disarm => [<<"disabled">>]}),
+    {'ok', DisarmedAgain} = save(Rearmed),
+    RearmedWrites = writes(),
+
+    Refusing = removing(),
+    telnyx_settle(<<"active">>),
+    telnyx_update(#{disarm => {'ok', 503, [], <<"down">>}}),
+    {'ok', Refused} = save(Refusing),
+    RefusedAddresses = telnyx_get(addresses),
+
+    Elsewhere = removing(),
+    telnyx_update(#{number => {[<<"active">>], <<"other">>}}),
+    {'ok', _} = save(Elsewhere),
+    ElsewhereWrites = writes(),
+
+    Replaced = removing(),
+    {'error', Busy} = save(reset_doc(Replaced, e911_doc(market()))),
+    telnyx_settle(<<"disabled">>),
+    {'ok', Registered} = save(reset_doc(Replaced, e911_doc(market()))),
+    RegisteredAddresses = telnyx_get(addresses),
+
+    NotRestored = removing(),
+    telnyx_settle(<<"disabled">>),
+    telnyx_update(#{on_arm => [<<"provisioning-failed">>]}),
+    {'error', Failed} = save(reset_doc(NotRestored, e911_doc(market()))),
+
+    [[{"Verify the address is remembered until it can be deleted"
+      ,?_assert(kz_json:are_equal(kz_json:from_list([{<<"replaced_address_ids">>, [<<"address1">>]}])
+                                 ,knm_phone_number:carrier_data(PN)
+                                 ))
+      }
+      || PN <- [Removing, StillRemoving, Unreachable, Refused]
+     ]
+    ,[{"Verify the feature is off all the same", ?_assertEqual('undefined', e911_feature(PN))}
+      || PN <- [Removing, StillRemoving, Unreachable, Refused, Done]
+     ]
+    ,{"Verify nothing is sent while Telnyx is at it"
+     ,?_assertEqual([], WaitingWrites)
+     }
+    ,{"Verify a later save deletes the address"
+     ,?_assertEqual([{'delete', <<"address1">>}], DoneWrites)
+     }
+    ,[{"Verify nothing is left of it then"
+      ,?_assert(kz_json:is_empty(knm_phone_number:carrier_data(PN)))
+      }
+      || PN <- [Done, DisarmedAgain]
+     ]
+    ,{"Verify a number that is still armed is disarmed again"
+     ,?_assertEqual([{'disarm', <<"address1">>}, {'delete', <<"address1">>}], RearmedWrites)
+     }
+    ,{"Verify the address of a number that stays armed is kept"
+     ,?_assertEqual([<<"address1">>], RefusedAddresses)
+     }
+    ,{"Verify an address somebody else put on the number is left alone"
+     ,?_assertEqual([{'delete', <<"address1">>}], ElsewhereWrites)
+     }
+    ,{"Verify a new address has to wait for the removal"
+     ,?_assertMatch({400, <<"Telnyx is still processing an earlier change", _/binary>>}, code_and_message(Busy))
+     }
+    ,{"Verify it can be registered after that"
+     ,?_assert(kz_json:are_equal(market(), e911_feature(Registered)))
+     }
+    ,{"Verify the removed address is deleted then"
+     ,?_assertEqual([address_id(Registered)], RegisteredAddresses)
+     }
+    ,{"Verify a removed address is never put back"
+     ,?_assertEqual({500, <<"fault by carrier: Telnyx could not register the E911 address."
+                            " 911 calls from this number may carry no location">>}
+                   ,code_and_message(Failed)
+                   )
+     }
+    ].
+
+%% A number whose address was removed, but that Telnyx is still disarming.
+removing() ->
+    PN = registered(marina()),
+    telnyx_update(#{on_disarm => [<<"deprovisioning">>]}),
+    {'ok', Removing} = save(reset_doc(PN, kz_json:new())),
+    _ = requests(),
+    Removing.
 
 %%------------------------------------------------------------------------------
 %% @doc Telnyx may accept a change and finish it later.
@@ -586,33 +686,93 @@ e911_refused() ->
 %% @end
 %%------------------------------------------------------------------------------
 e911_unclear_reply() ->
-    telnyx(#{arm => {'after', {'error', 'timeout'}}}),
+    Lost = {'after', {'error', 'timeout'}},
+    Old = {<<"active">>, <<"address1">>},
+
+    telnyx(#{arm => Lost}),
     {'ok', Armed} = save(in_service(e911_doc(marina()))),
 
-    telnyx(#{arm => {'error', 'timeout'}}),
-    {'error', NotArmed} = save(in_service(e911_doc(marina()))),
-    NotArmedAddresses = telnyx_get(addresses),
+    Changing = registered(marina()),
+    telnyx_update(#{arm => Lost, on_arm => [Old, Old, Old, <<"active">>]}),
+    {'ok', Changed} = save(reset_doc(Changing, e911_doc(market()))),
+    ChangedAddresses = telnyx_get(addresses),
 
-    telnyx(#{arm => {'after', {'error', 'timeout'}}, read => {'error', 'timeout'}}),
-    {'error', Unknown} = save(in_service(e911_doc(marina()))),
-    UnknownAddresses = telnyx_get(addresses),
+    Unclear = unclear(),
+    UnclearAddresses = telnyx_get(addresses),
+    telnyx_update(#{number => {[<<"active">>], <<"address2">>}}),
+    {'ok', Confirmed} = save(Unclear),
+    ConfirmedWrites = writes(),
+
+    Reverting = unclear(),
+    telnyx_update(#{number => {[<<"active">>], <<"address2">>}}),
+    {'ok', Reverted} = save(reset_doc(Reverting, e911_doc(marina()))),
+    RevertedHeld = telnyx_held(),
+    RevertedAddresses = telnyx_get(addresses),
+
+    telnyx(#{arm => {'error', 'timeout'}}),
+    {'ok', NeverSent} = save(in_service(e911_doc(marina()))),
+    telnyx_update(#{arm => 'undefined'}),
+    {'ok', SentAgain} = save(NeverSent),
+    SentAgainAddresses = telnyx_get(addresses),
+
+    telnyx(#{arm => Lost, read => {'error', 'timeout'}}),
+    {'ok', Unreadable} = save(in_service(e911_doc(marina()))),
+    UnreadableAddresses = telnyx_get(addresses),
 
     [{"Verify the number is read back when the reply is lost"
      ,?_assert(kz_json:are_equal(marina(), e911_feature(Armed)))
      }
-    ,{"Verify it is an error if the number was not armed"
-     ,?_assertEqual({500, <<"fault by carrier: timeout">>}, code_and_message(NotArmed))
+    ,{"Verify the old address on the number is no refusal yet"
+     ,?_assert(kz_json:are_equal(market(), e911_feature(Changed)))
      }
-    ,{"Verify the address is not left behind then"
-     ,?_assertEqual([], NotArmedAddresses)
+    ,{"Verify the new address is the one that is kept then"
+     ,?_assertEqual([<<"address2">>], ChangedAddresses)
      }
-    ,{"Verify it is an error if we cannot tell"
-     ,?_assertEqual({500, <<"fault by carrier: timeout">>}, code_and_message(Unknown))
+    ,[{"Verify the feature is off while we cannot tell"
+      ,?_assertEqual('undefined', e911_feature(PN))
+      }
+      || PN <- [Unclear, NeverSent, Unreadable]
+     ]
+    ,{"Verify neither address is deleted, as either may be in use"
+     ,?_assertEqual([<<"address1">>, <<"address2">>], UnclearAddresses)
+     }
+    ,{"Verify the next save finds out that it went through"
+     ,?_assert(kz_json:are_equal(market(), e911_feature(Confirmed)))
+     }
+    ,{"Verify it only deletes the old address"
+     ,?_assertEqual([{'delete', <<"address1">>}], ConfirmedWrites)
+     }
+    ,{"Verify going back to the old address registers it again"
+     ,?_assert(kz_json:are_equal(marina(), e911_feature(Reverted)))
+     }
+    ,{"Verify Telnyx holds the address we say it does"
+     ,?_assertEqual({<<"active">>, address_id(Reverted)}, RevertedHeld)
+     }
+    ,{"Verify the others are deleted"
+     ,?_assertEqual([address_id(Reverted)], RevertedAddresses)
+     }
+    ,{"Verify a request that never arrived is sent again by the next save"
+     ,?_assert(kz_json:are_equal(marina(), e911_feature(SentAgain)))
+     }
+    ,{"Verify the first address is deleted then"
+     ,?_assertEqual([address_id(SentAgain)], SentAgainAddresses)
      }
     ,{"Verify an address that may be in use is never deleted"
-     ,?_assertEqual([<<"address1">>], UnknownAddresses)
+     ,?_assertEqual([<<"address1">>], UnreadableAddresses)
      }
     ].
+
+%% A number whose change from `address1' to `address2' got no reply, and that
+%% Telnyx still reported with `address1' when we stopped asking.
+unclear() ->
+    PN = registered(marina()),
+    telnyx_update(#{arm => {'after', {'error', 'timeout'}}
+                   ,on_arm => [{<<"active">>, <<"address1">>}]
+                   }),
+    {'ok', Unclear} = save(reset_doc(PN, e911_doc(market()))),
+    telnyx_update(#{arm => 'undefined', on_arm => [<<"active">>]}),
+    _ = requests(),
+    Unclear.
 
 %%------------------------------------------------------------------------------
 %% @doc The provider is set per reseller, so it sees other carriers' numbers.
@@ -805,7 +965,10 @@ reset_doc(PN, Doc) ->
 %%% `on_arm', `on_disarm': the emergency statuses the number goes through, one
 %%% per request; the last one stays. Can be a fun of the address id.
 %%%
-%%% `create', `arm', `disarm', `read': answer this instead and do nothing, or
+%%% A status can be `{Status, AddressId}' while the number still shows another
+%%% address than the one asked for.
+%%%
+%%% `find', `create', `arm', `disarm', `read': answer this instead and do nothing, or
 %%% with `{after, Reply}' do it and then answer this.
 %%%
 %%% The state is kept in the process dictionary, like the hook that
@@ -850,7 +1013,9 @@ writes() ->
 telnyx_http('get', ["phone_numbers"]=Path, Query, _) ->
     <<"14355550107">> = props:get_value([<<"filter">>, <<"phone_number">>], Query),
     telnyx_log({'get', Path}),
-    telnyx_reply(200, [Number || Number <- [telnyx_number()], Number =/= 'undefined']);
+    telnyx_answer(find
+                 ,fun() -> telnyx_reply(200, [Number || Number <- [telnyx_number()], Number =/= 'undefined']) end
+                 );
 telnyx_http('get', ["phone_numbers", ?NUMBER_ID]=Path, [], _) ->
     telnyx_log({'get', Path}),
     telnyx_answer(read, fun() -> telnyx_reply(200, telnyx_number()) end);
@@ -916,12 +1081,16 @@ telnyx_voice_settings() ->
     Emergency = kz_json:from_list(telnyx_emergency(Statuses, AddressId)),
     kz_json:set_value(<<"emergency">>, Emergency, fixture_data("telnyx2_enable_emergency.json")).
 
-telnyx_emergency([Status|Statuses], AddressId) ->
+telnyx_emergency([Next|Statuses], AddressId) ->
     Statuses =/= []
         andalso telnyx_update(#{number => {Statuses, AddressId}}),
+    {Status, ShownId} = case Next of
+                            {_, _} -> Next;
+                            _ -> {Next, AddressId}
+                        end,
     [{<<"emergency_status">>, Status}
     ,{<<"emergency_enabled">>, Status =:= <<"active">>}
-    ,{<<"emergency_address_id">>, AddressId}
+    ,{<<"emergency_address_id">>, ShownId}
     ].
 
 telnyx_reply(Code, Data) ->

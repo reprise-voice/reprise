@@ -36,6 +36,7 @@
 
 %% Keys in the number's carrier data
 -define(ADDRESS_ID, <<"address_id">>).
+%% Addresses to delete once Telnyx no longer uses them
 -define(REPLACED_ADDRESS_IDS, <<"replaced_address_ids">>).
 %% The last address that was active, while `address_id' is one that is pending
 -define(REGISTERED_ADDRESS_ID, <<"registered_address_id">>).
@@ -67,9 +68,9 @@
 -type failure() :: knm_telnyx2_util:failure().
 
 %% What came of asking Telnyx to arm a number:
-%% `waiting' was accepted but is not done, `refused' changed nothing, and
-%% after `unknown' the number may or may not hold the address.
--type armed() :: 'active' | 'waiting' | 'failed' | {'refused' | 'unknown', failure()}.
+%% `waiting' is not done, or we could not tell whether it is, and `refused'
+%% changed nothing.
+-type armed() :: 'active' | 'waiting' | 'failed' | {'refused', failure()}.
 
 %%------------------------------------------------------------------------------
 %% @doc This function is called each time a number is saved, and will
@@ -99,10 +100,12 @@ save(PN, _State) ->
 -spec delete(knm_phone_number:pn_record()) -> knm_phone_number:pn_record().
 delete(PN) ->
     IsLive = is_live(PN),
-    case address_id(PN) of
-        AddressId when IsLive, AddressId =/= 'undefined' ->
+    case {address_id(PN), replaced_address_ids(PN)} of
+        {AddressId, _} when IsLive, AddressId =/= 'undefined' ->
             lager:debug("removing e911 information"),
             remove_e911(PN, AddressId);
+        {_, [_|_]=AddressIds} when IsLive ->
+            finish_removal(PN, AddressIds);
         _ -> knm_providers:deactivate_feature(PN, ?FEATURE_E911)
     end.
 
@@ -232,7 +235,7 @@ replace_address(PN, Number, E911, Address) ->
 replace_address(PN, _Number, E911, AddressId, 'active') ->
     registered(set_address_id(PN, AddressId), E911);
 replace_address(PN, _Number, E911, AddressId, 'waiting') ->
-    lager:warning("telnyx accepted e911 for ~s but has not activated it"
+    lager:warning("telnyx has not activated the e911 address of ~s yet"
                  ,[knm_phone_number:number(PN)]
                  ),
     pending(set_address_id(PN, AddressId), E911);
@@ -244,12 +247,7 @@ replace_address(PN, Number, _E911, AddressId, 'failed') ->
                });
 replace_address(PN, Number, _E911, AddressId, {'refused', Failure}) ->
     delete_addresses([AddressId]),
-    not_replaced(PN, Number, Failure);
-replace_address(PN, _Number, _E911, AddressId, {'unknown', Failure}) ->
-    lager:error("address ~s may be in use by ~s, leaving it at telnyx"
-               ,[AddressId, knm_phone_number:number(PN)]
-               ),
-    failed(PN, Failure).
+    not_replaced(PN, Number, Failure).
 
 %% @doc Telnyx changed nothing, so the number holds what it held before. That is
 %% no working address if an earlier change failed after the save that made it.
@@ -296,6 +294,11 @@ restore_address(PN, Id) ->
 
 %%------------------------------------------------------------------------------
 %% @doc Arm the number for emergency service against `AddressId'.
+%%
+%% A request that got no proper answer may have gone through all the same. The
+%% number can show its old address for a while then, so that says nothing. If we
+%% still cannot tell when we stop waiting, the change counts as pending: both
+%% addresses stay on record and the next save of the number finds out.
 %% @end
 %%------------------------------------------------------------------------------
 -spec arm(kz_term:ne_binary(), kz_term:ne_binary()) -> armed().
@@ -304,15 +307,8 @@ arm(Id, AddressId) ->
         {'ok', Number} -> wait_for_address(Id, AddressId, Number, ?POLL_ATTEMPTS);
         {'error', {Code, _}=Failure} when Code =:= 'server_error';
                                           Code =:= 'no_response' ->
-            %% it may have gone through all the same
-            case read_number(Id) of
-                {'error', _} -> {'unknown', Failure};
-                {'ok', Number} ->
-                    case emergency_address_id(Number) of
-                        AddressId -> wait_for_address(Id, AddressId, Number, ?POLL_ATTEMPTS);
-                        _ -> {'refused', Failure}
-                    end
-            end;
+            lager:error("no clear reply to arming ~s with address ~s: ~p", [Id, AddressId, Failure]),
+            wait_for_address(Id, AddressId, kz_json:new(), ?POLL_ATTEMPTS);
         {'error', Failure} -> {'refused', Failure}
     end.
 
@@ -356,28 +352,84 @@ remove_e911(PN, AddressId) ->
     case find_number(PN) of
         'undefined' ->
             lager:info("~s is no longer at telnyx, nothing to disarm", [knm_phone_number:number(PN)]),
-            delete_addresses(address_ids(PN));
+            removed(PN, 'disarmed');
         Number ->
-            disarm(PN, Number, AddressId)
-    end,
-    knm_providers:deactivate_feature(forget_addresses(PN), ?FEATURE_E911).
+            removed(PN, disarm(PN, Number, AddressId))
+    end.
 
--spec disarm(knm_phone_number:pn_record(), kz_json:object(), kz_term:ne_binary()) -> 'ok'.
+-spec disarm(knm_phone_number:pn_record(), kz_json:object(), kz_term:ne_binary()) -> 'disarmed' | 'waiting'.
 disarm(PN, Number, AddressId) ->
-    Id = id(Number),
     case emergency_status(Number) of
         <<"provisioning">> -> busy(PN);
-        <<"disabled">> -> delete_addresses(address_ids(PN));
-        <<"deprovisioning">> -> delete_addresses_once_disarmed(Id, address_ids(PN));
+        <<"disabled">> -> 'disarmed';
+        <<"deprovisioning">>=Status -> disarming(PN, id(Number), Status);
         _Status ->
             %% somebody may have pointed the number elsewhere since
             HeldId = case emergency_address_id(Number) of
                          'undefined' -> AddressId;
                          OtherId -> OtherId
                      end,
-            case set_emergency(Id, 'false', HeldId) of
-                {'ok', _} -> delete_addresses_once_disarmed(Id, address_ids(PN));
+            case set_emergency(id(Number), 'false', HeldId) of
+                {'ok', Disarmed} -> disarming(PN, id(Number), emergency_status(Disarmed));
                 {'error', Failure} -> refused(PN, Failure)
+            end
+    end.
+
+-spec disarming(knm_phone_number:pn_record(), kz_term:ne_binary(), kz_term:api_ne_binary()) ->
+          'disarmed' | 'waiting'.
+disarming(_PN, _Id, <<"disabled">>) -> 'disarmed';
+disarming(PN, Id, _Status) ->
+    delete_addresses_once_disarmed(Id, address_ids(PN)),
+    'waiting'.
+
+%% @doc The save does not wait for Telnyx to finish disarming, and the process
+%% that does may give up. So the addresses stay on record until a later save
+%% finds the number disarmed.
+-spec removed(knm_phone_number:pn_record(), 'disarmed' | 'waiting') -> knm_phone_number:pn_record().
+removed(PN, 'disarmed') ->
+    delete_addresses(address_ids(PN)),
+    knm_providers:deactivate_feature(forget_addresses(PN), ?FEATURE_E911);
+removed(PN, 'waiting') ->
+    CarrierData = kz_json:set_value(?REPLACED_ADDRESS_IDS, address_ids(PN), knm_phone_number:carrier_data(PN)),
+    Kept = kz_json:delete_keys([?ADDRESS_ID, ?REGISTERED_ADDRESS_ID, ?PENDING_E911], CarrierData),
+    knm_providers:deactivate_feature(set_carrier_data(PN, Kept), ?FEATURE_E911).
+
+%% @doc An earlier save removed the address, but Telnyx was not done with it.
+%% Whoever saves the number now asked for something else, so none of this may
+%% fail their save.
+-spec finish_removal(knm_phone_number:pn_record(), kz_term:ne_binaries()) -> knm_phone_number:pn_record().
+finish_removal(PN, AddressIds) ->
+    Num = knm_phone_number:number(PN),
+    case knm_telnyx2_util:find_number(PN) of
+        {'error', 'not_found'} -> removed(PN, 'disarmed');
+        {'ok', Number} -> removed(PN, finish_disarming(PN, Number, AddressIds));
+        {'error', Failure} ->
+            lager:warning("cannot tell whether ~s is disarmed, keeping addresses ~p: ~p"
+                         ,[Num, AddressIds, Failure]
+                         ),
+            removed(PN, 'waiting')
+    end.
+
+-spec finish_disarming(knm_phone_number:pn_record(), kz_json:object(), kz_term:ne_binaries()) ->
+          'disarmed' | 'waiting'.
+finish_disarming(PN, Number, AddressIds) ->
+    HeldId = emergency_address_id(Number),
+    case {emergency_status(Number), lists:member(HeldId, AddressIds)} of
+        {<<"disabled">>, _} -> 'disarmed';
+        {<<"provisioning">>, _} -> 'waiting';
+        {<<"deprovisioning">>, _} -> 'waiting';
+        {<<"active">>, 'false'} when HeldId =/= 'undefined' ->
+            %% somebody pointed the number elsewhere, which is not ours to undo
+            'disarmed';
+        {_Status, 'false'} -> 'waiting';
+        {_Status, 'true'} ->
+            case set_emergency(id(Number), 'false', HeldId) of
+                {'ok', Disarmed} -> disarming(PN, id(Number), emergency_status(Disarmed));
+                {'error', Failure} ->
+                    lager:error("~s is still armed with a removed address: ~p"
+                               ,[knm_phone_number:number(PN), Failure]
+                               ),
+                    'waiting'
             end
     end.
 
@@ -450,9 +502,9 @@ delete_addresses_once_disarmed(Id, AddressIds) ->
                           case is_disarmed(Id, ?POLL_ATTEMPTS) of
                               'true' -> lists:foreach(fun delete_address/1, AddressIds);
                               'false' ->
-                                  lager:error("number ~s is not disarmed yet, leaving addresses ~p at telnyx"
-                                             ,[Id, AddressIds]
-                                             )
+                                  lager:warning("number ~s is not disarmed yet, leaving addresses ~p to its next save"
+                                               ,[Id, AddressIds]
+                                               )
                           end
                   end).
 
@@ -474,6 +526,7 @@ is_disarmed(Id, Attempts) ->
 delete_address(AddressId) ->
     case knm_telnyx2_util:try_req('delete', ["addresses", kz_term:to_list(AddressId)]) of
         {'ok', _} -> lager:debug("deleted address ~s", [AddressId]);
+        {'error', {'not_found', _}} -> lager:debug("address ~s was deleted before", [AddressId]);
         {'error', {_, Reason}} -> lager:warning("address ~s is left at telnyx: ~s", [AddressId, Reason])
     end.
 

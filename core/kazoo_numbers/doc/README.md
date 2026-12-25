@@ -191,6 +191,8 @@ Changing the provider does not register the addresses that numbers already have.
 * When Telnyx refuses an address, the save fails with a `400` that carries Telnyx's reason, in `message` and in `address.invalid.message`. Nothing is saved.
 * Telnyx may take a while to activate an address. The save checks `"emergency_poll_attempts"` times (5), `"emergency_poll_interval_ms"` apart (2000). If the address is not active by then, the number is saved without the `"e911"` feature. Saving it again later sets the feature if the address has become active, without registering it twice.
 * If Telnyx fails the activation after the save, nothing is notified. The next save of the number tries again, and if that fails too, puts the last address that worked back.
+* If Telnyx's reply to a change gets lost, the save looks at the number for as long as it waits for an activation. If it still cannot tell, the number is saved without the `"e911"` feature, both addresses are kept, and the next save finds out which one Telnyx has or sends the change again.
+* Removing an address does not wait for Telnyx. If Telnyx is not done yet, the id of the address stays in the number's carrier data, under `"replaced_address_ids"`, and a later save of the number deletes the address.
 * An address without a `"country"` is taken to be in `"default_country_code"` (`"US"`).
 * In service plans the feature counts as `number_services.e911`, like that of any other provider.
 
