@@ -120,18 +120,24 @@ rules(AuthDoc) ->
         'true' -> 'undefined';
         'false' ->
             Method = kz_json:get_ne_binary_value(<<"method">>, AuthDoc, ?CATCH_ALL),
-            Restrictions = restrictions(AccountId, Method),
             Level = priv_level(AccountId, kz_json:get_ne_binary_value(<<"owner_id">>, AuthDoc)),
-            LevelRules = kz_json:get_first_defined([Level, ?CATCH_ALL], Restrictions, kz_json:new()),
-            kz_json:get_list_value(?ENDPOINT, LevelRules)
+            endpoint_rules(restrictions(AccountId, Method), Level)
     end.
 
--spec restrictions(kz_term:api_ne_binary(), kz_term:ne_binary()) -> kz_json:object().
+-spec endpoint_rules(kz_term:api_object(), kz_term:ne_binary()) -> kz_term:api_objects().
+endpoint_rules('undefined', _Level) -> 'undefined';
+endpoint_rules(Restrictions, Level) ->
+    LevelRules = kz_json:get_first_defined([Level, ?CATCH_ALL], Restrictions, kz_json:new()),
+    kz_json:get_list_value(?ENDPOINT, LevelRules).
+
+%% Read with no default, which `kapps_config' would save: the catch-all rules
+%% of the whole cluster are not for a websocket to write.
+-spec restrictions(kz_term:api_ne_binary(), kz_term:ne_binary()) -> kz_term:api_object().
 restrictions(AccountId, Method) ->
     case account_restrictions(AccountId, Method) of
         'undefined' ->
             case kapps_config:get_json(?RULES_CAT, Method) of
-                'undefined' -> kapps_config:get_json(?RULES_CAT, ?CATCH_ALL, kz_json:new());
+                'undefined' -> kapps_config:get_json(?RULES_CAT, ?CATCH_ALL);
                 Restrictions -> Restrictions
             end;
         Restrictions -> Restrictions
