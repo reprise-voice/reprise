@@ -37,6 +37,7 @@ db_dependant() ->
     ,e911_provisioning_failed()
     ,e911_pending_failed()
     ,e911_refused()
+    ,e911_suggested()
     ,e911_unclear_reply()
     ,e911_not_carried()
     ,e911_dry_run()
@@ -680,6 +681,111 @@ e911_refused() ->
      ,?_assertEqual({500, <<"fault by carrier: Authentication failed">>}, code_and_message(Unauthenticated))
      }
     ].
+
+%%------------------------------------------------------------------------------
+%% @doc Telnyx turns down "Boulevard" where it wants "BLVD", and says what it
+%% would take. That goes to the user as the API's `multiple_choice'.
+%% @end
+%%------------------------------------------------------------------------------
+e911_suggested() ->
+    Suggest = fun(Fields) ->
+                      errors(422, [suggestion(<<"">>, <<"borough">>), suggestion(<<"">>, <<"neighborhood">>)
+                                   | [suggestion(Value, Field) || {Field, Value} <- Fields]
+                                  ])
+              end,
+    Blvd = [{<<"administrative_area">>, <<"CA">>}
+           ,{<<"locality">>, <<"SAN FRANCISCO">>}
+           ,{<<"street_address">>, <<"301 MARINA BLVD">>}
+           ,{<<"postal_code">>, <<"94123">>}
+           ,{<<"extended_address">>, <<"">>}
+           ,{<<"country_code">>, <<"US">>}
+           ],
+    Given = kz_json:set_value(?E911_STREET1, <<"301 Marina Boulevard">>, marina()),
+
+    telnyx(#{create => Suggest(Blvd)}),
+    {'error', Suggested} = save(in_service(e911_doc(Given))),
+    Writes = writes(),
+
+    {'error', WithSuite} = save(in_service(e911_doc(kz_json:set_value(?E911_STREET2, <<"Suite 4">>, Given)))),
+
+    SameStreet = kz_json:set_value(?E911_STREET1, <<"301 Marina Blvd">>, marina()),
+    {'error', OnlySuite} = save(in_service(e911_doc(kz_json:set_value(?E911_STREET2, <<"Suite 4">>, SameStreet)))),
+
+    Settings = [{?E911_NAME, <<"Front Desk">>}
+               ,{<<"notification_contact_emails">>, [<<"security@example.com">>]}
+               ],
+    {'error', WithSettings} = save(in_service(e911_doc(kz_json:set_values(Settings, Given)))),
+
+    telnyx(#{create => errors(422, [[{<<"title">>, <<"Invalid address">>}]
+                                   ,suggestion(<<"301 MARINA BLVD">>, <<"street_address">>)
+                                   ,suggestion(<<"">>, <<"borough">>)
+                                   ])}),
+    {'error', Mixed} = save(in_service(e911_doc(Given))),
+
+    Failed = reset_doc(pending_then_failed(), e911_doc(Given)),
+    telnyx_update(#{create => Suggest(Blvd), on_arm => [<<"active">>]}),
+    {'error', Restored} = save(Failed),
+    RestoredHeld = telnyx_held(),
+
+    Message = <<"Telnyx does not take this address as it is written, but knows a similar one">>,
+    Expected = kz_json:from_list([{?E911_STREET1, <<"301 MARINA BLVD">>}
+                                 ,{?E911_CITY, <<"SAN FRANCISCO">>}
+                                 ,{?E911_STATE, <<"CA">>}
+                                 ,{?E911_ZIP, <<"94123">>}
+                                 ,{?E911_COUNTRY, <<"US">>}
+                                 ]),
+
+    [{"Verify a suggestion is the requestor's to answer"
+     ,?_assertEqual({400, Message}, code_and_message(Suggested))
+     }
+    ,{"Verify it is named the way the API documents it"
+     ,?_assertEqual(<<"multiple_choice">>, knm_errors:error(Suggested))
+     }
+    ,{"Verify it offers the address in Kazoo's own fields, without the empty ones"
+     ,?_assert(kz_json:are_equal(Expected, suggested(Suggested)))
+     }
+    ,{"Verify it says which address that is for"
+     ,?_assert(kz_json:are_equal(Given, kz_json:get_value([<<"multiple_choice">>, <<"e911">>, <<"cause">>], Suggested)))
+     }
+    ,{"Verify the number is not armed"
+     ,?_assertMatch([{'post', ["addresses"], _}], Writes)
+     }
+    ,{"Verify a suite Telnyx says nothing about is kept"
+     ,?_assertEqual(<<"Suite 4">>, kz_json:get_value(?E911_STREET2, suggested(WithSuite)))
+     }
+    ,{"Verify the suite goes when it is all that can be wrong"
+     ,?_assertEqual('undefined', kz_json:get_value(?E911_STREET2, suggested(OnlySuite)))
+     }
+    ,{"Verify the caller name and who to notify are kept"
+     ,?_assert(kz_json:are_equal(kz_json:set_values(Settings, Expected), suggested(WithSettings)))
+     }
+    ,{"Verify an address with another problem is refused, without the empty suggestions"
+     ,?_assertEqual({400, <<"Telnyx refused the change to this number's E911 address:"
+                            " Invalid address; 301 MARINA BLVD (street_address)">>}
+                   ,code_and_message(Mixed)
+                   )
+     }
+    ,{"Verify it says what 911 calls carry when an earlier change had failed"
+     ,?_assertEqual({400, <<Message/binary, ". The previous address is still in use">>}
+                   ,code_and_message(Restored)
+                   )
+     }
+    ,{"Verify it puts the last working address back"
+     ,?_assertEqual({<<"active">>, <<"address1">>}, RestoredHeld)
+     }
+    ].
+
+%% What Telnyx answered on 2026-12-25 for each field of an address.
+suggestion(Value, Field) ->
+    [{<<"code">>, <<"10015">>}
+    ,{<<"title">>, <<"Suggestion">>}
+    ,{<<"detail">>, Value}
+    ,{<<"source">>, kz_json:from_list([{<<"pointer">>, <<"/", Field/binary>>}])}
+    ].
+
+suggested(Error) ->
+    [Address] = kz_json:get_list_value([<<"multiple_choice">>, <<"e911">>, <<"details">>], Error),
+    Address.
 
 %%------------------------------------------------------------------------------
 %% @doc A request that got no proper answer may still have been carried out.

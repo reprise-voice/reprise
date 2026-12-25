@@ -27,8 +27,10 @@
 
 -include("knm.hrl").
 
-%% What went wrong, as an atom to branch on, and in words for the user.
--type failure() :: {atom(), kz_term:ne_binary()}.
+%% What went wrong, as an atom to branch on, and in words for the user. When
+%% Telnyx would take a similar address, the fields it suggests instead.
+-type failure() :: {atom(), kz_term:ne_binary()} |
+                   {'suggestion', kz_json:object()}.
 
 -define(MOD_CONFIG_CAT, <<(?KNM_CONFIG_CAT)/binary, ".telnyx2">>).
 
@@ -300,7 +302,7 @@ rep({'ok', Code, _Headers, Response}) ->
     Reason = http_code(Code),
     lager:warning("request error: ~p (~s)", [Code, Reason]),
     lager:debug("response: ~s", [Response]),
-    {'error', {Reason, explain(Reason, Response)}};
+    {'error', failure(Reason, errors(Response))};
 rep({'error', R}=_E) ->
     lager:warning("request error: ~p", [_E]),
     {'error', {'no_response', kz_term:safe_cast(R, <<"no_response">>, fun kz_term:to_binary/1)}}.
@@ -322,26 +324,66 @@ http_code(_Code) -> 'empty_response'.
 %% where `source.pointer' names the field at fault.
 %% @end
 %%------------------------------------------------------------------------------
--spec explain(atom(), binary()) -> kz_term:ne_binary().
-explain(Reason, <<"{",_/binary>>=Response) ->
-    Errors = kz_json:get_list_value(<<"errors">>, kz_json:decode(Response), []),
+-spec explain(atom(), kz_json:objects()) -> kz_term:ne_binary().
+explain(Reason, Errors) ->
     case [Text || Error <- Errors, Text <- [explain_error(Error)], Text =/= <<>>] of
         [] -> kz_term:to_binary(Reason);
         Texts -> kz_binary:join(Texts, <<"; ">>)
-    end;
-explain(Reason, _Response) -> kz_term:to_binary(Reason).
+    end.
 
 -spec explain_error(kz_json:object()) -> binary().
 explain_error(Error) ->
-    Texts = [text(Key, Error)
-             || Key <- [<<"detail">>, <<"description">>, <<"title">>]
-            ],
-    Text = hd([T || T <- Texts, T =/= 'undefined'] ++ [<<>>]),
-    case text([<<"source">>, <<"pointer">>], Error) of
-        <<"/", Field/binary>> when Field =/= <<>>, Text =/= <<>> ->
-            <<Text/binary, " (", Field/binary, ")">>;
+    Keys = case is_suggestion(Error) of
+               'true' -> [<<"detail">>];
+               'false' -> [<<"detail">>, <<"description">>, <<"title">>]
+           end,
+    Text = hd([T || Key <- Keys, T <- [text(Key, Error)], T =/= 'undefined'] ++ [<<>>]),
+    case field(Error) of
+        <<Field/binary>> when Text =/= <<>> -> <<Text/binary, " (", Field/binary, ")">>;
         _ -> Text
     end.
+
+-spec errors(binary()) -> kz_json:objects().
+errors(<<"{",_/binary>>=Response) ->
+    kz_json:get_list_value(<<"errors">>, kz_json:decode(Response), []);
+errors(_Response) -> [].
+
+%% @doc The field at fault, when there is one.
+-spec field(kz_json:object()) -> kz_term:api_ne_binary().
+field(Error) ->
+    case text([<<"source">>, <<"pointer">>], Error) of
+        <<"/", Field/binary>> when Field =/= <<>> -> Field;
+        _ -> 'undefined'
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Telnyx only takes an address spelled its way ("Cir", not "Circle"). For
+%% one it recognizes all the same it answers with an error per field, titled
+%% "Suggestion", whose detail is the value it would take. The detail is empty
+%% where it has none.
+%%
+%% The code is no help: other refusals of an address carry the same one.
+%% @end
+%%------------------------------------------------------------------------------
+-spec failure(atom(), kz_json:objects()) -> failure().
+failure(Reason, Errors) ->
+    Suggested = [{Field, Value}
+                 || Error <- Errors,
+                    Field <- [field(Error)],
+                    Value <- [text(<<"detail">>, Error)],
+                    Field =/= 'undefined',
+                    Value =/= 'undefined'
+                ],
+    case Suggested =/= []
+        andalso lists:all(fun is_suggestion/1, Errors)
+    of
+        'true' -> {'suggestion', kz_json:from_list(Suggested)};
+        'false' -> {Reason, explain(Reason, Errors)}
+    end.
+
+-spec is_suggestion(kz_json:object()) -> boolean().
+is_suggestion(Error) ->
+    <<"Suggestion">> =:= text(<<"title">>, Error).
 
 %%------------------------------------------------------------------------------
 %% @doc Drop search results that are not priced the way the system expects.
