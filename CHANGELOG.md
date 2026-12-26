@@ -59,6 +59,21 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Security
 
+- `port_requests`: a port request is only given to the account that made it, the
+  accounts above it, its port authority and a superduper admin. The requests of
+  all accounts are in one database, and any token that knew the id of a request
+  could read, change or submit it through its own account. Others are now
+  answered that it does not exist.
+- `port_requests`: once a request is submitted, only the port authority can
+  `PATCH` it; the account can still add comments. The numbers a `PATCH` adds are
+  checked as those of a new request are. See "Patch a port request" in
+  [applications/crossbar/doc/port_requests.md](applications/crossbar/doc/port_requests.md).
+- `port_requests`: once a request is submitted, only the port authority can
+  replace an attachment, with a `POST` or with a `PUT` of the same name. The
+  account can still add others.
+- `port_requests`: the answer to a `PATCH` without comments, and the list for a
+  number (`by_number`), no longer hold the private comments of the port
+  authority.
 - `GET /accounts/{id}/services/available` with `details=true`, a filter or
   `fields` gives a reseller's service plans whole, prices included, only to
   that reseller and to a superduper admin. Any token for the account could read
