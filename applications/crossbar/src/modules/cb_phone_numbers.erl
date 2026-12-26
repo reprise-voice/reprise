@@ -648,14 +648,15 @@ pick_account_and_reseller_id(Context) ->
 find_numbers(Context, AccountId, ResellerId) ->
     QS = cb_context:query_string(Context),
     Country = kz_json:get_ne_value(?COUNTRY, QS, ?KNM_DEFAULT_COUNTRY),
-    Prefix = kz_binary:remove_white_spaces(kz_json:get_ne_value(?PREFIX, QS)),
+    Dialcode = knm_util:prefix_for_country(Country),
+    RequestedPrefix = kz_binary:remove_white_spaces(kz_json:get_ne_value(?PREFIX, QS)),
+    Prefix = knm_search:national_prefix(Dialcode, RequestedPrefix),
     Offset = kz_json:get_integer_value(?OFFSET, QS, 0),
     Token = cb_context:auth_token(Context),
     HashKey = <<AccountId/binary, "-", Token/binary>>,
     Hash = kz_base64url:encode(crypto:hash('sha', HashKey)),
     QueryId = list_to_binary([Country, "-", Prefix, "-", Hash]),
-    Dialcode = knm_util:prefix_for_country(Country),
-    NormalizedPrefix = <<Dialcode/binary, Prefix/binary>>,
+    NormalizedPrefix = knm_search:e164_prefix(Dialcode, Prefix),
     Options = props:filter_undefined(
                 [{'quantity', max(1, kz_json:get_integer_value(?QUANTITY, QS, 1))}
                 ,{'prefix', Prefix}
@@ -671,13 +672,20 @@ find_numbers(Context, AccountId, ResellerId) ->
                 ]),
     OnSuccess =
         fun(C) ->
-                Found = knm_search:find(Options),
-                cb_context:setters(C
-                                  ,[{fun cb_context:set_resp_data/2, Found}
-                                   ,{fun cb_context:set_resp_status/2, 'success'}
-                                   ])
+                case knm_search:check_prefix(Dialcode, RequestedPrefix) of
+                    'ok' ->
+                        Found = knm_search:find(Options),
+                        cb_context:setters(C
+                                          ,[{fun cb_context:set_resp_data/2, Found}
+                                           ,{fun cb_context:set_resp_status/2, 'success'}
+                                           ]);
+                    {'error', Message} ->
+                        cb_context:add_validation_error(?PREFIX, <<"invalid">>, Message, C)
+                end
         end,
-    Context1 = cb_context:set_req_data(Context, kz_json:from_list(Options)),
+    %% The schema is for what the client sent: `+4420' is long enough, `20' is not
+    Request = props:set_value('prefix', RequestedPrefix, Options),
+    Context1 = cb_context:set_req_data(Context, kz_json:from_list(Request)),
     cb_context:validate_request_data(?SCHEMA_FIND_NUMBERS, Context1, OnSuccess).
 
 -spec maybe_reseller_id_lookup(kz_term:ne_binary()) -> {'ok', kz_term:ne_binary(), kz_term:ne_binary()} |
