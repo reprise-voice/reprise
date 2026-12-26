@@ -1,6 +1,6 @@
 %%%-----------------------------------------------------------------------------
-%%% @doc Which tokens are given an account's API key in the metadata of an
-%%% account response.
+%%% @doc The metadata of an account response: which tokens are given the
+%%% account's API key, and who its reseller is.
 %%%
 %%% This Source Code Form is subject to the terms of the Mozilla Public
 %%% License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -137,6 +137,55 @@ request_is_unchanged_test_() ->
     with_expose_api_key('false'
                        ,?_assertEqual(Request(Context), Request(cb_accounts:add_metadata_api_key(Context)))
                        ).
+
+-define(MASTER_ID, <<"00000000000000000000000000000001">>).
+-define(TELCO_ID, <<"00000000000000000000000000000002">>).
+-define(GROUP_ID, <<"00000000000000000000000000000003">>).
+-define(OFFICE_ID, <<"00000000000000000000000000000004">>).
+-define(DIRECT_ID, <<"00000000000000000000000000000005">>).
+-define(BRANCH_ID, <<"00000000000000000000000000000006">>).
+
+%% The reseller is the nearest one above the account, however many accounts are
+%% between them, and the master account when there is none.
+reseller_name_test_() ->
+    {'setup'
+    ,fun() ->
+             meck:new('kz_datamgr', ['passthrough']),
+             meck:expect('kz_datamgr', 'open_cache_doc', fun(_Db, Id) -> reseller_doc(Id) end),
+             meck:expect('kz_datamgr', 'open_cache_doc', fun(_Db, Id, _Options) -> reseller_doc(Id) end),
+             meck:new('kapps_util', ['passthrough']),
+             meck:expect('kapps_util', 'get_master_account_id', fun() -> {'ok', ?MASTER_ID} end)
+     end
+    ,fun(_) -> meck:unload(['kapps_util', 'kz_datamgr']) end
+    ,[{Label, ?_assertEqual({ResellerId, Name}, reseller(AccountId))}
+      || {Label, AccountId, ResellerId, Name} <-
+             [{"the parent is a reseller", ?GROUP_ID, ?TELCO_ID, <<"Example Telecom">>}
+             ,{"the parent is not a reseller, the account above it is", ?OFFICE_ID, ?TELCO_ID, <<"Example Telecom">>}
+             ,{"no account above is a reseller", ?BRANCH_ID, ?MASTER_ID, <<"Master">>}
+             ,{"a reseller is not its own", ?TELCO_ID, ?MASTER_ID, <<"Master">>}
+             ]
+     ]
+    }.
+
+%% Accounts and their services documents: both have the same id, and only the
+%% keys each reader looks for matter here.
+reseller_doc(?MASTER_ID) -> reseller_doc(?MASTER_ID, <<"Master">>, [], 'false');
+reseller_doc(?TELCO_ID) -> reseller_doc(?TELCO_ID, <<"Example Telecom">>, [?MASTER_ID], 'true');
+reseller_doc(?GROUP_ID) -> reseller_doc(?GROUP_ID, <<"Group">>, [?MASTER_ID, ?TELCO_ID], 'false');
+reseller_doc(?OFFICE_ID) -> reseller_doc(?OFFICE_ID, <<"Office">>, [?MASTER_ID, ?TELCO_ID, ?GROUP_ID], 'false');
+reseller_doc(?DIRECT_ID) -> reseller_doc(?DIRECT_ID, <<"Direct">>, [?MASTER_ID], 'false');
+reseller_doc(?BRANCH_ID) -> reseller_doc(?BRANCH_ID, <<"Branch">>, [?MASTER_ID, ?DIRECT_ID], 'false').
+
+reseller_doc(Id, Name, Tree, IsReseller) ->
+    {'ok', kz_json:set_value(kzd_services:path_is_reseller()
+                            ,IsReseller
+                            ,kz_json:from_list([{<<"_id">>, Id}, {<<"name">>, Name}, {<<"pvt_tree">>, Tree}])
+                            )}.
+
+reseller(AccountId) ->
+    Context = cb_accounts:validate_resource(cb_context:new(), AccountId),
+    Metadata = cb_context:get_metadata(cb_accounts:add_metadata_reseller_id(Context, AccountId)),
+    {kz_json:get_value(<<"reseller_id">>, Metadata), kz_json:get_value(<<"reseller_name">>, Metadata)}.
 
 api_key(Restrictions, Query) ->
     api_key(Restrictions, Query, []).

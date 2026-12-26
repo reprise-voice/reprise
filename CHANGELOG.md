@@ -44,6 +44,9 @@ All notable changes to Reprise are recorded here. The format follows
   under an endpoint named `blackhole`. Restrictions without one leave
   websockets as they were. See
   [applications/crossbar/doc/token_restrictions.md](applications/crossbar/doc/token_restrictions.md).
+- `crossbar`: the metadata of an account response has `reseller_name`, the name
+  of the account in `reseller_id`. An account may not read its reseller's
+  document, so its users could not be shown who their reseller is.
 
 ### Changed
 
