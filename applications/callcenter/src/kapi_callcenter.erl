@@ -952,6 +952,10 @@ status_req_definition() ->
 %% `On-Queue-Call' lists the agents on a queue call in the account, whichever
 %% queue it came from: what a login lamp probe answered on another node needs
 %% to show `early'.
+%%
+%% `Busy' is true when the account's dispatcher did not answer the node in
+%% time. `Queues' is empty then, as it is for an account nobody is
+%% dispatching, but it says nothing: there may be callers waiting.
 %% @end
 %%------------------------------------------------------------------------------
 -spec status_resp_definition() -> kapi_definition:api().
@@ -969,7 +973,8 @@ status_resp_definition() ->
               ,{fun kapi_definition:set_required_headers/2, [?KEY_ACCOUNT_ID
                                                             ,<<"Queues">>
                                                             ]}
-              ,{fun kapi_definition:set_optional_headers/2, [<<"Node">>
+              ,{fun kapi_definition:set_optional_headers/2, [<<"Busy">>
+                                                            ,<<"Node">>
                                                             ,<<"On-Queue-Call">>
                                                             ,<<"Shard">>
                                                             ]}
@@ -977,6 +982,7 @@ status_resp_definition() ->
                ,kapi_definition:event_type_headers(?CATEGORY, EventName)
                }
               ,{fun kapi_definition:set_types/2, [{?KEY_ACCOUNT_ID, fun is_binary/1}
+                                                 ,{<<"Busy">>, fun is_boolean/1}
                                                  ,{<<"Node">>, fun is_binary/1}
                                                  ,{<<"On-Queue-Call">>, fun is_list/1}
                                                  ,{<<"Shard">>, fun is_integer/1}

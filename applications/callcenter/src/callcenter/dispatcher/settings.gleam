@@ -6,7 +6,6 @@
 //// the datastore for the document first, through the configuration the
 //// dispatcher was started with.
 
-import callcenter/agents
 import callcenter/availability
 import callcenter/dispatcher/config.{type Config}
 import callcenter/fields
@@ -244,17 +243,6 @@ pub fn for_agent(config: Config, agent_id: String) -> AgentSettings {
     Error(_) -> no_agent()
     Ok(user) -> agent(user)
   }
-}
-
-/// Whether the user behind a tier can be offered a caller at all: there,
-/// not deleted, and enabled (`agents.can_be_offered`). Read from the same
-/// cached user document `for_agent` reads.
-pub fn can_be_offered(config: Config, agent_id: String) -> Bool {
-  config.kz.datamgr.open_cache_doc(
-    kazoo.account_db(config.account_id),
-    agent_id,
-  )
-  |> agents.can_be_offered
 }
 
 /// A user document's `call_center` object.

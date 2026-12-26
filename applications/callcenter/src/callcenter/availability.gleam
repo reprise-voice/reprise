@@ -189,6 +189,17 @@ pub fn all(
   kz: Kazoo,
   account_id: String,
 ) -> Result(List(#(String, AgentAvailability)), Error) {
+  all_with_counters(kz, account_id)
+  |> result.map(list.map(_, fn(agent) { #(agent.0, agent.1.0) }))
+}
+
+/// The same with their counters. One read however many agents there are,
+/// and however many of a queue's have no document, which `find_with_counters`
+/// goes to the database for one at a time.
+pub fn all_with_counters(
+  kz: Kazoo,
+  account_id: String,
+) -> Result(List(#(String, #(AgentAvailability, records.Counters))), Error) {
   kz.datamgr.get_results(
     kazoo.account_db(account_id),
     "callcenter/agents",
@@ -197,12 +208,14 @@ pub fn all(
   |> result.map(fn(rows) { list.filter_map(rows, row) })
 }
 
-fn row(row: Value) -> Result(#(String, AgentAvailability), Nil) {
+fn row(
+  row: Value,
+) -> Result(#(String, #(AgentAvailability, records.Counters)), Nil) {
   case doc.get_string(row, ["key"]) {
     Ok("") -> Error(Nil)
     Ok(agent_id) ->
       case doc.get(row, ["value"]) {
-        Ok(value) -> Ok(#(agent_id, decode(value)))
+        Ok(value) -> Ok(#(agent_id, #(decode(value), records.counters(value))))
         Error(_) -> Error(Nil)
       }
     Error(_) -> Error(Nil)

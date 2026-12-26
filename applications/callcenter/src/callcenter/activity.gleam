@@ -1261,6 +1261,37 @@ fn named(value: Value, path: List(String)) -> Bool {
   }
 }
 
+/// What the agents of an account nobody dispatches are doing, from the
+/// switches' answer to `events.query_account_channels`: this actor follows
+/// the accounts of the dispatchers on its node and has nothing on any other.
+///
+/// An agent on a channel the switches named is on a call. One they did not
+/// name is idle only when every switch answered; otherwise `None`, for not
+/// known. There is no offer and no wrap-up without a dispatcher.
+pub fn on_switches(
+  answer: Result(events.Channels, amqp.Error),
+) -> fn(String) -> Option(Activity) {
+  case answer {
+    Error(_unanswered) -> fn(_agent_id) { None }
+    Ok(events.Channels(channels, complete)) -> {
+      let table =
+        answered(
+          dict.new(),
+          list.filter_map(channels, snapshot_row),
+          complete: complete,
+          since: nothing_meanwhile(),
+        )
+      fn(agent_id) {
+        case dict.get(table, agent_id) {
+          Ok(on) -> Some(from_channels(dict.values(on), False, False))
+          Error(Nil) if complete -> Some(Idle)
+          Error(Nil) -> None
+        }
+      }
+    }
+  }
+}
+
 /// The account's agents, from the `queues_by_agent` view, in a process of its
 /// own for the same reason the channel query is.
 fn load_agents(state: State, account_id: String) -> Nil {

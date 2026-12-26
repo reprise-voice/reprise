@@ -4,7 +4,8 @@
 //// ordinary ones. What is not ordinary is everything hanging off one:
 ////
 //// - `status`, which is not a database read at all: it asks the node holding
-////   the account's shard what is waiting and who is being tried.
+////   the account's shard what is waiting and who is being tried. A queue
+////   that node says nothing about still has its agents, which are read.
 //// - `stats`, what the queue has done since the account's day began, counted
 ////   from the month database. See `callcenter/today`.
 //// - `eavesdrop` and `pickup`, which start a call rather than change one.
@@ -32,12 +33,16 @@
 
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/result
 import kazoo/amqp
 import kazoo/crossbar.{type Context}
 import kazoo/doc.{type Value}
+import kazoo/events
 import kazoo/kazoo.{type Kazoo}
 import kazoo/modb
 
+import callcenter/activity
+import callcenter/dispatcher/status as dispatcher_status
 import callcenter/metrics
 import callcenter/permission
 import callcenter/status_query
@@ -105,7 +110,7 @@ pub fn validate_with(
   tokens: List(String),
 ) -> Context {
   case crossbar.req_verb(context) {
-    "GET" -> validate_read(context, tokens)
+    "GET" -> validate_read(kz, context, tokens)
     _ -> {
       use <- permission.admin_only(context)
       validate_write(kz, context, tokens)
@@ -113,14 +118,14 @@ pub fn validate_with(
   }
 }
 
-fn validate_read(context: Context, tokens: List(String)) -> Context {
+fn validate_read(kz: Kazoo, context: Context, tokens: List(String)) -> Context {
   case tokens {
     [] ->
       summarised(crossbar.load_view(context, view: listing, options: paging()))
     [queue_id] -> load(context, queue_id)
     [queue_id, "status"] ->
       metrics.time(metrics.hist_queue_status_us, fn() {
-        status(context, queue_id)
+        status(kz, context, queue_id)
       })
     [queue_id, "stats"] -> stats(context, queue_id)
     _ -> crossbar.add_system_error(context, "invalid_method")
@@ -316,33 +321,72 @@ fn delete(context: Context, _tokens: List(String)) -> Context {
 // Live state
 //
 
-fn status(context: Context, queue_id: String) -> Context {
+fn status(kz: Kazoo, context: Context, queue_id: String) -> Context {
   let loaded = load(context, queue_id)
   case crossbar.is_success(loaded), crossbar.account_id(context) {
     False, _ -> loaded
     _, None -> crossbar.add_system_error(loaded, "bad_identifier")
     True, Some(account_id) ->
-      case
-        metrics.time(metrics.hist_queue_status_rpc_us, fn() {
-          status_query.ask(account_id, Some(queue_id))
-        })
-      {
-        Error(amqp.Unavailable) -> {
-          metrics.inc(metrics.queue_status_no_reply)
-          crossbar.add_system_error(loaded, "datastore_unreachable")
-        }
-        // Preserve the empty fallback on timeout but distinguish it from
-        // a holder answering with no active dispatcher in the metrics.
-        Error(_) | Ok([]) -> {
-          metrics.inc(metrics.queue_status_no_reply)
-          crossbar.respond(loaded, status_query.empty(queue_id))
-        }
-        Ok(answers) ->
-          case status_query.queue(answers, queue_id) {
-            None -> crossbar.respond(loaded, status_query.empty(queue_id))
-            Some(entry) -> crossbar.respond(loaded, status_query.to_api(entry))
-          }
+      metrics.time(metrics.hist_queue_status_rpc_us, fn() {
+        status_query.ask(account_id, Some(queue_id))
+      })
+      |> status_with(kz, loaded, account_id, queue_id, _, fn() {
+        events.query_account_channels(system.category, account_id)
+      })
+  }
+}
+
+/// The answer for a loaded queue, given what the cluster said about it.
+///
+/// A queue nobody described is usually one with no dispatcher running, which
+/// is every queue of an account nobody has called since its shard was taken.
+/// Its agents are read from its document and theirs
+/// (`dispatcher/status.undispatched`).
+///
+/// `channels` asks the switches what the agents' phones are doing, and is
+/// asked only when it is known that nobody dispatches the account. When the
+/// dispatcher was too busy, or nobody answered, an agent may be ringing or in
+/// a wrap-up, which no switch can say, so their activity is not said.
+pub fn status_with(
+  kz: Kazoo,
+  loaded: Context,
+  account_id: String,
+  queue_id: String,
+  answered: Result(List(Value), amqp.Error),
+  channels: fn() -> Result(events.Channels, amqp.Error),
+) -> Context {
+  case answered {
+    Error(amqp.Unavailable) -> {
+      metrics.inc(metrics.queue_status_no_reply)
+      crossbar.add_system_error(loaded, "datastore_unreachable")
+    }
+    _ -> {
+      let answers = result.unwrap(answered, [])
+      // A timeout is told apart from a holder answering with no active
+      // dispatcher in the metrics.
+      case answers {
+        [] -> metrics.inc(metrics.queue_status_no_reply)
+        _ -> Nil
       }
+      let entry = case status_query.queue(answers, queue_id) {
+        Some(entry) -> Ok(entry)
+        None ->
+          dispatcher_status.undispatched(
+            kz,
+            account_id,
+            queue_id,
+            crossbar.doc(loaded),
+            case status_query.quiet(answers) {
+              True -> activity.on_switches(channels())
+              False -> fn(_agent_id) { None }
+            },
+          )
+      }
+      case entry {
+        Ok(entry) -> crossbar.respond(loaded, status_query.to_api(entry))
+        Error(_) -> crossbar.add_system_error(loaded, "datastore_unreachable")
+      }
+    }
   }
 }
 

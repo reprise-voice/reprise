@@ -7,6 +7,7 @@
 
 -export([new/0]).
 -export([account_id/1, account_id/2, set_account_id/2]).
+-export([busy/1, busy/2, set_busy/2]).
 -export([event_category/1, event_category/2, set_event_category/2]).
 -export([event_name/1, event_name/2, set_event_name/2]).
 -export([node/1, node/2, set_node/2]).
@@ -37,6 +38,18 @@ account_id(Doc, Default) ->
 -spec set_account_id(doc(), binary()) -> doc().
 set_account_id(Doc, AccountId) ->
     kz_json:set_value([<<"Account_ID">>], AccountId, Doc).
+
+-spec busy(doc()) -> kz_term:api_boolean().
+busy(Doc) ->
+    busy(Doc, 'undefined').
+
+-spec busy(doc(), Default) -> boolean() | Default.
+busy(Doc, Default) ->
+    kz_json:get_boolean_value([<<"Busy">>], Doc, Default).
+
+-spec set_busy(doc(), boolean()) -> doc().
+set_busy(Doc, Busy) ->
+    kz_json:set_value([<<"Busy">>], Busy, Doc).
 
 -spec event_category(doc()) -> kz_term:api_binary().
 event_category(Doc) ->

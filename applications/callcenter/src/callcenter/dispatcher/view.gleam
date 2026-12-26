@@ -3,6 +3,7 @@
 //// read-only tier state, requirement 1.3.
 
 import callcenter/activity.{type Reading}
+import callcenter/agent_state
 import callcenter/availability
 import callcenter/dispatcher/memo
 import callcenter/dispatcher/plan
@@ -15,8 +16,8 @@ import callcenter/records
 import callcenter/system
 import callcenter/tiers
 import callcenter/types.{
-  type Activity, type AgentView, ActiveInbound, AgentView, Idle, LoggedOut,
-  NoAnswer, Offering, OnCall, Ready, Ringing, Standby, WrappingUp,
+  type Activity, type AgentView, ActiveInbound, AgentView, Idle, NoAnswer,
+  Offering, OnCall, Ready, Ringing, Standby, WrappingUp,
 }
 import gleam/dict.{type Dict}
 import gleam/int
@@ -210,12 +211,12 @@ fn read_once(
     Ok(entry) -> #(read, entry)
     Error(Nil) -> {
       let entry = case dict.get(state.no_document, agent_id) {
-        Ok(until) if until > now -> #(nobody(), Remembered)
+        Ok(until) if until > now -> #(agent_state.nobody(), Remembered)
         _unknown_or_over ->
           case find(state, agent_id) {
             Ok(Some(agent)) -> #(agent, Answered)
-            Ok(None) -> #(nobody(), NoDocument)
-            Error(Nil) -> #(nobody(), Failed)
+            Ok(None) -> #(agent_state.nobody(), NoDocument)
+            Error(Nil) -> #(agent_state.nobody(), Failed)
           }
       }
       #(dict.insert(read, agent_id, entry), entry)
@@ -442,56 +443,22 @@ fn synced_by(state: State, answered: Bool) -> State {
   }
 }
 
-/// An agent's availability and counters, as the dispatcher goes by them.
-///
-/// A user who is disabled, deleted, gone or on do-not-disturb is logged out
-/// here whatever their availability document says: never offered, never
-/// counted available.
-/// Their document is logged out behind this (`callcenter/dnd`), but that is
-/// a write another process makes, off an event that can be lost, and until
-/// it lands the document still says available. The user is read only for an
-/// agent the document says is taking calls, from the document cache the
-/// agent's own settings are read from, so a pass in which nobody is free
-/// reads no user at all.
+/// An agent's availability and counters, as the dispatcher goes by them:
+/// `agent_state.effective`, so a user who is disabled, deleted, gone or on
+/// do-not-disturb is never offered and never counted available. A pass in
+/// which nobody is free reads no user at all.
 pub fn agent_state(state: State, agent_id: String) -> Agent {
   case find(state, agent_id) {
     Ok(Some(agent)) -> agent
-    Ok(None) | Error(Nil) -> nobody()
+    Ok(None) | Error(Nil) -> agent_state.nobody()
   }
 }
 
 /// `agent_state`, saying `Ok(None)` for an agent with no document and
 /// `Error(Nil)` for one that could not be read.
 fn find(state: State, agent_id: String) -> Result(Option(Agent), Nil) {
-  case
-    availability.find_with_counters(
-      state.config.kz,
-      state.config.account_id,
-      agent_id,
-    )
-  {
-    Ok(Some(#(current, counters))) ->
-      case
-        availability.taking_calls(current.availability)
-        && !settings.can_be_offered(state.config, agent_id)
-      {
-        True ->
-          Ok(
-            Some(#(
-              availability.AgentAvailability(..current, availability: LoggedOut),
-              counters,
-            )),
-          )
-        False -> Ok(Some(#(current, counters)))
-      }
-    Ok(None) -> Ok(None)
-    Error(_reason) -> Error(Nil)
-  }
-}
-
-/// An agent nobody has ever set, or who could not be read: logged out.
-fn nobody() -> Agent {
-  #(availability.logged_out(), records.no_counters())
+  agent_state.effective(state.config.kz, state.config.account_id, agent_id)
+  |> result.replace_error(Nil)
 }
 
 /// Use one read of each agent for both the wallboard and its count.

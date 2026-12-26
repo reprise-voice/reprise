@@ -126,15 +126,6 @@ pub fn to_api_test() {
   assert doc.get_bool(agent, ["connected"]) == Ok(True)
 }
 
-/// A queue nobody is dispatching answers the shape, not an error: nobody can
-/// be waiting in it.
-pub fn empty_test() {
-  let empty = status_query.empty(queue)
-  assert doc.get_string(empty, ["queue_id"]) == Ok(queue)
-  assert doc.get_list(empty, ["waiting"]) == Ok([])
-  assert doc.get_list(empty, ["agents"]) == Ok([])
-}
-
 /// Without a broker there is nothing to ask, and the caller falls back to
 /// the empty answer rather than failing the request.
 pub fn ask_without_a_broker_test() {
@@ -225,6 +216,25 @@ pub fn a_busy_dispatcher_is_answered_for_test() {
 
   assert status.queues_of(status.Busy) == Some([])
   assert status.on_queue_call_of(status.Busy) == []
+}
+
+/// The answer for a busy dispatcher says so, because its empty `Queues` is a
+/// quiet account's answer as well and a screen must not take one for the
+/// other.
+pub fn a_busy_answer_is_not_a_quiet_one_test() {
+  let answer = fn(view) {
+    let assert Some(answer) =
+      status.response(status_query.request(account, None), account, 3, view)
+    answer
+  }
+  assert doc.get_bool(answer(status.Busy), ["Busy"]) == Ok(True)
+  assert doc.get(answer(status.Quiet), ["Busy"]) == Error(Nil)
+
+  assert status_query.quiet([answer(status.Quiet)])
+  assert !status_query.quiet([answer(status.Busy)])
+  assert !status_query.quiet([an_answer()])
+  // Nobody answered: nothing is known.
+  assert !status_query.quiet([])
 }
 
 /// What the call path makes of that answer: the queue is not in it, which

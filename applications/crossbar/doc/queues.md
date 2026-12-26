@@ -294,6 +294,10 @@ curl -v -X DELETE \
 
 Who is waiting and who could take them, as of now. This is a query against the node dispatching the account rather than a database read, so it is not a document and it is not cached. The same information arrives unasked over the WebSocket, which is what a wallboard or a supervisor screen should use; this endpoint is for the first paint and for scripts.
 
+`agents` is everybody with a tier in the queue, whether or not they are logged in. Until an account has had a caller there is no node dispatching it, and the agents are then read from the queue and their own availability: `waiting` is empty, `activity` is what the media servers have the agent on, and `tier_state` is `null`, because only the dispatching node knows it. If the agents cannot be read, the answer is a `503`.
+
+The agents are read in the same way when the dispatching node does not reply in time. What they are doing is not known then: `activity` and `tier_state` are `null`, and `call_id`, `queue_id` and `connected` are left out, because a `null` in them says that there is no call. `activity` is also `null` when a media server did not answer for an agent. Do not read a `null` `activity` as `idle`.
+
 `media_node` is the media server the caller's channel is parked on, and `offered_to` is the agent currently being tried, if any.
 
 An agent being rung for a caller or talking to one has that caller's `call_id`, the `queue_id` the caller came in through, and `connected`, which is `true` once the agent has answered and `false` while their phones ring. The `queue_id` is another of the agent's queues when they are in more than one and the call came from there. The three are `null` when the agent is on no queue call. The `call_id` is the caller's call, not the agent's leg, and is the one to [eavesdrop](#eavesdrop-on-an-agents-call) on, through the queue `queue_id` names: listening to it hears both of them.
