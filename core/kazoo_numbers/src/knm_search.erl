@@ -27,6 +27,7 @@
         ,quantity/1
         ,prefix/1, prefix/2
         ,normalized_prefix/1, normalized_prefix/2
+        ,national_prefix/2, e164_prefix/2, check_prefix/2
         ,query_options/1, query_options/2
         ,dialcode/1
         ,country/1
@@ -414,11 +415,59 @@ normalized_prefix(Options) ->
     JObj = query_options(Options, kz_json:new()),
     Dialcode = dialcode(Options),
     Prefix = kz_json:get_ne_binary_value(<<"Prefix">>, JObj, prefix(Options)),
-    normalized_prefix(Options, <<Dialcode/binary, Prefix/binary>>).
+    normalized_prefix(Options, e164_prefix(Dialcode, Prefix)).
 
 -spec normalized_prefix(options(), kz_term:ne_binary()) -> kz_term:ne_binary().
 normalized_prefix(Options, Default) ->
     props:get_ne_binary_value('normalized_prefix', Options, Default).
+
+%%------------------------------------------------------------------------------
+%% @doc A search may ask for `800' or for `+1800'. Get the first out of either.
+%%
+%% A prefix that does not start with the dialcode, or has nothing after it, is
+%% returned as it is.
+%% @end
+%%------------------------------------------------------------------------------
+-spec national_prefix(binary(), kz_term:ne_binary()) -> kz_term:ne_binary().
+national_prefix(Dialcode, Prefix) ->
+    Size = byte_size(Dialcode),
+    case Prefix of
+        <<Dialcode:Size/binary, National/binary>> when National =/= <<>> -> National;
+        _ -> Prefix
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc A search may ask for `800' or for `+1800'. Get the second out of either.
+%% @end
+%%------------------------------------------------------------------------------
+-spec e164_prefix(binary(), kz_term:ne_binary()) -> kz_term:ne_binary().
+e164_prefix(_Dialcode, <<"+", _/binary>>=Prefix) -> Prefix;
+e164_prefix(Dialcode, Prefix) -> <<Dialcode/binary, Prefix/binary>>.
+
+%%------------------------------------------------------------------------------
+%% @doc Carriers may search the whole country when they cannot use the prefix,
+%% so refuse an E.164 prefix that would find numbers it does not match: one from
+%% another country, or a `+1' one without a whole area code.
+%% @end
+%%------------------------------------------------------------------------------
+-spec check_prefix(binary(), kz_term:ne_binary()) -> 'ok' | {'error', kz_term:ne_binary()}.
+check_prefix(Dialcode, <<"+", _/binary>>=Prefix) ->
+    CallingCode = calling_code(Dialcode),
+    Size = byte_size(CallingCode),
+    case Prefix of
+        <<"+1", AreaCode/binary>> when CallingCode =:= <<"+1">>, byte_size(AreaCode) < 3 ->
+            {'error', <<"prefix must have a whole area code after +1">>};
+        <<CallingCode:Size/binary, _/binary>> -> 'ok';
+        _ -> {'error', <<"prefix is not in the country being searched">>}
+    end;
+check_prefix(_Dialcode, _Prefix) -> 'ok'.
+
+%% Countries that share `+1' or `+7' have a dialcode with one of their area
+%% codes in it, but may have others: Puerto Rico is `+1787' and also `+1939'.
+-spec calling_code(binary()) -> binary().
+calling_code(<<"+1", _/binary>>) -> <<"+1">>;
+calling_code(<<"+7", _/binary>>) -> <<"+7">>;
+calling_code(Dialcode) -> Dialcode.
 
 -spec dialcode(options()) -> kz_term:ne_binary().
 dialcode(Options) ->

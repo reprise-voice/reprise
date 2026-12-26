@@ -74,6 +74,7 @@ Key | Description | Type | Default | Required | Support Level
 - `PREFIX`: a 3-digit number prefix or an URL-encoded e164 prefix (e.g. `499` or `%2B1499`)
 - `QUANTITY`: maximum amount of numbers to be returned (e.g. `2`)
 - `OFFSET`: page number (e.g. `0`)
+- `COUNTRY`: two-letter code of the country to search (e.g. `GB`), `US` by default. An e164 prefix must be in this country.
 
 > GET /v2/phone_numbers?prefix={PREFIX}&quantity={QUANTITY}&offset={OFFSET}&country={COUNTRY}
 
@@ -126,6 +127,7 @@ curl -v -X GET \
 - `PREFIX`: a 3-digit number prefix or an URL-encoded e164 prefix (e.g. `499` or `%2B1499`)
 - `QUANTITY`: maximum amount of numbers to be returned (e.g. `2`)
 - `OFFSET`: page number (e.g. `0`)
+- `COUNTRY`: two-letter code of the country to search (e.g. `GB`), `US` by default. An e164 prefix must be in this country.
 
 > GET /v2/accounts/{ACCOUNT_ID}/phone_numbers?prefix={PREFIX}&quantity={QUANTITY}&offset={OFFSET}
 

@@ -220,6 +220,11 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Fixed
 
+- `GET /v2/phone_numbers` finds numbers for an E.164 prefix such as `+1800`.
+  The country's dialling code was put in front of a prefix that already had it,
+  so carriers were asked for `+1+1800`, and `knm_telnyx2` found nothing. An
+  E.164 prefix that is not in the `country` searched (US by default), or has
+  less than an area code after `+1`, now gets a 400.
 - Email to fax: an email that arrives while the database does not answer gets a
   451 error, so that the sender's mail server tries again. It used to get
   `554 Not Found`, and the sender was told that a correct address does not exist.

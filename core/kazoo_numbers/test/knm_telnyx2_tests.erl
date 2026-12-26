@@ -54,6 +54,7 @@ api() ->
     ,fun gen_server:stop/1
     ,fun (_ReturnOfSetup) ->
              [find_numbers(Options)
+             ,find_numbers_by_e164_prefix(Options)
              ,find_international_numbers(Options)
              ]
      end
@@ -75,6 +76,19 @@ find_numbers(Options0) ->
                      | Options0
                     ]],
         Results <- [knm_search:find(Options)]
+    ].
+
+%% Crossbar documents `prefix' as either `800' or `+1800'. Local searches have a
+%% fixture of their own, so finding 800 numbers means toll-free was asked for.
+find_numbers_by_e164_prefix(Options0) ->
+    Prefix = <<"+1800">>,
+    Results = knm_search:find([{'quantity', 2}, {'prefix', Prefix} | Options0]),
+    [{"Verify found numbers"
+     ,?_assertEqual(2, length(Results))
+     }
+    ,{"Verify results are toll-free"
+     ,?_assertEqual('true', lists:all(matcher(<<>>, Prefix), Results))
+     }
     ].
 
 find_international_numbers(Options0) ->
