@@ -177,35 +177,6 @@ paths:
       summary: Update an instance of phone_numbers
       tags:
         - phone_numbers
-  /accounts/{ACCOUNT_ID}/phone_numbers/locality:
-    post:
-      operationId: PostAccountsAccountIdPhoneNumbersLocality
-      parameters:
-        - $ref: '../oas3-parameters.yml#/auth_token_header'
-        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '../oas3-schemas.yml#/phone_numbers'
-      responses:
-        200:
-          description: Successful operation
-      summary: Update an instance of phone_numbers
-      tags:
-        - phone_numbers
-  /accounts/{ACCOUNT_ID}/phone_numbers/prefix:
-    get:
-      operationId: GetAccountsAccountIdPhoneNumbersPrefix
-      parameters:
-        - $ref: '../oas3-parameters.yml#/auth_token_header'
-        - $ref: '../oas3-parameters.yml#/ACCOUNT_ID'
-      responses:
-        200:
-          description: Successful operation
-      summary: Get prefix of phone_numbers
-      tags:
-        - phone_numbers
   /accounts/{ACCOUNT_ID}/phone_numbers/{PHONE_NUMBER}:
     delete:
       operationId: DeleteAccountsAccountIdPhoneNumbersPhoneNumber

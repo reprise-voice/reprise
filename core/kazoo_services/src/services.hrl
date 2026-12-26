@@ -62,7 +62,6 @@
                                ,<<"knm_local">>
                                ,<<"knm_managed">>
                                ,<<"knm_mdn">>
-                               ,<<"knm_other">>
                                ,<<"knm_reserved">>
                                ,<<"knm_reserved_reseller">>
                                ,<<"knm_simwood">>

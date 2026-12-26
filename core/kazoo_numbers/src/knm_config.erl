@@ -11,7 +11,6 @@
 
 -export([should_permanently_delete/0
         ,released_state/0
-        ,locality_url/0
         ,should_age/0
         ,should_force_outbound/0
         ,should_force_local_outbound/0
@@ -25,12 +24,6 @@
         ]).
 
 -include("knm.hrl").
-
--define(LOCALITY_CONFIG_CAT, <<"number_manager.locality">>).
-
--define(DEFAULT_LOCALITY_URL
-       ,kapps_config:get_ne_binary(<<"number_manager.other">>, <<"phonebook_url">>)
-       ).
 
 -spec should_parallelize_operations() -> boolean().
 should_parallelize_operations() ->
@@ -55,10 +48,6 @@ should_permanently_delete() ->
 -spec released_state() -> kz_term:ne_binary().
 released_state() ->
     kapps_config:get_ne_binary(?KNM_CONFIG_CAT, <<"released_state">>, ?NUMBER_STATE_AVAILABLE).
-
--spec locality_url() -> kz_term:api_ne_binary().
-locality_url() ->
-    kapps_config:get_ne_binary(?LOCALITY_CONFIG_CAT, <<"url">>, ?DEFAULT_LOCALITY_URL).
 
 -spec should_force_outbound() -> boolean().
 should_force_outbound() ->

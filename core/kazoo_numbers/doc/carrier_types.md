@@ -25,6 +25,7 @@ This module is responsible for number inventories that are manually managed by t
 All numbers managed by this module will move through the typical number lifecycle.
 
 These numbers are expected to be added via CSV jobs/tasks as available numbers, search and found by local admins and returned through aging to the available pool if released.
+Numbers imported by a resource job for a system resource are also given this module.
 
 ### `knm_managed`
 
@@ -76,7 +77,3 @@ This module integrates with https://www.bandwidth.com/ to provide number searchi
 ### `knm_inum`
 
 This module integrates with http://www.inum.net to provide number searching and provisioning services.
-
-### `knm_other`
-
-This module is current a work-in-progress to provide a generic interface for midware applications.

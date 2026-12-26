@@ -68,7 +68,6 @@
         ,<<"knm_managed">>
         ,<<"knm_mdn">>
         ,<<"knm_o1">>
-        ,<<"knm_other">>
         ,<<"knm_peerless">>
         ,<<"knm_reserved">>
         ,<<"knm_reserved_reseller">>
@@ -90,7 +89,6 @@
 %% for testing
 -type option() :: {'quantity', pos_integer()} |
                   {'carriers', kz_term:ne_binaries()} |
-                  {'phonebook_url', kz_term:ne_binary()} |
                   {'tollfree', boolean()} |
                   {'prefix', kz_term:ne_binary()} |
                   {'country', knm_util:country_iso3166a2()} |
@@ -181,11 +179,15 @@ default_carrier() ->
 
 %%------------------------------------------------------------------------------
 %% @doc List all carrier modules.
+%%
+%% A list saved in the config can name a module that has been removed since.
+%% Such a module is left out: nothing would order the numbers created with it.
 %% @end
 %%------------------------------------------------------------------------------
 -spec all_modules() -> kz_term:ne_binaries().
 all_modules() ->
-    kapps_config:get_ne_binaries(?KNM_CONFIG_CAT, <<"all_available_carrier_modules">>, ?AVAILABLE_CARRIER_MODULES).
+    Modules = kapps_config:get_ne_binaries(?KNM_CONFIG_CAT, <<"all_available_carrier_modules">>, ?AVAILABLE_CARRIER_MODULES),
+    [M || M <- Modules, kz_module:ensure_loaded(M) =/= 'false'].
 
 %%------------------------------------------------------------------------------
 %% @doc Get information on the available carriers
@@ -441,7 +443,7 @@ apply(Module, FName, Args) when is_atom(Module), Module =/= 'undefined' ->
     lager:debug("contacting carrier ~s for ~s", [Module, FName]),
     erlang:apply(Module, FName, Args);
 apply(?NE_BINARY=Carrier, FName, Args) ->
-    Module = erlang:binary_to_atom(Carrier, 'utf8'),
+    Module = kz_term:to_atom(Carrier, 'true'),
     apply(Module, FName, Args);
 apply(PN, FName, Args) ->
     Carrier = knm_phone_number:module_name(PN),

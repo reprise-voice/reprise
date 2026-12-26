@@ -24,7 +24,9 @@ db_dependant() ->
     ,is_number_billable()
     ,check()
     ,find_local()
-    ,find_other()
+    ,find_nothing()
+    ,removed_carrier()
+    ,saved_list_names_removed_carrier()
     ].
 
 carrier_info() ->
@@ -85,84 +87,52 @@ find_local() ->
      }
     ].
 
-find_other() ->
-    Options = [{'carriers', [?CARRIER_OTHER]}
-              ,{'query_id', <<"QID">>}
-              ],
+find_nothing() ->
     {'setup'
     ,fun () -> {'ok', Pid} = knm_search:start_link(), Pid end
     ,fun gen_server:stop/1
     ,fun (_ReturnOfSetup) ->
-             [find_no_phonebook(Options)
-             ,?_assertEqual([], knm_search:find([{'prefix', <<"415">>}]))
-             ,find_numbers(Options)
-             ,find_blocks(Options)
+             [{"A search that no carrier can answer yields no results"
+              ,?_assertEqual([], knm_search:find([{'prefix', <<"415">>}]))
+              }
              ]
      end
     }.
 
-find_no_phonebook(Options0) ->
-    Prefix = <<"415">>,
-    Options = [{'prefix', Prefix}
-              |Options0
-              ],
-    [{"Verify no phonebook url yields no results"
-     ,?_assertEqual([], knm_search:find(Options))
+%% The number is saved with `knm_pacwest', a carrier module that is gone.
+removed_carrier() ->
+    [PN] = knm_pipe:succeeded(knm_ops:get([?TEST_IN_SERVICE_BAD_CARRIER_NUM])),
+    Moved = knm_ops:update([PN], [{fun knm_phone_number:set_module_name/2, ?CARRIER_INVENTORY}]),
+    [{"A number loads without its carrier module"
+     ,?_assertEqual(<<"knm_pacwest">>, knm_phone_number:module_name(PN))
+     }
+    ,{"and can be moved to another one"
+     ,?_assertEqual([?CARRIER_INVENTORY]
+                   ,[knm_phone_number:module_name(PN1) || PN1 <- knm_pipe:succeeded(Moved)]
+                   )
      }
     ].
 
-find_blocks(Options0) ->
-    Prefix = <<"415">>,
-    Limit = 10,
-    Options = [{'phonebook_url', ?BLOCK_PHONEBOOK_URL}
-              ,{'blocks', 'true'}
-              ,{'account_id', ?RESELLER_ACCOUNT_ID}
-              ,{'quantity', Limit}
-              ,{'prefix', Prefix}
-              | Options0
-              ],
-
-    {'bulk', [StartNumber, EndNumber]=Numbers} = knm_other:find_numbers(Prefix, Limit, Options),
-    [StartRep, EndRep]=Results = knm_search:find(Options),
-
-    [?_assertEqual(length(Numbers), length(Results))
-    ,?_assertEqual(?START_BLOCK, kz_json:get_value(<<"number">>, StartRep))
-    ,?_assertEqual(?END_BLOCK, kz_json:get_value(<<"number">>, EndRep))
-    ,?_assertEqual(?START_BLOCK, element(1,element(2,StartNumber)))
-    ,?_assertEqual(?END_BLOCK, element(1,element(2,EndNumber)))
-    ,?_assertEqual(?CARRIER_OTHER, kz_term:to_binary(element(2,element(2,StartNumber))))
-    ,?_assertEqual(?CARRIER_OTHER, kz_term:to_binary(element(2,element(2,EndNumber))))
-    ].
-
-find_numbers(Options0) ->
-    Prefix = <<"415">>,
-    Limit = 10,
-    Options = [{'phonebook_url', ?NUMBER_PHONEBOOK_URL}
-              ,{'account_id', ?MASTER_ACCOUNT_ID}
-              ,{'quantity', 10}
-              ,{'prefix', Prefix}
-              | Options0
-              ],
-
-    Results = knm_search:find(Options),
-
-    [{"Verify results returned is the expected amount"
-     ,?_assertEqual(Limit, length(Results))
+%% A cluster can have the list of carriers saved from before one was removed.
+saved_list_names_removed_carrier() ->
+    [{"A removed carrier in the saved list is not offered"
+     ,fun() ->
+              meck:new('kapps_config', ['passthrough']),
+              meck:expect('kapps_config'
+                         ,'get_ne_binaries'
+                         ,fun(_, <<"all_available_carrier_modules">>, _) ->
+                                  [?CARRIER_LOCAL, <<"knm_pacwest">>, ?CARRIER_INVENTORY];
+                             (Category, Key, Default) ->
+                                  meck:passthrough([Category, Key, Default])
+                          end
+                         ),
+              try
+                  ?assertEqual([?CARRIER_LOCAL, ?CARRIER_INVENTORY], knm_carriers:all_modules()),
+                  Info = knm_carriers:info(?MASTER_ACCOUNT_ID, ?CHILD_ACCOUNT_ID, ?RESELLER_ACCOUNT_ID),
+                  ?assertEqual([<<"local">>, <<"inventory">>], kz_json:get_value(<<"usable_carriers">>, Info))
+              after
+                  meck:unload('kapps_config')
+              end
+      end
      }
-    | verify_number_results(Results)
     ].
-
-verify_number_results(Results) ->
-    {Tests, _} = lists:foldl(fun verify_number_result/2, {[], 0}, Results),
-    Tests.
-
-verify_number_result(Result, {Tests, N}) ->
-    {[{"Verify result DID"
-      ,?_assertEqual(<<"+1415886790", (N+$0)>>
-                    ,kz_json:get_value(<<"number">>, Result)
-                    )
-      }
-     | Tests
-     ]
-    ,N+1
-    }.
