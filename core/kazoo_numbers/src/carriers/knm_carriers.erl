@@ -443,7 +443,7 @@ apply(Module, FName, Args) when is_atom(Module), Module =/= 'undefined' ->
     lager:debug("contacting carrier ~s for ~s", [Module, FName]),
     erlang:apply(Module, FName, Args);
 apply(?NE_BINARY=Carrier, FName, Args) ->
-    Module = erlang:binary_to_atom(Carrier, 'utf8'),
+    Module = kz_term:to_atom(Carrier, 'true'),
     apply(Module, FName, Args);
 apply(PN, FName, Args) ->
     Carrier = knm_phone_number:module_name(PN),
