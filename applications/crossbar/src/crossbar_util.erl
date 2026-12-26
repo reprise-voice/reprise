@@ -687,7 +687,6 @@ get_ui_config() ->
                ,fun get_mobile_config/1
                ,fun get_kazoo_websocket_config/1
                ,fun get_webrtc_websocket_config/1
-               ,fun get_phonebook_config/1
                ,fun get_cluster_manager_config/1
                ],
     lists:foldl(fun(F, J) -> F(J) end, kz_json:new(), Routines).
@@ -722,14 +721,6 @@ get_webrtc_websocket_config(JObj) ->
         'undefined' -> JObj;
         URL ->
             kz_json:set_value([<<"api">>, <<"webrtc_websocket">>, <<"url">>], URL, JObj)
-    end.
-
--spec get_phonebook_config(kz_json:object()) -> kz_json:object().
-get_phonebook_config(JObj) ->
-    case kapps_config:get_ne_binary(<<"phonebook">>, <<"url">>) of
-        'undefined' -> JObj;
-        URL ->
-            kz_json:set_value([<<"api">>, <<"phonebook">>, <<"url">>], URL, JObj)
     end.
 
 -spec get_cluster_manager_config(kz_json:object()) -> kz_json:object().

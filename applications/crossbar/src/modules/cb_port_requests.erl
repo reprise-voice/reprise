@@ -449,15 +449,7 @@ patch(Context, Id) ->
 
 -spec patch(cb_context:context(), path_token(), path_token()) -> cb_context:context().
 patch(Context, Id, NewState=?PORT_SUBMITTED) ->
-    case cb_modules_util:phonebook_port_in(Context) of
-        {'ok', 'disabled'} ->
-            save_then_maybe_notify(Context, Id, NewState);
-        {'ok', Response} ->
-            C1 = handle_phonebook_response(Context, Response),
-            save_then_maybe_notify(C1, Id, NewState);
-        {'error', Error} ->
-            handle_phonebook_error(Context, Error)
-    end;
+    save_then_maybe_notify(Context, Id, NewState);
 patch(Context, Id, NewState=?PORT_PENDING) ->
     save_then_maybe_notify(Context, Id, NewState);
 patch(Context, Id, NewState=?PORT_SCHEDULED) ->
@@ -477,15 +469,14 @@ patch(Context, Id, NewState=?PORT_CANCELED) ->
 %%------------------------------------------------------------------------------
 -spec post(cb_context:context(), path_token()) -> cb_context:context().
 post(Context, ?PATH_LNP_LOOKUP) ->
-    case cb_modules_util:phonebook_lnp_lookup(Context) of
-        {'ok', 'disabled'} ->
-            lager:debug("phonebook is disabled"),
-            cb_context:add_system_error('datastore_fault', Context);
-        {'ok', Response} ->
-            Data = kz_json:get_value(<<"data">>, Response, kz_json:new()),
-            crossbar_doc:handle_datamgr_success(Data, Context);
-        {'error', Error} ->
-            handle_phonebook_error(Context, Error)
+    case cb_modules_util:lnp_lookup(Context) of
+        {'ok', Data} ->
+            crossbar_doc:handle_datamgr_success(visible_lookup(Context, Data), Context);
+        {'error', 'no_provider'} ->
+            cb_context:add_system_error(503, 'no_lnp_provider', <<"no LNP provider is set up">>, Context);
+        {'error', {_Reason, Message}} ->
+            lager:error("lnp lookup failed: ~s: ~s", [_Reason, Message]),
+            cb_context:add_system_error('bad_gateway', visible_lookup_error(Context, Message), Context)
     end;
 post(Context, Id) ->
     save_and_send_comments(Context, Id, get_new_comments(Context)).
@@ -548,20 +539,15 @@ save_and_send_comments(Context, _, []) ->
             Context1
     end;
 save_and_send_comments(Context, Id, NewComments) ->
-    case cb_modules_util:phonebook_comment(Context, NewComments) of
-        {'ok', _} ->
-            Context1 = save(Context),
-            case cb_context:resp_status(Context1) of
-                'success' ->
-                    Doc = cb_context:doc(Context1),
-                    send_port_comment_notifications(Context, Id, NewComments),
-                    RespData = filter_private_comments(Context1, knm_port_request:public_fields(Doc)),
-                    cb_context:set_resp_data(Context1, RespData);
-                _ ->
-                    Context1
-            end;
-        {'error', Error} ->
-            handle_phonebook_error(Context, Error)
+    Context1 = save(Context),
+    case cb_context:resp_status(Context1) of
+        'success' ->
+            Doc = cb_context:doc(Context1),
+            send_port_comment_notifications(Context, Id, NewComments),
+            RespData = filter_private_comments(Context1, knm_port_request:public_fields(Doc)),
+            cb_context:set_resp_data(Context1, RespData);
+        _ ->
+            Context1
     end.
 
 -spec save_then_maybe_notify(cb_context:context(), kz_term:ne_binary(), kz_term:ne_binary()) -> cb_context:context().
@@ -603,133 +589,6 @@ date_as_configured_timezone(Date, Time, 'undefined') ->
     date_as_configured_timezone(Date, Time, kzd_accounts:default_timezone());
 date_as_configured_timezone(Date, Time, FromTimezone) ->
     kz_time:to_gregorian_seconds({Date, Time}, FromTimezone).
-
-%%%=============================================================================
-%%% Phonebook functions
-%%%=============================================================================
-
-
-%% Adding a second to transition timestamp, because the port is just transitioned
-%% to submitted and it is immediately transitioning to rejected so if the seconds are same
-%% this could cause the UI to not showing the 'Fix' button.
--define(IMMEDIATELY_REJECTION_FUDGE_SECONDS, 1).
-
-%%------------------------------------------------------------------------------
-%% @doc
-%% @end
-%%------------------------------------------------------------------------------
--spec handle_phonebook_error(cb_context:context(), knm_phonebook:errors()) -> cb_context:context().
-handle_phonebook_error(Context, #{code := Code
-                                 ,payload := Payload
-                                 ,reason := 'bad_phonebook'
-                                 ,req_type := 'port_in'
-                                 }) ->
-    lager:debug("phonebook submission failed, rejecting the port request"),
-    Reason = <<"There was some issue with your port request. Please wait while we investigate the issue.">>,
-    PhonebookPayload = kz_json:from_list(
-                         [{<<"http_code">>, kz_term:to_binary(Code)}
-                         ,{<<"payload">>, Payload}
-                         ]),
-    CommentText = kz_term:to_binary(
-                    ["Carrier rejected port request submission. Phonebook error:\n"
-                    ,kz_json:encode(Payload, ['pretty'])
-                    ]),
-    Comment = kz_doc:setters(
-                [{fun kzd_comment:set_account_id/2, cb_context:auth_account_id(Context)}
-                ,{fun kzd_comment:set_action_required/2, 'false'}
-                ,{fun kzd_comment:set_author/2, <<"Port Automation">>}
-                ,{fun kzd_comment:set_content/2, CommentText}
-                ,{fun kzd_comment:set_is_private/2, 'true'}
-                ,{fun kzd_comment:set_timestamp/2, kz_time:now_s()}
-                ]),
-    Metadata = knm_port_request:transition_metadata(cb_context:auth_account_id(Context)
-                                                   ,cb_context:auth_user_id(Context)
-                                                   ,Reason
-                                                   ,kz_time:now_s() + ?IMMEDIATELY_REJECTION_FUDGE_SECONDS
-                                                   ),
-    Options = [{'is_phonebook', 'true'}],
-    Context1 = move_state(Context, ?PORT_REJECTED, Metadata, Options),
-    case cb_context:resp_status(Context1) of
-        'success' ->
-            Doc = cb_context:doc(Context1),
-            DocSetters = [{fun kzd_port_requests:set_comments/2, kzd_port_requests:comments(Doc, []) ++ [Comment]}
-                         ,{fun kzd_port_requests:set_pvt_last_phonebook_error/2, PhonebookPayload}
-                         ],
-            CtxSetters = [{fun cb_context:set_doc/2, kz_doc:setters(Doc, DocSetters)}
-                         ,{fun cb_context:store/3, 'req_comments', []}
-                         ],
-            Context2 = save(cb_context:setters(Context1, CtxSetters)),
-            case cb_context:resp_status(Context2) of
-                'success' ->
-                    send_port_comment_notifications(Context, kz_doc:id(cb_context:doc(Context)), [Comment]),
-                    lager:debug("congratulation, port submission has been successfully rejected"),
-                    Context2;
-                _ ->
-                    lager:warning("failed to save rejected port request, halp"),
-                    Context2
-            end;
-        _ ->
-            lager:warning("failed to move port to rejected state, halp"),
-            Context1
-    end;
-handle_phonebook_error(Context, #{code := Code
-                                 ,payload := Payload
-                                 ,reason := 'bad_phonebook'
-                                 }=Error) ->
-    Env = cb_context:resp_envelope(Context),
-    Env1 = kz_json:set_values([{<<"passthrough">>, 'true'}
-                              ,{<<"error_format">>, <<"phonebook">>}
-                              ], Env),
-    Setters = [{fun cb_context:set_resp_error_code/2, Code}
-              ,{fun cb_context:set_resp_status/2, 'error'}
-              ,{fun cb_context:set_resp_error_msg/2, phonebook_error_message(Error)}
-              ,{fun cb_context:set_validation_errors/2, kz_json:get_value(<<"data">>, Payload, kz_json:new())}
-              ,{fun cb_context:set_resp_envelope/2, Env1}
-              ,{fun cb_context:store/3, 'req_comments', []}
-              ],
-
-    %% for port_in: even rejecting the port is failed, shame!
-    %% for add_comment: to let client know why comment did not added
-    cb_context:setters(Context, Setters);
-handle_phonebook_error(Context, #{payload := Payload}=_Error) ->
-    cb_context:add_system_error('datastore_fault', kz_json:get_value(<<"message">>, Payload), Context).
-
-phonebook_error_message(#{req_type := 'lnp_lookup'}) ->
-    <<"unable to submit lnp lookup request to carrier">>;
-phonebook_error_message(#{req_type := 'add_comment'}) ->
-    <<"unable to submit comment to carrier">>;
-phonebook_error_message(_) ->
-    <<"request is rejected by port automation system">>.
-
-%%------------------------------------------------------------------------------
-%% @doc
-%% @end
-%%------------------------------------------------------------------------------
--spec handle_phonebook_response(cb_context:context(), kz_json:object()) -> cb_context:context().
-handle_phonebook_response(Context, Response) ->
-    Data = kz_json:get_value(<<"data">>, Response, kz_json:new()),
-    PhonebookComments = [fix_phonebook_comments(Comment)
-                         || Comment <- kzd_port_requests:comments(Data, [])
-                        ],
-
-    Doc = cb_context:doc(Context),
-    UpdatedComments = cb_comments:sort(kzd_port_requests:comments(Doc, []) ++ PhonebookComments),
-    Merged = kz_json:merge([kz_json:delete_key(<<"comments">>, Doc)
-                           ,kz_json:delete_key(<<"comments">>, Data)
-                           ]
-                          ),
-
-    cb_context:set_doc(Context, kzd_port_requests:set_comments(Merged, UpdatedComments)).
-
--spec fix_phonebook_comments(kz_json:object()) -> kz_json:object().
-fix_phonebook_comments(Comment) ->
-    Setters = [{fun kzd_comment:set_action_required/2, kzd_comment:action_required(Comment, 'false')}
-              ,{fun kzd_comment:set_author/2, kzd_comment:author(Comment, <<"phonebook">>)}
-              ,{fun kzd_comment:set_content/2, kzd_comment:content(Comment, <<"phonebook comment">>)}
-              ,{fun kzd_comment:set_is_private/2, kzd_comment:is_private(Comment, 'false')}
-              ,{fun kzd_comment:set_timestamp/2, kzd_comment:timestamp(Comment, kz_time:now_s())}
-              ],
-    kz_doc:setters(Comment, Setters).
 
 %%%=============================================================================
 %%% Internal functions
@@ -816,10 +675,46 @@ patch_then_validate_then_maybe_transition(Context, PortId, ToState) ->
 -spec validate_lnp_lookup(cb_context:context()) -> cb_context:context().
 validate_lnp_lookup(Context) ->
     JObj = cb_context:req_data(Context),
-    Numbers = [knm_converters:normalize(Number)
-               || Number <- kzd_lnp_lookup_req:numbers(JObj)
-              ],
-    crossbar_doc:handle_datamgr_success(kzd_lnp_lookup_req:set_numbers(JObj, Numbers), Context).
+    Numbers = lists:usort([knm_converters:normalize(Number)
+                           || Number <- kzd_lnp_lookup_req:numbers(JObj)
+                          ]),
+    case cb_modules_util:consume_lnp_tokens(Context, length(Numbers)) of
+        'true' -> crossbar_doc:handle_datamgr_success(kzd_lnp_lookup_req:set_numbers(JObj, Numbers), Context);
+        'false' ->
+            lager:warning("no tokens left to look up ~b number(s)", [length(Numbers)]),
+            cb_context:add_system_error('too_many_requests', Context)
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc Which carriers the platform ports numbers to is for its admins to know.
+%% Others learn whether a number can be ported, but not to whom, nor what the
+%% carrier said about it.
+%% @end
+%%------------------------------------------------------------------------------
+-spec visible_lookup(cb_context:context(), kz_json:object()) -> kz_json:object().
+visible_lookup(Context, Data) ->
+    case cb_context:is_superduper_admin(Context) of
+        'true' -> Data;
+        'false' ->
+            Numbers = kz_json:get_json_value(<<"numbers">>, Data, kz_json:new()),
+            kz_json:set_value(<<"numbers">>, kz_json:map(fun without_carrier_names/2, Numbers), Data)
+    end.
+
+-spec without_carrier_names(kz_json:key(), kz_json:object()) -> {kz_json:key(), kz_json:object()}.
+without_carrier_names(Number, JObj) ->
+    case kz_json:get_list_value(<<"carriers">>, JObj) of
+        'undefined' -> {Number, JObj};
+        Carriers ->
+            Unnamed = [kz_json:delete_keys([<<"name">>, <<"reason">>], Carrier) || Carrier <- Carriers],
+            {Number, kz_json:set_value(<<"carriers">>, Unnamed, JObj)}
+    end.
+
+-spec visible_lookup_error(cb_context:context(), kz_term:ne_binary()) -> kz_term:ne_binary().
+visible_lookup_error(Context, Message) ->
+    case cb_context:is_superduper_admin(Context) of
+        'true' -> Message;
+        'false' -> <<"the numbers could not be looked up">>
+    end.
 
 %%%=============================================================================
 %%% Internal Validate functions
@@ -1540,15 +1435,13 @@ maybe_move_state(Context, PortState, 'success') ->
                                                    ,cb_context:auth_user_id(Context)
                                                    ,cb_context:req_value(Context, ?REQ_TRANSITION)
                                                    ),
-    move_state(Context, PortState, Metadata, []);
+    move_state(Context, PortState, Metadata);
 maybe_move_state(Context, _, _) ->
     Context.
 
--spec move_state(cb_context:context(), kz_term:ne_binary(), knm_port_request:transition_metadata(), kz_term:proplist()) -> cb_context:context().
-move_state(Context, PortState, Metadata, Options0) ->
-    Options = [{'port_authority_id', cb_context:fetch(Context, 'port_authority_id')}
-              | Options0
-              ],
+-spec move_state(cb_context:context(), kz_term:ne_binary(), knm_port_request:transition_metadata()) -> cb_context:context().
+move_state(Context, PortState, Metadata) ->
+    Options = [{'port_authority_id', cb_context:fetch(Context, 'port_authority_id')}],
     try knm_port_request:attempt_transition(cb_context:doc(Context), Metadata, PortState, Options) of
         {'ok', PortRequest} ->
             lager:debug("loaded new port request state ~s", [PortState]),
@@ -1629,10 +1522,10 @@ port_state_change_notify(Context, Id, State) ->
         Context
     catch
         _E:_R ->
-            lager:debug("failed to send the  port ~s notification, maybe reverting the state change: ~s:~p"
+            lager:debug("failed to send the port ~s notification, reverting the state change: ~s:~p"
                        ,[State, _E, _R]
                        ),
-            maybe_revert_patch(Context, cb_modules_util:should_send_to_phonebook(Context))
+            revert_patch(Context)
     end.
 
 -spec state_change_notify_fun(kz_term:ne_binary()) -> function().
@@ -1661,12 +1554,8 @@ state_change_reason(Context, ?NE_BINARY=Reason) ->
 state_change_reason(_, _) ->
     'undefined'.
 
--spec maybe_revert_patch(cb_context:context(), boolean()) -> cb_context:context().
-maybe_revert_patch(Context, 'true') ->
-    lager:debug("port is managed by phonebook, can not revert"),
-    Context;
-maybe_revert_patch(Context, 'false') ->
-    lager:debug("port is not managed by phonebook, reverting"),
+-spec revert_patch(cb_context:context()) -> cb_context:context().
+revert_patch(Context) ->
     Doc = cb_context:doc(Context),
     DBDoc = cb_context:fetch(Context, 'db_doc'),
     Rev = kz_doc:revision(Doc),
