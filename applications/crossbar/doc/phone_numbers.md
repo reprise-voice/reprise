@@ -182,7 +182,6 @@ curl -v -X GET \
             "inventory",
             "managed",
             "mdn",
-            "other",
             "simwood",
             "telnyx",
             "vitelity",
@@ -598,10 +597,7 @@ A non-conforming `{PHONE_NUMBER}`: `"+141510010+15"`.
 
 This API checks if the numbers are still available for purchase.
 
-A status of `"error"` may be due to:
-
-* Number not being handled by carrier `knm_other`
-* `phonebook` being unresponsive
+A status of `"error"` means that no carrier module could check the number. None of the carrier modules that come with Reprise implements this check, so they all answer `"error"`.
 
 ```shell
 curl -v -X POST \
@@ -622,150 +618,6 @@ curl -v -X POST \
     "request_id": "{REQUEST_ID}",
     "revision": "{REVISION}",
     "status": "success"
-}
-```
-
-
-## Get Locality Information For A Collection Of Numbers
-
-> POST /v2/accounts/{ACCOUNT_ID}/phone_numbers/locality
-
-```shell
-curl -v -X POST \
-    -H "X-Auth-Token: {AUTH_TOKEN}" \
-    -d '{"data":{"numbers": ["{PHONE_NUMBER1}", "{PHONE_NUMBER2}"]}}' \
-    http://{SERVER}:8000/v2/accounts/{ACCOUNT_ID}/phone_numbers/locality
-```
-
-**Success Response**
-
-```json
-{
-    "auth_token": "{AUTH_TOKEN}",
-    "data": {
-        "{PHONE_NUMBER1}": {
-            "carrier": {
-                "company": "T-Mobile USA Inc",
-                "dba": "T-Mobile USA Inc",
-                "id": "6529",
-                "type": "WIRELESS"
-            },
-            "country": "US",
-            "e164_number": "{PHONE_NUMBER1}",
-            "geocode": {
-                "locality": "California"
-            },
-            "locality": {
-                "alt_postal_codes": [
-                    "94965",
-                    "94941"
-                ],
-                "extended_postal_code": null,
-                "latitude": "37.8725359094361",
-                "locality": "Belvedere",
-                "longitude": "-122.465900466078",
-                "postal_code": "94920",
-                "province": "CA",
-                "switch": "OKLECAZVGT0",
-                "type": "WIRELESS"
-            },
-            "number": "{PHONE_NUMBER1}",
-            "status": "success"
-        },
-        "{PHONE_NUMBER2}": {
-            "carrier": {
-                "company": "Bandwidth.com CLEC LLC - CA",
-                "dba": "Bandwidth.com CLEC LLC",
-                "id": "981E",
-                "type": "CLEC"
-            },
-            "country": "US",
-            "e164_number": "{PHONE_NUMBER2}",
-            "geocode": {
-                "locality": "California"
-            },
-            "locality": {
-                "alt_postal_codes": [
-                    "94939",
-                    "94976"
-                ],
-                "extended_postal_code": null,
-                "latitude": "37.9267845442655",
-                "locality": "Corte Madera",
-                "longitude": "-122.527924297914",
-                "postal_code": "94904",
-                "province": "CA",
-                "switch": "SNFCCA21XUY",
-                "type": "LANDLINE"
-            },
-            "number": "{PHONE_NUMBER2}",
-            "status": "success"
-        }
-    },
-    "request_id": "{REQUEST_ID}",
-    "revision": "{REVISION}",
-    "status": "success"
-}
-```
-
-**Backend to PhoneBook not set up**
-
-```json
-{
-    "auth_token": "{AUTH_TOKEN}",
-    "data": "Unable to acquire numbers missing carrier url",
-    "error": "500",
-    "message": "init failed",
-    "request_id": "{REQUEST_ID}",
-    "status": "error"
-}
-```
-
-
-## List Available Numbers Of A Given US City
-
-> GET /v2/accounts/{ACCOUNT_ID}/phone_numbers/prefix
-
-```shell
-curl -v -X GET \
-    -H "X-Auth-Token: {AUTH_TOKEN}" \
-    http://{SERVER}:8000/v2/accounts/{ACCOUNT_ID}/phone_numbers/prefix?city={CITY}
-```
-
-**Success Response**
-
-```json
-
-```
-
-**Country or city not found**
-
-```json
-{
-    "auth_token": "{AUTH_TOKEN}",
-    "data": {
-        "data": {},
-        "error": 404,
-        "message": "Not Found",
-        "status": "error"
-    },
-    "error": "500",
-    "message": "init failed",
-    "request_id": "{REQUEST_ID}",
-    "status": "error"
-}
-```
-
-**Backend to PhoneBook not set up**
-
-```json
-{
-    "auth_token": "{AUTH_TOKEN}",
-    "data": "Unable to acquire numbers missing carrier url",
-    "error": "500",
-    "message": "init failed",
-    "request_id": "{REQUEST_ID}",
-    "status": "error"
 }
 ```
 

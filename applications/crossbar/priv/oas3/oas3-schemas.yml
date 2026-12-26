@@ -12509,13 +12509,12 @@
 'system_config.crossbar.phone_numbers':
   'description': Schema for crossbar.phone_numbers system_config
   'properties':
-    'default_country':
-      'default': US
-      'description': crossbar.phone_numbers default country
-      'type': string
-    'phonebook_url':
-      'description': crossbar.phone_numbers phonebook url
-      'type': string
+    'collection_batch_run_threshold':
+      'default': infinity
+      'description': crossbar phone_numbers collection_batch_run_threshold
+      'oneOf':
+        - 'type': integer
+        - 'type': string
   'type': object
 'system_config.crossbar.phonebook':
   'description': Schema for crossbar.phonebook system_config
@@ -15088,31 +15087,6 @@
     'emergency_provisioning_url':
       'default': 'https://service.dashcs.com/dash-api/xml/emergencyprovisioning/v1'
       'description': number_manager.dash_e911 emergency provisioning url
-      'type': string
-  'type': object
-'system_config.number_manager.locality':
-  'description': Schema for number_manager.locality system_config
-  'properties':
-    'url':
-      'description': number_manager.locality url
-      'type': string
-  'type': object
-'system_config.number_manager.other':
-  'description': Schema for number_manager.other system_config
-  'properties':
-    'default_country':
-      'default': US
-      'description': Country to search and acquire blocks of numbers from
-      'type': string
-    'endpoints':
-      'description': number_manager.other endpoints
-      'oneOf':
-        - 'type': string
-        - 'items':
-            'type': string
-          'type': array
-    'phonebook_url':
-      'description': number_manager.other phonebook url
       'type': string
   'type': object
 'system_config.number_manager.simwood':

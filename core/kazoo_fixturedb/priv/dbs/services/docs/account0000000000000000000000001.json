@@ -37,8 +37,7 @@
         },
         "number_carriers": {
             "knm_local": 0,
-            "knm_mdn": 0,
-            "knm_other": 0
+            "knm_mdn": 0
         },
         "number_services": {
             "inbound_cnam": 0,

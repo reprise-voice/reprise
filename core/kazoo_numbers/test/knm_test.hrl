@@ -11,12 +11,6 @@
 -define(RESELLER_ACCOUNT_DOC, kz_doc:set_id(kzd_accounts:new(), ?RESELLER_ACCOUNT_ID)).
 
 -define(FEATURES_FOR_LOCAL_NUM, kz_json:from_list([{?FEATURE_LOCAL, kz_json:new()}])).
--define(START_BLOCK, <<"+14158867900">>).
--define(END_BLOCK, <<"+14158897909">>).
-
--define(BLOCK_PHONEBOOK_URL, <<"http://blocks.tld">>).
--define(NUMBER_PHONEBOOK_URL_L, "http://numbers.tld").
--define(NUMBER_PHONEBOOK_URL, <<?NUMBER_PHONEBOOK_URL_L>>).
 
 -define(TEST_CREATE_NUM, <<"+15559871234">>).
 -define(TEST_AVAILABLE_NUM, <<"+15551239876">>).

@@ -139,9 +139,9 @@ select_carrier_module(Job) ->
     case kz_datamgr:open_cache_doc(?KZ_OFFNET_DB, ResourceId) of
         {'ok', _} ->
             lager:debug("found resource ~s in ~s, using ~s"
-                       ,[ResourceId, ?KZ_OFFNET_DB, ?CARRIER_OTHER]
+                       ,[ResourceId, ?KZ_OFFNET_DB, ?CARRIER_INVENTORY]
                        ),
-            ?CARRIER_OTHER;
+            ?CARRIER_INVENTORY;
         {'error', _E} ->
             lager:debug("resource ~s is not a system resource(~p), using ~s"
                        ,[ResourceId, _E, ?CARRIER_LOCAL]

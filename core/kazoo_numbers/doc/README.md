@@ -209,14 +209,6 @@ The primary implementation is the regex-based system, but there are plans to int
 Activating features, numbers, calculating charges -- anything involving an account's service plan and phone numbers -- is processed through `knm_services`.
 
 
-### Locality
-
-The `knm_locality` is a generic HTTP client for fetching locality data associated with a number.
-The module will POST to the configured URL appended with "/locality/metadata', sending a JSON payload of `{"data":["DID1", "DID2"...]}`.
-
-The response is expected to be a JSON payload of `{"status":"success","data":{...}}` where `"status"="success"` indicates the query was successful (any other value is treated as an error) and `"data"` is a JSON object with the locality information of each supplied DID.
-
-
 ### Errors
 
 The `knm_errors` module takes various error returns from the knm modules and converts it to a normalized JSON error response for use by the higher-level code.
