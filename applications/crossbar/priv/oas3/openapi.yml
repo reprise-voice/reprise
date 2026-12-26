@@ -397,12 +397,6 @@
   '/accounts/{ACCOUNT_ID}/phone_numbers/fix/{PHONE_NUMBER}':
     '$ref': >-
       paths/phone_numbers.yml#/paths/~1accounts~1{ACCOUNT_ID}~1phone_numbers~1fix~1{PHONE_NUMBER}
-  '/accounts/{ACCOUNT_ID}/phone_numbers/locality':
-    '$ref': >-
-      paths/phone_numbers.yml#/paths/~1accounts~1{ACCOUNT_ID}~1phone_numbers~1locality
-  '/accounts/{ACCOUNT_ID}/phone_numbers/prefix':
-    '$ref': >-
-      paths/phone_numbers.yml#/paths/~1accounts~1{ACCOUNT_ID}~1phone_numbers~1prefix
   '/accounts/{ACCOUNT_ID}/phone_numbers/{PHONE_NUMBER}':
     '$ref': >-
       paths/phone_numbers.yml#/paths/~1accounts~1{ACCOUNT_ID}~1phone_numbers~1{PHONE_NUMBER}

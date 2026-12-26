@@ -52,11 +52,9 @@
 -define(SCHEMA_FIND_NUMBERS, <<"find_numbers">>).
 
 -define(PUBLIC_FIELDS_STATE, <<"create_with_state">>).
--define(KEY_PHONEBOOK_FREE_URL, <<"phonebook_url">>).
 -define(PREFIX, <<"prefix">>).
 -define(QUANTITY, <<"quantity">>).
 -define(OFFSET, <<"offset">>).
--define(LOCALITY, <<"locality">>).
 -define(CHECK, <<"check">>).
 -define(COUNTRY, <<"country">>).
 -define(KNM_CONFIG_CAT, <<"number_manager">>).
@@ -103,8 +101,6 @@ authenticate(Context) ->
 -spec maybe_authenticate(http_method(), req_nouns()) -> boolean().
 maybe_authenticate(?HTTP_GET, [{<<"phone_numbers">>, []}]) ->
     'true';
-maybe_authenticate(?HTTP_GET, [{<<"phone_numbers">>, [?PREFIX]}]) ->
-    'true';
 maybe_authenticate(_Verb, _Nouns) ->
     'false'.
 
@@ -120,8 +116,6 @@ authorize(Context) ->
                    ).
 
 maybe_authorize(?HTTP_GET, [{<<"phone_numbers">>, []}]) ->
-    'true';
-maybe_authorize(?HTTP_GET, [{<<"phone_numbers">>, [?PREFIX]}]) ->
     'true';
 maybe_authorize(_Verb, _Nouns) ->
     'false'.
@@ -147,10 +141,6 @@ allowed_methods(?CLASSIFIERS) ->
     [?HTTP_GET];
 allowed_methods(?COLLECTION) ->
     [?HTTP_PUT, ?HTTP_POST, ?HTTP_PATCH, ?HTTP_DELETE];
-allowed_methods(?PREFIX) ->
-    [?HTTP_GET];
-allowed_methods(?LOCALITY) ->
-    [?HTTP_POST];
 allowed_methods(?CHECK) ->
     [?HTTP_POST];
 allowed_methods(_PhoneNumber) ->
@@ -184,8 +174,6 @@ resource_exists() -> 'true'.
 -spec resource_exists(path_token()) -> 'true'.
 resource_exists(?CARRIERS_INFO) -> 'true';
 resource_exists(?FIX) -> 'true';
-resource_exists(?PREFIX) -> 'true';
-resource_exists(?LOCALITY) -> 'true';
 resource_exists(?CHECK) -> 'true';
 resource_exists(?CLASSIFIERS) -> 'true';
 resource_exists(_PhoneNumber) -> 'true'.
@@ -239,17 +227,12 @@ validate(Context, ?FIX) ->
     cb_context:set_resp_data(cb_context:set_resp_status(Context, 'success')
                             ,kz_json:new()
                             );
-validate(Context, ?PREFIX) ->
-    find_prefix(Context);
 validate(Context, ?COLLECTION) ->
     validate_collection_request(Context);
 validate(Context, ?CLASSIFIERS) ->
     cb_context:set_resp_data(cb_context:set_resp_status(Context, 'success')
                             ,knm_converters:available_classifiers()
                             );
-validate(Context, ?LOCALITY) ->
-    Numbers = cb_context:req_value(Context, ?COLLECTION_NUMBERS),
-    validate_collection_request(Context, Numbers);
 validate(Context, ?CHECK) ->
     validate_collection_request(Context);
 validate(Context, Number) ->
@@ -351,8 +334,6 @@ post(Context, ?COLLECTION) ->
     Results = knm_numbers:update(Numbers, [{fun knm_phone_number:reset_doc/2, ReqData}], Options),
     CB = fun() -> ?MODULE:post(cb_context:set_accepting_charges(Context), ?COLLECTION) end,
     set_response(Results, Context, CB, props:is_true('batch_run', Options, 'false'));
-post(Context, ?LOCALITY) ->
-    fetch_locality(Context);
 post(Context, Number) ->
     Options = [{'assign_to', cb_context:account_id(Context)}
               | default_knm_options(Context)
@@ -530,11 +511,7 @@ normalize_port_number(JObj, Num, AuthBy) ->
 summary(Context) ->
     IsAdmin = knm_phone_number:is_admin(cb_context:auth_account_id(Context)),
     ProviderContext = knm_providers:setup_account_context(cb_context:account_id(Context), IsAdmin),
-    Context1 = view_account_phone_numbers(cb_context:store(Context, 'ctx_num', ProviderContext)),
-    case cb_context:resp_status(Context1) of
-        'success' -> maybe_update_locality(Context1);
-        _Status -> Context1
-    end.
+    view_account_phone_numbers(cb_context:store(Context, 'ctx_num', ProviderContext)).
 
 -spec view_account_phone_numbers(cb_context:context()) -> cb_context:context().
 view_account_phone_numbers(Context) ->
@@ -704,28 +681,6 @@ maybe_reseller_id_lookup(ReqResellerId) ->
     end.
 
 %%------------------------------------------------------------------------------
-%% @doc
-%% @end
-%%------------------------------------------------------------------------------
--spec find_prefix(cb_context:context()) -> cb_context:context().
-find_prefix(Context) ->
-    case kz_json:get_ne_value(<<"city">>, cb_context:query_string(Context)) of
-        'undefined' -> cb_context:add_system_error('bad_identifier', Context);
-        City ->
-            case get_prefix(City) of
-                {'ok', JObj} ->
-                    cb_context:set_resp_data(cb_context:set_resp_status(Context, 'success')
-                                            ,JObj
-                                            );
-                {'error', Error} ->
-                    lager:error("error while prefix for city ~s: ~p", [City, Error]),
-                    cb_context:set_resp_data(cb_context:set_resp_status(Context, 'error')
-                                            ,Error
-                                            )
-            end
-    end.
-
-%%------------------------------------------------------------------------------
 %% @doc Validates a collection-type numbers field..
 %% @end
 %%------------------------------------------------------------------------------
@@ -754,111 +709,6 @@ validate_collection_request(Context, Numbers)
 validate_collection_request(Context, _E) ->
     Msg = kz_json:from_list([{<<"message">>, <<"numbers must be a list">>}]),
     cb_context:add_validation_error(?COLLECTION_NUMBERS, <<"type">>, Msg, Context).
-
-%%------------------------------------------------------------------------------
-%% @doc
-%% @end
-%%------------------------------------------------------------------------------
--spec get_prefix(kz_term:ne_binary()) -> {'ok', kz_json:object()} |
-          {'error', any()}.
-get_prefix(City) ->
-    case kapps_config:get_string(?PHONE_NUMBERS_CONFIG_CAT, ?KEY_PHONEBOOK_FREE_URL) of
-        'undefined' ->
-            {'error', <<"Unable to acquire numbers missing carrier url">>};
-        Url ->
-            Country = kapps_config:get_string(?PHONE_NUMBERS_CONFIG_CAT
-                                             ,<<"default_country">>
-                                             ,?KNM_DEFAULT_COUNTRY
-                                             ),
-            knm_locality:prefix(Url, Country, City)
-    end.
-
-%%------------------------------------------------------------------------------
-%% @doc Tries to fill [Number,locality] field with info from phonebook.
-%% @end
-%%------------------------------------------------------------------------------
--spec fetch_locality(cb_context:context()) -> cb_context:context().
-fetch_locality(Context) ->
-    Numbers = cb_context:req_value(Context, ?COLLECTION_NUMBERS),
-    case knm_locality:fetch(Numbers) of
-        {'ok', Localities} ->
-            cb_context:set_resp_data(cb_context:set_resp_status(Context, 'success')
-                                    ,Localities
-                                    );
-        {'error', 'lookup_failed'} ->
-            Msg = <<"number locality lookup failed">>,
-            crossbar_util:response('error', Msg, 500, Context);
-        {'error', 'missing_url'} ->
-            Msg = <<"could not get locality url">>,
-            crossbar_util:response('error', Msg, 500, Context)
-    end.
-
--spec maybe_update_locality(cb_context:context()) -> cb_context:context().
-maybe_update_locality(Context) ->
-    Numbers = kz_json:get_value(<<"numbers">>, cb_context:resp_data(Context)),
-    ToUpdate =
-        [Num || {Num,NumProps} <- kz_json:to_proplist(Numbers),
-                kz_json:get_value(<<"locality">>, NumProps) =:= 'undefined'
-                    andalso knm_converters:is_reconcilable(Num)
-        ],
-    update_locality(Context, ToUpdate).
-
--spec update_locality(cb_context:context(), kz_term:ne_binaries()) ->
-          cb_context:context().
-update_locality(Context, []) -> Context;
-update_locality(Context, Numbers) ->
-    case knm_locality:fetch(Numbers) of
-        {'ok', Localities} ->
-            _ = kz_process:spawn(fun update_phone_numbers_locality/2, [Context, Localities]),
-            update_context_locality(Context, Localities);
-        {'error', _} -> Context
-    end.
-
--spec update_context_locality(cb_context:context(), kz_json:object()) ->
-          cb_context:context().
-update_context_locality(Context, Localities) ->
-    JObj = kz_json:foldl(fun update_context_locality_fold/3, cb_context:resp_data(Context), Localities),
-    cb_context:set_resp_data(Context, JObj).
-
--spec update_context_locality_fold(kz_term:ne_binary(), kz_json:object(), kz_json:object()) -> kz_json:object().
-update_context_locality_fold(Key, Value, JObj) ->
-    case kz_json:get_value(<<"status">>, Value) of
-        <<"success">> ->
-            Locality = kz_json:delete_key(<<"status">>, Value),
-            Path = [<<"numbers">>, Key, <<"locality">>],
-            kz_json:set_value(Path, Locality, JObj);
-        _Else -> JObj
-    end.
-
--spec update_phone_numbers_locality(cb_context:context(), kz_json:object()) ->
-          {'ok', kz_json:object()} |
-          {'error', any()}.
-update_phone_numbers_locality(Context, Localities) ->
-    AccountDb = cb_context:db_name(Context),
-    DocId = kz_doc:id(cb_context:doc(Context)),
-    case kz_datamgr:open_doc(AccountDb, DocId) of
-        {'ok', JObj} ->
-            J = kz_json:foldl(fun(K, V, J) -> update_phone_numbers_locality_fold(K, V, J, Context) end, JObj, Localities),
-            kz_datamgr:save_doc(AccountDb, J);
-        {'error', _E}=E ->
-            lager:error("failed to update locality for ~s in ~s: ~p", [DocId, AccountDb, _E]),
-            E
-    end.
-
--spec update_phone_numbers_locality_fold(kz_term:ne_binary(), kz_json:object(), kz_json:object(), cb_context:context()) ->
-          kz_json:object().
-update_phone_numbers_locality_fold(Key, Value, JObj, Context) ->
-    case kz_json:get_value(<<"status">>, Value) of
-        <<"success">> ->
-            case kz_json:get_value(Key, JObj) of
-                'undefined' -> JObj;
-                _Else ->
-                    Locality = kz_json:delete_key(<<"status">>, Value),
-                    JObj1 = kz_json:set_value([Key, <<"locality">>], Locality, JObj),
-                    crossbar_doc:update_pvt_parameters(JObj1, Context)
-            end;
-        _Else -> JObj
-    end.
 
 %%------------------------------------------------------------------------------
 %% @doc

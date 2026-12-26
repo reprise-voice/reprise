@@ -57,8 +57,7 @@
 -type result() :: {kz_term:ne_binary(), {kz_term:ne_binary(), module(), kz_term:ne_binary(), kz_json:object()}}.
 -type results() :: [result()].
 -type mod_response() ::
-        kz_either:either(kz_term:ne_binary() | atom(), results()) |
-        {'bulk', results()}.
+        kz_either:either(kz_term:ne_binary() | atom(), results()).
 
 -type options() :: [option()].
 -export_type([option/0, options/0
@@ -318,11 +317,6 @@ wait_for_search([{Carrier, {Pid, Ref}}|Rest]=All) ->
         {Carrier, {'ok', Numbers}} ->
             erlang:demonitor(Ref, ['flush']),
             lager:debug("~s found numbers", [Carrier]),
-            gen_listener:cast(?MODULE, {'add_result', Numbers}),
-            wait_for_search(Rest);
-        {Carrier, {'bulk', Numbers}} ->
-            erlang:demonitor(Ref, ['flush']),
-            lager:debug("~s found bulk numbers", [Carrier]),
             gen_listener:cast(?MODULE, {'add_result', Numbers}),
             wait_for_search(Rest);
         {Carrier, {'error', 'not_available'}} ->

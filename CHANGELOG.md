@@ -60,6 +60,30 @@ All notable changes to Reprise are recorded here. The format follows
   "About Agents" in
   [applications/crossbar/doc/agents.md](applications/crossbar/doc/agents.md).
 
+### Removed
+
+- `crossbar`: `GET phone_numbers/prefix?city=` and
+  `POST phone_numbers/locality`. Both asked the phonebook, a private 2600Hz
+  service nobody else can run. Listing the numbers of an account no longer
+  asks it for their localities either. A locality already saved on a number is
+  still shown. The settings `number_manager.locality.url`,
+  `crossbar.phone_numbers.phonebook_url` and
+  `crossbar.phone_numbers.default_country` have no use left and can be deleted.
+- `kazoo_numbers`: the `knm_other` carrier, which searched, ordered and checked
+  numbers through the same phonebook. Numbers imported by a resource job for a
+  system resource now get `knm_inventory`; with `knm_other` the import of a new
+  number failed unless a phonebook was configured. Numbers already saved with
+  `knm_other` go on routing and can be released.
+  `sup kazoo_numbers_maintenance carrier_module_usage` counts them, and
+  `sup kazoo_numbers_maintenance convert_carrier_module knm_other knm_inventory`
+  moves them. A service plan that charges for `number_carriers.knm_other` has to
+  name `knm_inventory` instead. Take `knm_other` out of the settings
+  `number_manager.carrier_modules` and
+  `number_manager.all_available_carrier_modules` where they are saved. The
+  `number_manager.other` settings have no use left and can be deleted.
+  `phone_numbers/check` now answers `error` for every number, because no other
+  carrier that comes with Reprise implements the check.
+
 ### Security
 
 - `port_requests`: a port request is only given to the account that made it, the
