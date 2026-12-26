@@ -358,17 +358,27 @@ post(Context, ?RECOVERY) ->
             crossbar_doc:handle_datamgr_errors(Reason, kz_doc:id(UserDoc), Context)
     end.
 
-%% A reset gets one token. The request that deletes it is the one to get it.
+%% A reset gets one token. The request that deletes it is the one to get it. It is
+%% deleted once there is a token, so that a request without the user's second
+%% factor does not use it up.
 -spec use_reset(cb_context:context(), kzd_users:doc()) -> cb_context:context().
 use_reset(Context, UserDoc) ->
+    WithToken = create_reset_token(Context, UserDoc),
+    case cb_context:resp_status(WithToken) of
+        'success' -> spend_reset(Context, WithToken);
+        _ -> WithToken
+    end.
+
+-spec spend_reset(cb_context:context(), cb_context:context()) -> cb_context:context().
+spend_reset(Context, WithToken) ->
     ResetIdDoc = cb_context:fetch(Context, 'reset_id_doc'),
     ResetId = kz_doc:id(ResetIdDoc),
     case delete_reset(reset_id(ResetId), ResetIdDoc) of
-        'ok' -> create_reset_token(Context, UserDoc);
+        'ok' -> WithToken;
         {'error', Used} when Used =:= 'conflict'; Used =:= 'not_found' ->
             reset_not_found(Context, ResetId);
         {'error', Reason} ->
-            lager:info("failed to delete reset_id, no token is created: ~p", [Reason]),
+            lager:info("failed to delete reset_id, its token is not sent: ~p", [Reason]),
             crossbar_doc:handle_datamgr_errors(Reason, ResetId, Context)
     end.
 
@@ -387,6 +397,8 @@ delete_reset(MoDb, ResetIdDoc) ->
         'failed' -> {'error', 'datastore_fault'}
     end.
 
+%% The email shows that the user can read their mailbox, which stands in for the
+%% password only. A second factor is asked for as at a login.
 -spec create_reset_token(cb_context:context(), kzd_users:doc()) -> cb_context:context().
 create_reset_token(Context, UserDoc) ->
     AccountId = cb_context:account_id(Context),
@@ -396,10 +408,7 @@ create_reset_token(Context, UserDoc) ->
     AllowedProxies = kzd_users:allowed_proxy_ips(UserDoc) ++ kzd_accounts:allowed_proxy_ips(AccountId),
     DocForCreation = kz_json:set_value(<<"Claims">>, base_claims(Creds, AllowedProxies), Creds),
     Context1 = crossbar_doc:handle_datamgr_success(UserDoc, Context),
-    Setters = [{fun cb_context:set_doc/2, DocForCreation}
-              ,{fun cb_context:store/3, 'bypass_multi_factor', 'true'}
-              ],
-    crossbar_auth:create_auth_token(cb_context:setters(Context1, Setters), ?MODULE).
+    crossbar_auth:create_auth_token(cb_context:set_doc(Context1, DocForCreation), ?MODULE).
 
 %%%=============================================================================
 %%% Internal functions

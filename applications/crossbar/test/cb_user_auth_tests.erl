@@ -103,8 +103,9 @@ reset_once_test_() ->
             }
            ,{"one that another request used first does not"
             ,[fun() ->
-                      {Status, _, Claims} = token([], Deleted),
-                      ?assertEqual({'error', 'undefined'}, {Status, Claims})
+                      _ = token([], Deleted),
+                      Context = get('answer'),
+                      ?assertEqual({'error', 'undefined'}, {cb_context:resp_status(Context), cb_context:auth_token(Context)})
               end
               || Deleted <- [{'ok', kz_json:from_list([{<<"error">>, <<"conflict">>}])}
                             ,{'error', 'conflict'}
@@ -113,6 +114,21 @@ reset_once_test_() ->
                             ,'failed'
                             ]
              ]
+            }
+           ,{"one whose user has a second factor gives none without it, and still works"
+            ,fun() ->
+                     put('second_factor', 'missing'),
+                     {Status, Deleted, _} = token([], {'ok', kz_json:new()}),
+                     erase('second_factor'),
+                     ?assertEqual({'error', 'undefined'}, {Status, Deleted}),
+                     ?assertEqual(401, cb_context:resp_error_code(get('answer')))
+             end
+            }
+           ,{"a reset does not ask to skip the second factor"
+            ,fun() ->
+                     _ = token([], {'ok', kz_json:new()}),
+                     ?assertEqual('undefined', cb_context:fetch(get('answer'), 'bypass_multi_factor'))
+             end
             }
            ,{"a user who only allows some proxies gets a token for those"
             ,fun() ->
@@ -152,6 +168,7 @@ token(UserProps, Deleted) ->
     put('deleted', Deleted),
     _ = [erase(Key) || Key <- ['account', 'deleted_reset', 'claims']],
     Context = cb_user_auth:post(use(reset_id()), <<"recovery">>),
+    put('answer', Context),
     {cb_context:resp_status(Context), get('deleted_reset'), get('claims')}.
 
 account(Props) -> kz_json:from_list([{<<"_id">>, ?ACCOUNT_ID} | Props]).
@@ -225,7 +242,10 @@ mock() ->
     meck:expect('crossbar_auth', 'create_auth_token'
                ,fun(Context, 'cb_user_auth') ->
                         put('claims', kz_json:get_json_value(<<"Claims">>, cb_context:doc(Context))),
-                        Context
+                        case get('second_factor') of
+                            'missing' -> cb_context:add_system_error(401, 'invalid_credentials', kz_json:new(), Context);
+                            _ -> cb_context:set_auth_token(Context, <<"token">>)
+                        end
                 end
                ),
     meck:expect('kazoo_modb', 'open_doc', fun(_, _) -> get('reset') end).

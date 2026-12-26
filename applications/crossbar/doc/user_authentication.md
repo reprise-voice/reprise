@@ -162,6 +162,8 @@ curl -v -X PUT \
 
 Send the `{RESET_ID}` collected in the recovery-email.
 
+Where `multi_factor` is enabled for `cb_user_auth`, the answer is a 401 with a `multi_factor_request`, as for a login. Send the request again with the user's `multi_factor_response` next to the `reset_id`. The link is not used up until there is a token.
+
 > POST /v2/user_auth/recovery
 
 ```shell
