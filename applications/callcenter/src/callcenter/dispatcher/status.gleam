@@ -1,16 +1,20 @@
 //// What a dispatcher says it is doing: the `Queues` of a `status_resp`, and
 //// the `Snapshot` that `sup` prints.
 ////
-//// Rendering only. `callcenter/status` is what asks a dispatcher for this
-//// and answers the `status_req` with it.
+//// `callcenter/status` is what asks a dispatcher for this and answers the
+//// `status_req` with it. A queue no dispatcher described is rendered here as
+//// well (`undispatched`), so that its agents look the same either way.
 
 import callcenter/activity
+import callcenter/agent_state
 import callcenter/availability
 import callcenter/dispatcher/publish
 import callcenter/dispatcher/settings.{type QueueSettings}
 import callcenter/dispatcher/state.{type State, type Wait, offer_of}
 import callcenter/dispatcher/view
 import callcenter/dispatcher/waiting
+import callcenter/records
+import callcenter/tiers
 import callcenter/types.{ActiveInbound, NoAnswer, Offering, Ready, Standby}
 import gleam/dict
 import gleam/list
@@ -18,6 +22,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import kazoo/doc.{type Value}
+import kazoo/kazoo.{type Error, type Kazoo}
 
 /// What `sup` prints for one dispatcher.
 pub type Snapshot {
@@ -146,34 +151,88 @@ fn agents_status(
   let #(available, agents) = view.queue_detail(state, settings)
   let entries =
     list.map(agents, fn(entry) {
-      let #(tier, tier_state, #(current, counters)) = entry
-      let call = call_of(state, tier.agent_id)
-      doc.object_some([
-        #("Agent-ID", Some(doc.String(tier.agent_id))),
-        #(
-          "Availability",
-          Some(doc.String(availability.to_string(current.availability))),
-        ),
-        #(
-          "Activity",
-          Some(
-            doc.String(
-              activity.to_string(view.activity_shown(state, tier.agent_id)),
-            ),
-          ),
-        ),
-        #("Answered", Some(doc.Int(counters.calls_answered))),
-        #("Missed", Some(doc.Int(counters.missed))),
-        #("Last-Call-End", option.map(counters.last_call_end, doc.Int)),
-        #("Tier-Level", Some(doc.Int(tier.level))),
-        #("Tier-Position", Some(doc.Int(tier.position))),
-        #("Tier-State", Some(doc.String(tier_state_to_string(tier_state)))),
-        #("Call-ID", option.map(call, fn(call) { doc.String(call.call_id) })),
-        #("Queue-ID", option.map(call, fn(call) { doc.String(call.queue_id) })),
-        #("Connected", option.map(call, fn(call) { doc.Bool(call.connected) })),
-      ])
+      let #(tier, tier_state, agent) = entry
+      agent_entry(
+        tier,
+        agent,
+        Some(view.activity_shown(state, tier.agent_id)),
+        Some(tier_state),
+        call_of(state, tier.agent_id),
+      )
     })
   #(available, entries)
+}
+
+fn agent_entry(
+  tier: tiers.Tier,
+  agent: #(availability.AgentAvailability, records.Counters),
+  activity: Option(types.Activity),
+  tier_state: Option(types.TierState),
+  call: Option(AgentCall),
+) -> Value {
+  let #(current, counters) = agent
+  doc.object_some([
+    #("Agent-ID", Some(doc.String(tier.agent_id))),
+    #(
+      "Availability",
+      Some(doc.String(availability.to_string(current.availability))),
+    ),
+    #(
+      "Activity",
+      option.map(activity, fn(activity) {
+        doc.String(activity.to_string(activity))
+      }),
+    ),
+    #("Answered", Some(doc.Int(counters.calls_answered))),
+    #("Missed", Some(doc.Int(counters.missed))),
+    #("Last-Call-End", option.map(counters.last_call_end, doc.Int)),
+    #("Tier-Level", Some(doc.Int(tier.level))),
+    #("Tier-Position", Some(doc.Int(tier.position))),
+    #(
+      "Tier-State",
+      option.map(tier_state, fn(state) {
+        doc.String(tier_state_to_string(state))
+      }),
+    ),
+    #("Call-ID", option.map(call, fn(call) { doc.String(call.call_id) })),
+    #("Queue-ID", option.map(call, fn(call) { doc.String(call.queue_id) })),
+    #("Connected", option.map(call, fn(call) { doc.Bool(call.connected) })),
+  ])
+}
+
+/// The entry of a queue no dispatcher described, from its document.
+///
+/// A dispatcher starts on an account's first caller, so on a quiet account
+/// there is none. The queue still has its agents, and what each of them chose
+/// is in the database; not being able to read it is an error, and not an
+/// agent who is logged out.
+///
+/// `activity` is what is known of an agent's phones, and `None` leaves
+/// `Activity` out: a dispatcher too busy to answer may have the agent on a
+/// call. `Tier-State` is always left out, because it is a dispatcher's to say.
+pub fn undispatched(
+  kz: Kazoo,
+  account_id: String,
+  queue_id: String,
+  document: Value,
+  activity: fn(String) -> Option(types.Activity),
+) -> Result(Value, Error) {
+  use found <- result.map(agent_state.all_effective(kz, account_id))
+  let agents =
+    list.map(tiers.of(document), fn(tier) {
+      agent_entry(
+        tier,
+        found(tier.agent_id) |> option.lazy_unwrap(agent_state.nobody),
+        activity(tier.agent_id),
+        None,
+        None,
+      )
+    })
+  doc.object([
+    #("Queue-ID", doc.String(queue_id)),
+    #("Waiting", doc.List([])),
+    #("Agents", doc.List(agents)),
+  ])
 }
 
 /// The queue call an agent is on or being rung for: what a supervisor

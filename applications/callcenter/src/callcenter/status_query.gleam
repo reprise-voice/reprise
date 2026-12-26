@@ -118,6 +118,18 @@ pub fn queue(answers: List(Value), queue_id: String) -> Option(Value) {
   |> option.from_result
 }
 
+/// Whether the node holding the account's shard answered that nobody is
+/// dispatching the account. Not so when nobody answered at all, nor when the
+/// holder answered for a dispatcher too busy to (`Busy`): there may be
+/// callers waiting and agents on calls then, and nothing is known of them.
+pub fn quiet(answers: List(Value)) -> Bool {
+  answers != []
+  && queues(answers) == []
+  && !list.any(answers, fn(answer) {
+    doc.get_bool(answer, ["Busy"]) == Ok(True)
+  })
+}
+
 /// The call ids of the callers waiting in one queue, as the node dispatching
 /// it listed them. A queue nobody described has nobody waiting in it.
 pub fn waiting_calls(answers: List(Value), queue_id: String) -> List(String) {
@@ -182,16 +194,6 @@ pub fn to_api(entry: Value) -> Value {
   ])
 }
 
-/// An account with no dispatcher answers the shape and not an error: nobody
-/// is waiting, because nobody could be.
-pub fn empty(queue_id: String) -> Value {
-  doc.object([
-    #("queue_id", doc.String(queue_id)),
-    #("waiting", doc.List([])),
-    #("agents", doc.List([])),
-  ])
-}
-
 fn waiting_to_api(waiting: Value) -> Value {
   renamed(waiting, [
     #("Call-ID", "call_id"),
@@ -204,20 +206,29 @@ fn waiting_to_api(waiting: Value) -> Value {
   ])
 }
 
+/// An agent whose activity nobody knows has a `null` activity and none of the
+/// three fields of a queue call: a `null` `call_id` says there is no call,
+/// and that is not known either.
 fn agent_to_api(agent: Value) -> Value {
+  let call = case doc.get(agent, ["Activity"]) {
+    Ok(_known) -> [
+      #("Call-ID", "call_id"),
+      #("Connected", "connected"),
+      #("Queue-ID", "queue_id"),
+    ]
+    Error(Nil) -> []
+  }
   renamed(agent, [
     #("Activity", "activity"),
     #("Agent-ID", "agent_id"),
     #("Answered", "answered"),
     #("Availability", "availability"),
-    #("Call-ID", "call_id"),
-    #("Connected", "connected"),
     #("Last-Call-End", "last_call_end"),
     #("Missed", "missed"),
-    #("Queue-ID", "queue_id"),
     #("Tier-Level", "tier_level"),
     #("Tier-Position", "tier_position"),
     #("Tier-State", "tier_state"),
+    ..call
   ])
 }
 

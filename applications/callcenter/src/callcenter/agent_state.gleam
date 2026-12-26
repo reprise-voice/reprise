@@ -11,6 +11,7 @@
 //// because the API, the events and the documents all have to agree on them;
 //// `availability` and `activity` own them.
 
+import gleam/dict
 import gleam/option.{type Option, None}
 import gleam/result
 import kazoo/doc.{type Value}
@@ -69,6 +70,66 @@ pub fn get(
   agent_id: String,
 ) -> Result(AgentAvailability, Error) {
   availability.get(kz, account_id, agent_id)
+}
+
+/// The agent's availability as it counts, with their counters: `Ok(None)`
+/// for an agent with no document, who has never logged in.
+pub fn effective(
+  kz: Kazoo,
+  account_id: String,
+  agent_id: String,
+) -> Result(Option(#(AgentAvailability, records.Counters)), Error) {
+  availability.find_with_counters(kz, account_id, agent_id)
+  |> result.map(option.map(_, as_it_counts(kz, account_id, agent_id, _)))
+}
+
+/// `effective` for every agent of the account who has a document, read at
+/// once: what somebody with a whole queue to show asks. An agent it does not
+/// name has never logged in.
+pub fn all_effective(
+  kz: Kazoo,
+  account_id: String,
+) -> Result(fn(String) -> Option(#(AgentAvailability, records.Counters)), Error) {
+  use found <- result.map(availability.all_with_counters(kz, account_id))
+  let found = dict.from_list(found)
+  fn(agent_id) {
+    dict.get(found, agent_id)
+    |> option.from_result
+    |> option.map(as_it_counts(kz, account_id, agent_id, _))
+  }
+}
+
+/// A user who is disabled, deleted, gone or on do-not-disturb is logged out
+/// here whatever their availability document says (`agents.can_be_offered`).
+/// Their document is logged out behind this (`callcenter/dnd`), but that is
+/// a write another process makes, off an event that can be lost, and until
+/// it lands the document still says available. The user is read only for an
+/// agent the document says is taking calls, and from the document cache.
+fn as_it_counts(
+  kz: Kazoo,
+  account_id: String,
+  agent_id: String,
+  found: #(AgentAvailability, records.Counters),
+) -> #(AgentAvailability, records.Counters) {
+  let #(current, counters) = found
+  let logged_out =
+    availability.taking_calls(current.availability)
+    && !agents.can_be_offered(kz.datamgr.open_cache_doc(
+      kazoo.account_db(account_id),
+      agent_id,
+    ))
+  case logged_out {
+    True -> #(
+      availability.AgentAvailability(..current, availability: LoggedOut),
+      counters,
+    )
+    False -> found
+  }
+}
+
+/// An agent nobody has ever set, or who could not be read: logged out.
+pub fn nobody() -> #(AgentAvailability, records.Counters) {
+  #(availability.logged_out(), records.no_counters())
 }
 
 /// Change it. The only writer of the availability document, wherever the

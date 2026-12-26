@@ -122,7 +122,8 @@ pub type View {
   Quiet
   /// This node holds the shard, and its dispatcher did not answer within
   /// `holder_timeout_ms`. What is waiting is not known, and the answer says
-  /// nothing about any queue: not said, which is not zero.
+  /// nothing about any queue: not said, which is not zero. It carries `Busy`
+  /// so that a screen does not take it for a quiet account.
   Busy
   /// Some other node holds the shard. Nothing to say.
   Elsewhere
@@ -314,6 +315,12 @@ pub fn response(
       #("Shard", Some(doc.Int(shard_id))),
       #("Queues", Some(doc.List(queues))),
       #("On-Queue-Call", on_queue_call),
+      // An empty `Queues` is a quiet account's answer too, and there it is
+      // known that nobody is dispatching. This says that it is not.
+      #("Busy", case view {
+        Busy -> Some(doc.Bool(True))
+        Dispatching(..) | Quiet | Elsewhere -> None
+      }),
       // The request's own identifier, echoed. `kz_amqp_worker`
       // collects only the answers whose `Msg-ID` is the one it asked
       // with; without this the answer arrives on the requester's

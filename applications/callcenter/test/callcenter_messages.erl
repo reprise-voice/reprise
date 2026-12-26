@@ -187,6 +187,7 @@ message(<<"status_req">>) ->
 message(<<"status_resp">>) ->
     [{<<"Account-ID">>, ?ACCOUNT}
     ,{<<"Queues">>, [{[{<<"Queue-ID">>, ?QUEUE}, {<<"Waiting-Count">>, 0}]}]}
+    ,{<<"Busy">>, 'false'}
     ,{<<"Node">>, <<"kazoo_apps@one">>}
     ,{<<"On-Queue-Call">>, [?AGENT]}
     ,{<<"Shard">>, 7}

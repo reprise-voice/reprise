@@ -210,6 +210,12 @@ All notable changes to Reprise are recorded here. The format follows
   revision of the queue document, so a browser that had cached one answer kept
   showing it until somebody edited the queue. The same goes for a queue's tiers
   and the names of the agents in them.
+- `GET /v2/accounts/{id}/queues/{id}/status` lists a queue's agents before the
+  account has had a caller. The node that dispatches an account starts doing so
+  with its first caller, and until then the answer had no agents, whoever was
+  logged in, and a live view showed the queue as unstaffed. When the
+  dispatching node is too busy to answer, the agents are listed with a `null`
+  `activity`, for not known; `status_resp` says so with `Busy`.
 - `kazoo_numbers`: E911 through the Telnyx API v2 (`knm_telnyx2_e911`) works
   as Telnyx documents it. A successful registration used to be reported as a
   failure. A number now has the `e911` feature only once Telnyx reports the

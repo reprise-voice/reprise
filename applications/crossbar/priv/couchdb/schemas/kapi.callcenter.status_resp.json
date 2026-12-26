@@ -7,6 +7,10 @@
             "description": "Account the event belongs to",
             "type": "string"
         },
+        "Busy": {
+            "description": "True when the account's dispatcher did not answer the node in time: Queues is empty and says nothing about any queue",
+            "type": "boolean"
+        },
         "Event-Category": {
             "enum": [
                 "callcenter"
