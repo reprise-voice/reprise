@@ -462,6 +462,10 @@ curl -v -X POST \
 * `html` is the base64 encoded HTML template
 * `plain` is the plain-text template
 
+The preview goes to the email address of the user whose token makes the request, and to nobody else. `to` is required by the schema but not used, and neither are `cc` and `bcc`. A user without an email address, or a token that is not a user's, such as one from an API key, gets a 400.
+
+An account gets `previews_per_hour` previews, 20 unless `system_config/crossbar.notifications` says otherwise, and then a 429. Each Crossbar node counts its own.
+
 
 ## Remove All Account's Notification Customizations
 

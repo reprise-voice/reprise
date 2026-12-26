@@ -25,6 +25,7 @@
 %% API
 -export([start_link/2, start_link/3, start_link/4, start_link/5
         ,stop/1
+        ,stop_if_full/1
         ,consume/2
         ,consume_until/2
         ,credit/2
@@ -120,13 +121,22 @@ start_link(Name, Max, FillRate, FillAsBlock, FillTime)
 stop(Srv) ->
     gen_server:cast(Srv, 'stop').
 
+%%------------------------------------------------------------------------------
+%% @doc Stops the server unless tokens are missing. A new one starts full, so one
+%% that fills by the hour or the day has to stay until it is full too.
+%% @end
+%%------------------------------------------------------------------------------
+-spec stop_if_full(pid()) -> 'ok'.
+stop_if_full(Srv) ->
+    gen_server:cast(Srv, 'stop_if_full').
+
 -spec consume(pid(), non_neg_integer()) -> boolean().
 consume(_Srv, Tokens) when is_integer(Tokens)
                            andalso Tokens =< 0 ->
     'true';
 consume(Srv, Tokens) when is_integer(Tokens)
                           andalso Tokens > 0 ->
-    gen_server:call(Srv, {'consume', Tokens, get_callid()}).
+    gen_server:call(Srv, {'consume', Tokens, get_callid()}, 5 * ?MILLISECONDS_IN_SECOND).
 
 -spec consume_until(pid(), non_neg_integer()) -> boolean().
 consume_until(_Srv, Tokens) when is_integer(Tokens)
@@ -134,7 +144,7 @@ consume_until(_Srv, Tokens) when is_integer(Tokens)
     'true';
 consume_until(Srv, Tokens) when is_integer(Tokens)
                                 andalso Tokens > 0 ->
-    gen_server:call(Srv, {'consume_until', Tokens, get_callid()}).
+    gen_server:call(Srv, {'consume_until', Tokens, get_callid()}, 5 * ?MILLISECONDS_IN_SECOND).
 
 -spec credit(pid(), pos_integer()) -> 'ok'.
 credit(Srv, Tokens) when is_integer(Tokens)
@@ -149,7 +159,7 @@ get_callid() ->
     end.
 
 -spec tokens(pid()) -> non_neg_integer().
-tokens(Srv) -> gen_server:call(Srv, {'tokens'}).
+tokens(Srv) -> gen_server:call(Srv, {'tokens'}, 5 * ?MILLISECONDS_IN_SECOND).
 
 -spec set_name(pid(), {kz_term:ne_binary(), kz_term:ne_binary()}) -> 'ok'.
 set_name(Srv, Name) -> gen_server:cast(Srv, {'name', Name}).
@@ -245,6 +255,11 @@ handle_cast({'name', Name}, State) ->
     {'noreply', State};
 handle_cast('stop', State) ->
     lager:debug("asked to stop"),
+    {'stop', 'normal', State};
+handle_cast('stop_if_full', #state{tokens=Current, max_tokens=Max}=State) when Current < Max ->
+    {'noreply', State};
+handle_cast('stop_if_full', State) ->
+    lager:debug("asked to stop, and full"),
     {'stop', 'normal', State};
 handle_cast(_Msg, State) ->
     lager:debug("unhandled cast: ~p", [_Msg]),

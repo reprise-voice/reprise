@@ -29,7 +29,10 @@
         ]).
 
 -ifdef(TEST).
--export([merge_available/2]).
+-export([merge_available/2
+        ,validate_preview_recipient/1
+        ,build_preview/3
+        ]).
 -endif.
 
 -include("crossbar.hrl").
@@ -53,6 +56,10 @@
        ).
 -define(INHERIT_DEFAULT_VALUES
        ,kapps_config:get_is_true(?MOD_CONFIG_CAT, <<"inherit_default_values">>, 'false')
+       ).
+
+-define(PREVIEWS_PER_HOUR
+       ,kapps_config:get_pos_integer(?MOD_CONFIG_CAT, <<"previews_per_hour">>, 20)
        ).
 
 -define(PVT_TYPE_SMTPLOG, <<"notify_smtp_log">>).
@@ -249,7 +256,11 @@ validate(Context, Id) ->
 -spec validate(cb_context:context(), path_token(), path_token()) -> cb_context:context().
 validate(Context, Id, ?PREVIEW) ->
     DbId = kz_notification:db_id(Id),
-    update_notification(maybe_update_db(Context), DbId);
+    Context1 = update_notification(maybe_update_db(Context), DbId),
+    case cb_context:resp_status(Context1) of
+        'success' -> validate_preview_recipient(Context1);
+        _Status -> Context1
+    end;
 validate(Context, ?SMTP_LOG, Id) ->
     load_smtp_log_doc(Id, Context);
 validate(Context, ?CUSTOMER_UPDATE, ?MESSAGE) ->
@@ -430,13 +441,23 @@ post(Context, <<"customer_update_", _/binary>>, ?PREVIEW) ->
 
 post(Context, ReqNotificationId, ?PREVIEW) ->
     Id = kz_notification:resp_id(ReqNotificationId),
-    Notification = cb_context:doc(Context),
-    Preview = build_preview_payload(Context, Notification),
-    {API, _} = lists:foldl(fun preview_fold/2
-                          ,{Preview, Notification}
-                          ,headers(Id)
-                          ),
-    case kz_amqp_worker:call(maybe_add_extra_data(Id, API)
+    case may_preview(cb_context:auth_account_id(Context)) of
+        'true' -> send_preview(Context, Id);
+        'false' -> cb_context:add_system_error('too_many_requests', Context)
+    end.
+
+%% The text of a preview is the caller's own, so an account gets only so many.
+-spec may_preview(kz_term:ne_binary()) -> boolean().
+may_preview(AccountId) ->
+    Bucket = <<"notification_preview/", AccountId/binary>>,
+    PerHour = ?PREVIEWS_PER_HOUR,
+    _ = kz_buckets:start_bucket(?APP_NAME, Bucket, PerHour, PerHour, 'hour'),
+    kz_buckets:consume_tokens(?APP_NAME, Bucket, 1).
+
+-spec send_preview(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
+send_preview(Context, Id) ->
+    API = build_preview(Context, Id, cb_context:fetch(Context, 'preview_recipient')),
+    case kz_amqp_worker:call(API
                             ,publish_fun(Id)
                             ,fun kapi_notifications:notify_update_v/1
                             ,?NOTIFICATION_TIMEOUT
@@ -449,6 +470,46 @@ post(Context, ReqNotificationId, ?PREVIEW) ->
             lager:debug("failed to publish preview for ~s: ~p", [Id, _E]),
             crossbar_util:response('error', <<"Failed to process notification preview">>, Context)
     end.
+
+%% A preview has the subject, the sender and the text that the caller wrote. So
+%% that it cannot be used to write to others, it goes to the user who asks.
+-spec validate_preview_recipient(cb_context:context()) -> cb_context:context().
+validate_preview_recipient(Context) ->
+    case auth_user_email(cb_context:auth_account_id(Context), cb_context:auth_user_id(Context)) of
+        'undefined' ->
+            Msg = <<"A preview is sent to the email address of the user who asks for it, and this one has none">>,
+            cb_context:add_validation_error(<<"to">>, <<"required">>, Msg, Context);
+        Email -> cb_context:store(Context, 'preview_recipient', Email)
+    end.
+
+-spec auth_user_email(kz_term:api_ne_binary(), kz_term:api_ne_binary()) -> kz_term:api_ne_binary().
+auth_user_email('undefined', _UserId) -> 'undefined';
+auth_user_email(_AccountId, 'undefined') -> 'undefined';
+auth_user_email(AccountId, UserId) ->
+    case kz_datamgr:open_cache_doc(kzs_util:format_account_db(AccountId), UserId) of
+        {'ok', UserDoc} -> kzd_users:email(UserDoc);
+        {'error', _Reason} ->
+            lager:debug("failed to open user ~s to send a preview to: ~p", [UserId, _Reason]),
+            'undefined'
+    end.
+
+%% The recipient goes in last: the notification's own headers are filled in from
+%% the request, whatever it calls them.
+-spec build_preview(cb_context:context(), kz_term:ne_binary(), kz_term:ne_binary()) -> kz_term:proplist().
+build_preview(Context, Id, Recipient) ->
+    Notification = cb_context:doc(Context),
+    {API, _} = lists:foldl(fun preview_fold/2
+                          ,{build_preview_payload(Context, Notification), Notification}
+                          ,headers(Id)
+                          ),
+    To = kz_json:from_list([{<<"type">>, <<"specified">>}
+                           ,{<<"email_addresses">>, [Recipient]}
+                           ]),
+    props:set_values([{<<"To">>, To}
+                     ,{<<"Preview">>, 'true'}
+                     ]
+                    ,props:delete_keys([<<"Cc">>, <<"Bcc">>], maybe_add_extra_data(Id, API))
+                    ).
 
 -spec build_customer_update_payload(cb_context:context()) -> kz_term:proplist().
 build_customer_update_payload(Context) ->
@@ -472,10 +533,7 @@ build_customer_update_payload(Context) ->
 build_preview_payload(Context, Notification) ->
     props:filter_empty(
       [{<<"Template-ID">>, kz_json:get_value(<<"id">>, Notification)}
-      ,{<<"To">>, kz_json:get_value(<<"to">>, Notification)}
       ,{<<"From">>, kz_json:get_value(<<"from">>, Notification)}
-      ,{<<"Cc">>, kz_json:get_value(<<"cc">>, Notification)}
-      ,{<<"Bcc">>, kz_json:get_value(<<"bcc">>, Notification)}
       ,{<<"Reply-To">>, kz_json:get_value(<<"reply_to">>, Notification)}
       ,{<<"Subject">>, kz_json:get_value(<<"subject">>, Notification)}
       ,{<<"HTML">>, kz_json:get_value(<<"html">>, Notification)}

@@ -57,6 +57,7 @@ notification(JObj) ->
     {EventCategory, EventName} = kz_api:event_type(JObj),
     RoutingKey = ?ROUTING_KEY(EventCategory, EventName),
     lager:debug("dispatching notification ~s", [RoutingKey]),
+    teletype_util:set_preview_recipient(JObj),
     case kazoo_bindings:map(RoutingKey, JObj) of
         [] ->
             FailureMsg = <<"no teletype template modules responded to notification, ignoring ", RoutingKey/binary>>,
