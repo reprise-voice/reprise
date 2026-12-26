@@ -18,6 +18,7 @@ The following table outlines the configs that can be found in the `system_config
 | `max_upload_size` | `integer()` | 8000000 bytes (8Mb) | Max upload size for request bodies |
 | `maximum_range` | `integer()` | 2682000 | Maximum range, in seconds, for time-based view queries |
 | `pagination_page_size` | `integer()` | 50 | Default page size when paginating |
+| `password_reset_ui_urls` | `list(string())` | `[]` | URLs of the UIs that the link in a password reset email may lead to, besides the whitelabel domains. See [Password Recovery](user_authentication.md#password-recovery) |
 | `port` | `integer()` | 8000 | Port to listen for unencrypted traffic |
 | `pretty_metrics` | `boolean()` | `true` | Pretty-print metrics in logs |
 | `request_timeout_ms` | `integer()` | 10000 | Time, in milliseconds, for requests to timeout

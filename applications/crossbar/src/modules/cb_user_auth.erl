@@ -33,12 +33,17 @@
 -define(USER_AUTH_TOKENS, kapps_config:get_integer(?CONFIG_CAT, <<"user_auth_tokens">>, 35)).
 -define(RESET_ID_EXPIRY, kapps_config:get_integer(?CONFIG_CAT, <<"reset_id_expiry_s">>, ?SECONDS_IN_HOUR)).
 
+-define(RESET_UI_URLS, kapps_config:get_ne_binaries(?CONFIG_CAT, <<"password_reset_ui_urls">>, [])).
+
+-define(LIST_BY_WHITELABEL_DOMAIN, <<"accounts/list_by_whitelabel_domain">>).
+
 -define(SWITCH_USER, <<"impersonate_user">>).
 
 -ifdef(TEST).
 -export([original_auth/1
         ,maybe_load_user_doc_by_username/2
         ,maybe_load_user_doc_via_reset_id/1
+        ,check_ui_url/1
         ,reset_id/1
         ]).
 -endif.
@@ -320,7 +325,7 @@ validate_recovery(Context) ->
     case cb_context:req_verb(Context) of
         ?HTTP_PUT ->
             Schema = <<"user_auth_recovery">>,
-            OnSuccess = fun find_user_for_password_recovery/1,
+            OnSuccess = fun check_ui_url/1,
             cb_context:validate_request_data(Schema, Context, OnSuccess);
         ?HTTP_POST ->
             Schema = <<"user_auth_recovery_reset">>,
@@ -678,6 +683,73 @@ maybe_update_claims(Context, _AllowedProxies) ->
         _ -> Context
     end.
 
+%% Nobody has to log in to ask for a reset, and whoever asks says where the link
+%% in the email leads. The link signs the user in, so it only ever leads to a UI
+%% that the system knows: one that the operator listed, or the whitelabel domain
+%% of the user's account or of an account above it. The account is not known yet
+%% here, and saying that it is another's would tell which accounts exist, so
+%% reset_refused/3 checks that.
+-spec check_ui_url(cb_context:context()) -> cb_context:context().
+check_ui_url(Context) ->
+    UIURL = kz_json:get_ne_binary_value(<<"ui_url">>, cb_context:req_data(Context)),
+    case lists:any(fun(Allowed) -> is_url_under(UIURL, Allowed) end, ?RESET_UI_URLS) of
+        'true' -> find_user_for_password_recovery(Context);
+        'false' -> check_whitelabel_ui_url(Context, UIURL, whitelabel_accounts(UIURL))
+    end.
+
+-spec check_whitelabel_ui_url(cb_context:context(), kz_term:ne_binary(), kz_term:ne_binaries()) -> cb_context:context().
+check_whitelabel_ui_url(Context, UIURL, []) ->
+    lager:error("no password reset is sent: ~s is not under a URL in password_reset_ui_urls of system_config/~s, or on a whitelabel domain"
+               ,[UIURL, ?CONFIG_CAT]
+               ),
+    Msg = kz_json:from_list([{<<"message">>, <<"Password resets are not sent for this UI">>}
+                            ,{<<"cause">>, UIURL}
+                            ]),
+    cb_context:add_validation_error(<<"ui_url">>, <<"forbidden">>, Msg, Context);
+check_whitelabel_ui_url(Context, _UIURL, AccountIds) ->
+    find_user_for_password_recovery(cb_context:store(Context, 'reset_ui_accounts', AccountIds)).
+
+%% The accounts that have the URL's host as their whitelabel domain. A domain
+%% does not say how its UI is served, and the link must not cross the network in
+%% the clear, so only https counts.
+-spec whitelabel_accounts(kz_term:ne_binary()) -> kz_term:ne_binaries().
+whitelabel_accounts(<<"https://", Rest/binary>>) ->
+    [Host | _] = binary:split(Rest, [<<"/">>, <<"?">>, <<"#">>]),
+    ViewOptions = [{'key', kz_term:to_lower_binary(Host)}],
+    case kz_datamgr:get_results(?KZ_ACCOUNTS_DB, ?LIST_BY_WHITELABEL_DOMAIN, ViewOptions) of
+        {'ok', JObjs} -> [kz_json:get_ne_binary_value([<<"value">>, <<"account_id">>], JObj) || JObj <- JObjs];
+        {'error', _Reason} ->
+            lager:error("failed to look up whitelabel domain ~s: ~p", [Host, _Reason]),
+            []
+    end;
+whitelabel_accounts(_URL) -> [].
+
+%% Whether the whitelabel domain the link leads to is for this account's users.
+-spec is_reset_ui_for(cb_context:context(), kz_term:ne_binary()) -> boolean().
+is_reset_ui_for(Context, AccountId) ->
+    case cb_context:fetch(Context, 'reset_ui_accounts') of
+        'undefined' -> 'true';
+        UIAccountIds ->
+            case kzd_accounts:fetch(AccountId) of
+                {'ok', Account} ->
+                    lists:any(fun(Id) -> lists:member(Id, UIAccountIds) end, [AccountId | kzd_accounts:tree(Account)]);
+                {'error', _} -> 'false'
+            end
+    end.
+
+%% The URL is compared as it is written and not parsed, because a browser may
+%% read an odd one in another way. What follows the allowed URL cannot be a part
+%% of the host name, as it could in `https://ui.example.com.attacker.net'.
+-spec is_url_under(kz_term:ne_binary(), kz_term:ne_binary()) -> boolean().
+is_url_under(URL, Allowed) ->
+    Base = kz_binary:strip_right(Allowed, $/),
+    Size = byte_size(Base),
+    case URL of
+        <<Base:Size/binary>> -> 'true';
+        <<Base:Size/binary, Next, _/binary>> -> lists:member(Next, "/?#");
+        _ -> 'false'
+    end.
+
 -spec find_user_for_password_recovery(cb_context:context()) -> cb_context:context().
 find_user_for_password_recovery(Context) ->
     JObj = cb_context:doc(Context),
@@ -763,7 +835,8 @@ signs_in_elsewhere(UserDoc) ->
 %%------------------------------------------------------------------------------
 %% @doc Why this user gets no password reset, if so. A reset ends in a token, so
 %% it asks for what a login does: a user and an account that are enabled, and a
-%% request that comes through a proxy that both allow.
+%% request that comes through a proxy that both allow. Its link must not lead to
+%% the whitelabel domain of an unrelated account either.
 %% @end
 %%------------------------------------------------------------------------------
 -spec reset_refused(cb_context:context(), kz_term:ne_binary(), kz_term:api_object()) -> kz_term:api_ne_binary().
@@ -777,6 +850,9 @@ reset_refused(Context, AccountId, UserDoc) ->
               }
              ,{fun() -> maybe_proxy_auth(ProxyIPs, kzd_accounts:allowed_proxy_ips(AccountId)) end
               ,<<"the request is not from a proxy the account allows">>
+              }
+             ,{fun() -> is_reset_ui_for(Context, AccountId) end
+              ,<<"the link would lead to the whitelabel domain of an unrelated account">>
               }
              ],
     case lists:dropwhile(fun({Allows, _}) -> Allows() end, Checks) of

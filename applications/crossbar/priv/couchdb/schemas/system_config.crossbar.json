@@ -159,6 +159,14 @@
             "description": "Password expiry from password creation time, in seconds",
             "type": "integer"
         },
+        "password_reset_ui_urls": {
+            "default": [],
+            "description": "the UIs that the link in a password reset email may lead to",
+            "items": {
+                "type": "string"
+            },
+            "type": "array"
+        },
         "port": {
             "default": 8000,
             "description": "Cleartext API port to bind to on startup",

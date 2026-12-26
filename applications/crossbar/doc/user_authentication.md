@@ -122,6 +122,21 @@ A user who may not sign in gets no email either, with the same response: the use
 
 A link works once, for as long as `reset_id_expiry_s` in `system_config/crossbar` says, an hour by default.
 
+The email's link leads to the `ui_url` of the request, and nobody has to log in to ask for one. So `ui_url` has to be the address of a UI that the system knows, or lie under it:
+
+- `https://` and the `domain` in the [whitelabel settings](ref/whitelabel.md) of the user's account, or of any account above it. This needs no other setting. If the domain belongs to an unrelated account, no email is sent, with the response for an unknown username.
+- One of the URLs in `password_reset_ui_urls` in `system_config/crossbar`, for the users of every account. The list is empty by default.
+
+Any other `ui_url` gets a 400. A UI that has no whitelabel domain, or is served over `http` or on a port that is not in the domain, has to be on the list. Enter its address as a user's browser shows it:
+
+```shell
+curl -v -X PATCH \
+    -H "X-Auth-Token: {AUTH_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d '{"data":{"default":{"password_reset_ui_urls":["https://ui.example.com"]}}}' \
+    http://{SERVER}:8000/v2/system_configs/crossbar
+```
+
 #### Schema
 
 Send a reset-your-password email via user credentials
