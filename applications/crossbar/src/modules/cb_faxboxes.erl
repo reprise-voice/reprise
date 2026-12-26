@@ -22,11 +22,18 @@
         ,delete/2
         ]).
 
+-ifdef(TEST).
+-export([validate_email_address/1]).
+-endif.
+
 -include("crossbar.hrl").
 
 -define(DEFAULT_FAX_SMTP_DOMAIN, <<"fax.example.com">>).
 
 -define(SMTP_EMAIL_FIELD, {<<"pvt_smtp_email_address">>, <<"custom_smtp_address">>}).
+
+%% The TXT record under a custom domain that names the account it belongs to
+-define(DOMAIN_PROOF, "_reprise-fax.").
 
 -define(METADATA_FIELDS, [?SMTP_EMAIL_FIELD]).
 
@@ -118,7 +125,7 @@ validate_faxbox(Context, Id, ?HTTP_GET) ->
 validate_faxbox(Context, Id, ?HTTP_POST) ->
     validate_email_address(update_faxbox(Id, Context));
 validate_faxbox(Context, Id, ?HTTP_PATCH) ->
-    validate_patch(crossbar_doc:patch_and_validate(Id, Context, fun update_faxbox/2));
+    validate_email_address(crossbar_doc:patch_and_validate(Id, Context, fun update_faxbox/2));
 validate_faxbox(Context, Id, ?HTTP_DELETE) ->
     delete_faxbox(Id, Context).
 
@@ -135,7 +142,7 @@ validate_email_address(Context) ->
 validate_email_address(Context, _ReqDoc, 'undefined') -> Context;
 validate_email_address(Context, ReqDoc, Email) ->
     case is_faxbox_email_global_unique(Email, kz_doc:id(ReqDoc)) of
-        'true' -> Context;
+        'true' -> validate_domain_owner(Context, Email);
         'false' ->
             cb_context:add_validation_error(<<"custom_smtp_email_address">>
                                            ,<<"unique">>
@@ -147,24 +154,56 @@ validate_email_address(Context, ReqDoc, Email) ->
                                            )
     end.
 
-%% doc is already patched from the request data
--spec validate_patch(cb_context:context()) -> cb_context:context().
-validate_patch(Context) ->
-    case is_email_unique(Context) of
+%%------------------------------------------------------------------------------
+%% @doc A faxbox gets the email to its custom domain, before an account whose
+%% realm is the same name would. So an account has to show that the domain is
+%% its own, with a TXT record that names the account. A domain the faxbox has
+%% already is not checked again.
+%% @end
+%%------------------------------------------------------------------------------
+-spec validate_domain_owner(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
+validate_domain_owner(Context, Email) ->
+    Domain = kz_term:to_lower_binary(Email),
+    AccountId = cb_context:account_id(Context),
+    case Domain =:= current_domain(Context)
+        orelse lists:member(AccountId, domain_proofs(Domain))
+    of
         'true' -> Context;
         'false' ->
+            Message = <<"to show that the domain is yours, add the TXT record "
+                       ,?DOMAIN_PROOF, Domain/binary, " with the value ", AccountId/binary
+                       ,", and try again. A new record can take some minutes to be seen"
+                      >>,
+            lager:info("no TXT record ~s~s for account ~s", [?DOMAIN_PROOF, Domain, AccountId]),
             cb_context:add_validation_error(<<"custom_smtp_email_address">>
-                                           ,<<"unique">>
-                                           ,<<"email address must be unique">>
+                                           ,<<"forbidden">>
+                                           ,kz_json:from_list(
+                                              [{<<"message">>, Message}
+                                              ,{<<"cause">>, Email}
+                                              ,{<<"txt_name">>, <<?DOMAIN_PROOF, Domain/binary>>}
+                                              ,{<<"txt_value">>, AccountId}
+                                              ])
                                            ,Context
                                            )
     end.
 
-is_email_unique(Context) ->
-    case kzd_faxbox:custom_smtp_email_address(cb_context:doc(Context)) of
-        'undefined' -> 'true';
-        CustomEmail -> is_faxbox_email_global_unique(CustomEmail, kz_doc:id(cb_context:doc(Context)))
+%% `validate_resource/2' stored the faxbox as it is in the database
+-spec current_domain(cb_context:context()) -> kz_term:api_ne_binary().
+current_domain(Context) ->
+    case cb_context:fetch(Context, <<"faxbox">>) of
+        'undefined' -> 'undefined';
+        Faxbox ->
+            case kzd_faxbox:custom_smtp_email_address(Faxbox) of
+                'undefined' -> 'undefined';
+                Email -> kz_term:to_lower_binary(Email)
+            end
     end.
+
+%% A TXT record is a list of strings, which the reader joins
+-spec domain_proofs(kz_term:ne_binary()) -> kz_term:binaries().
+domain_proofs(Domain) ->
+    {'ok', Records} = kz_network_utils:lookup_dns(<<?DOMAIN_PROOF, Domain/binary>>, 'txt'),
+    [kz_term:to_lower_binary(kz_binary:strip(iolist_to_binary(Record))) || Record <- Records].
 
 %%------------------------------------------------------------------------------
 %% @doc If the HTTP verb is PUT, execute the actual action, usually a db save.

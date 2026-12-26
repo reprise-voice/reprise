@@ -23,6 +23,8 @@ The Kazoo fax SMTP server is found by email servers by looking up the MX record 
 
 The `custom_smtp_email_address` is a configurable parameter on the faxbox. This is used when the owner of the faxbox wants to register a unique domain name for the smtp server MX record instead of generating an address from defaults.
 
+The account shows that the domain is its own with a TXT record named `_reprise-fax.` and the domain, whose value is the account's id. Without it Crossbar does not take the domain.
+
 #### Realm
 
 For simplicity, the accounts realm can also be used for white labeling the fax domain. This can be accomplished by registering a wildcard MX record for `*.yourdomain.com`. When the realm is used, the account is identified.
@@ -102,6 +104,7 @@ would have to add the following DNS entry:
 ```
 $ORIGIN mydomain.tld.
 myfax       CNAME   kazoo.io.
+_reprise-fax.myfax  TXT "{ACCOUNT_ID}"
 ```
 
 If user has many faxboxes they can also add wildcards for the fax domain.

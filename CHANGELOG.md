@@ -155,6 +155,13 @@ All notable changes to Reprise are recorded here. The format follows
   carrier credentials and the E911 addresses of customers. If a carrier URL in
   `system_config` points at your own proxy, add the CA of its certificate to
   the system's CA bundle. The proxy has to speak TLS 1.2 or 1.3.
+- A faxbox takes a custom email domain (`custom_smtp_email_address`) only when a
+  TXT record in the domain's DNS names the account. Any account could set any
+  domain that no other faxbox had, the realm of another account included, and
+  then got the documents that account's users emailed to be faxed. Faxboxes keep
+  the domains they have, so look for ones that are not the account's own. See
+  "Custom domain" in
+  [applications/crossbar/doc/faxboxes.md](applications/crossbar/doc/faxboxes.md).
 - Email is only sent through a relay whose TLS certificate is valid. This
   applies where `smtp_client` has `tls` set to `always` or `if_available`, or
   has `use_ssl` on. Any certificate used to do, so somebody who intercepted the
