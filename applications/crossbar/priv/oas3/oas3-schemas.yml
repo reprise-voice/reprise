@@ -12517,17 +12517,6 @@
       'description': crossbar.phone_numbers phonebook url
       'type': string
   'type': object
-'system_config.crossbar.phonebook':
-  'description': Schema for crossbar.phonebook system_config
-  'properties':
-    'enabled':
-      'default': false
-      'description': phonebook integration enabled
-      'type': boolean
-    'phonebook_url':
-      'description': the phonebook api url
-      'type': string
-  'type': object
 'system_config.crossbar.resources':
   'description': Schema for crossbar.resources system_config
   'properties':
@@ -15316,13 +15305,6 @@
       'default': false
       'description': omnipresence subscriptions sync enabled
       'type': boolean
-  'type': object
-'system_config.phonebook':
-  'description': Schema for phonebook system_config
-  'properties':
-    'url':
-      'description': The base URL of the 2600Hz phonebook service
-      'type': string
   'type': object
 'system_config.pivot':
   'description': Schema for pivot system_config

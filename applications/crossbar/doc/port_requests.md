@@ -715,7 +715,20 @@ curl -v -X DELETE \
 
 This API is an interface to Local Number Portability (LNP) service providers. During creating Port Request you can use this API to check if numbers are portable, determine their current carrier and which carriers they are portable to.
 
-LNP service providers can be carriers (like Bandwidth) or other services. Calling this API will query all these providers and perform an LNP lookup for all the numbers specified.
+The provider is the module named by `lnp_provider` in `system_config/number_manager`, or by the reseller's own setting. See [LNP lookups](../../../core/kazoo_numbers/doc/README.md#lnp-lookups) for the modules there are and what each can tell.
+
+What the provider does not know about a number is left out of the reply:
+
+Key | Description
+--- | -----------
+`carriers` | Carriers that were asked to take the number. `portability` is their answer. A super duper admin also gets the `name` of each, and the `reason` when it refuses the number and says why
+`losing_carrier` | The carrier that has the number now
+`losing_carrier.is_confirmed` | `false` when the provider could only tell which carrier the number was first given to. It may have been ported since
+`rate_center` | Where the number is
+
+When no provider is set up, the reply is a `503` with the message `no_lnp_provider`. When the provider could not be reached or refused the request, it is a `502`; what the provider said is in the message for a super duper admin, and in the log.
+
+A request can have 100 numbers. Each takes a token from the account's bucket for lookups, and the reply is a `429` when there are not enough. See [rate limiting](rate_limiting.md#number-portability-lookups).
 
 > POST /v2/accounts/{ACCOUNT_ID}/port_requests/lnp_lookup
 

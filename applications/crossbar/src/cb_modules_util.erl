@@ -43,15 +43,15 @@
         ,maybe_convert_numbers_to_list/1
         ]).
 
--export([phonebook_port_in/1
-        ,phonebook_comment/2
-        ,phonebook_lnp_lookup/1
-
-        ,should_send_to_phonebook/1
+-export([lnp_lookup/1
+        ,consume_lnp_tokens/2
         ]).
 
 -include("crossbar.hrl").
 -include_lib("kazoo_stdlib/include/kazoo_json.hrl").
+
+%% The key for these buckets in `system_config/token_buckets'.
+-define(LNP_LOOKUP_BUCKETS, <<"lnp_lookup">>).
 
 -type binding() :: {kz_term:ne_binary(), atom()}.
 -type bindings() :: [binding(),...].
@@ -103,31 +103,29 @@ cvs_from_request(ReqData, QueryString, CustomVars) ->
     kapps_call_util:filter_ccvs(kz_json:merge(CVs, QueryString)).
 
 %%------------------------------------------------------------------------------
-%% @doc
+%% @doc Ask the LNP provider about the numbers in the request.
 %% @end
 %%------------------------------------------------------------------------------
--spec phonebook_port_in(cb_context:context()) -> knm_phonebook:response().
-phonebook_port_in(Context) ->
-    knm_phonebook:maybe_create_port_in(cb_context:doc(Context), phonebook_options(Context)).
+-spec lnp_lookup(cb_context:context()) -> knm_gen_lnp:response().
+lnp_lookup(Context) ->
+    Numbers = kzd_lnp_lookup_req:numbers(cb_context:doc(Context)),
+    knm_gen_lnp:lookup(lnp_account_id(Context), Numbers).
 
--spec phonebook_comment(cb_context:context(), kz_json:objects()) -> knm_phonebook:response().
-phonebook_comment(Context, Comments) ->
-    knm_phonebook:maybe_add_comment(cb_context:doc(Context), Comments, phonebook_options(Context)).
+%%------------------------------------------------------------------------------
+%% @doc Take a token for each number to look up, as providers bill for each. The
+%% account's tokens for lookups are apart from those for its other requests.
+%% @end
+%%------------------------------------------------------------------------------
+-spec consume_lnp_tokens(cb_context:context(), non_neg_integer()) -> boolean().
+consume_lnp_tokens(Context, Count) ->
+    kz_buckets:consume_tokens(?LNP_LOOKUP_BUCKETS, lnp_account_id(Context), Count).
 
--spec phonebook_lnp_lookup(cb_context:context()) -> knm_phonebook:response().
-phonebook_lnp_lookup(Context) ->
-    knm_phonebook:lnp_lookup(cb_context:doc(Context), phonebook_options(Context)).
-
--spec should_send_to_phonebook(cb_context:context()) -> boolean().
-should_send_to_phonebook(Context) ->
-    knm_phonebook:should_send_to_phonebook(phonebook_options(Context)).
-
-phonebook_options(Context) ->
-    [{'auth_token', cb_context:auth_token(Context)}
-    ,{'port_authority_id', cb_context:fetch(Context, 'port_authority_id')}
-    ,{'master_account_id', cb_context:master_account_id(Context)}
-    ,{'user_agent', cb_context:req_header(Context, <<"User-Agent">>)}
-    ].
+-spec lnp_account_id(cb_context:context()) -> kz_term:api_ne_binary().
+lnp_account_id(Context) ->
+    case cb_context:account_id(Context) of
+        'undefined' -> cb_context:auth_account_id(Context);
+        AccountId -> AccountId
+    end.
 
 %%------------------------------------------------------------------------------
 %% @doc Generate an attachment name if one is not provided and ensure

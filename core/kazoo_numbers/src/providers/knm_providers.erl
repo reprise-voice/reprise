@@ -37,6 +37,9 @@
 -export([setup_number_context/1, setup_number_context/2]).
 
 -export([set_e911_provider/1, set_account_e911_provider/2]).
+-export([lnp_provider/1
+        ,set_lnp_provider/1, set_account_lnp_provider/2
+        ]).
 
 -define(CNAM_PROVIDER(AccountId)
        ,kapps_account_config:get_from_reseller(AccountId, ?KNM_CONFIG_CAT, <<"cnam_provider">>, <<"knm_cnam_notifier">>)
@@ -47,6 +50,9 @@
        ).
 -define(TCR_PROVIDER(AccountId)
        ,kapps_account_config:get_from_reseller(AccountId, ?KNM_CONFIG_CAT, <<"tcr_provider">>, 'undefined')
+       ).
+-define(LNP_PROVIDER(AccountId)
+       ,kapps_account_config:get_from_reseller(AccountId, ?KNM_CONFIG_CAT, <<"lnp_provider">>, 'undefined')
        ).
 
 -define(SYSTEM_PROVIDERS, kapps_config:get_ne_binaries(?KNM_CONFIG_CAT, <<"providers">>)).
@@ -703,26 +709,51 @@ filter_available_features(Features, _) -> Features.
 
 -spec set_e911_provider(module() | kz_term:ne_binary()) -> 'ok'.
 set_e911_provider(ProviderModule) ->
-    'true' = validate_provider_module(ProviderModule),
+    'true' = validate_provider_module(ProviderModule, 'knm_gen_provider'),
     _ = kapps_config:set_default(?KNM_CONFIG_CAT, <<"e911_provider">>, kz_term:to_binary(ProviderModule)),
     io:format('user', "set E911 provider to ~s~n", [ProviderModule]).
 
 -spec set_account_e911_provider(module() | kz_term:ne_binary(), kz_term:ne_binary()) -> 'ok'.
 set_account_e911_provider(ProviderModule, <<AccountId/binary>>) ->
     ResellerId = reseller_id(AccountId),
-    'true' = validate_provider_module(ProviderModule),
+    'true' = validate_provider_module(ProviderModule, 'knm_gen_provider'),
     _ = kapps_account_config:set(ResellerId, ?KNM_CONFIG_CAT, <<"e911_provider">>, kz_term:to_binary(ProviderModule)),
     io:format('user'
              ,"set E911 provider for account ~s (reseller ~s) to ~s~n"
              ,[AccountId, ResellerId, ProviderModule]
              ).
 
-%% ensure module exports required knm_gen_provider callbacks
-validate_provider_module(ProviderModule) ->
+%%------------------------------------------------------------------------------
+%% @doc The module that looks up numbers for an account that may port them in.
+%% @see knm_gen_lnp
+%% @end
+%%------------------------------------------------------------------------------
+-spec lnp_provider(kz_term:api_ne_binary()) -> kz_term:api_ne_binary().
+lnp_provider(AccountId) ->
+    ?LNP_PROVIDER(AccountId).
+
+-spec set_lnp_provider(module() | kz_term:ne_binary()) -> 'ok'.
+set_lnp_provider(ProviderModule) ->
+    'true' = validate_provider_module(ProviderModule, 'knm_gen_lnp'),
+    _ = kapps_config:set_default(?KNM_CONFIG_CAT, <<"lnp_provider">>, kz_term:to_binary(ProviderModule)),
+    io:format('user', "set LNP provider to ~s~n", [ProviderModule]).
+
+-spec set_account_lnp_provider(module() | kz_term:ne_binary(), kz_term:ne_binary()) -> 'ok'.
+set_account_lnp_provider(ProviderModule, <<AccountId/binary>>) ->
+    ResellerId = reseller_id(AccountId),
+    'true' = validate_provider_module(ProviderModule, 'knm_gen_lnp'),
+    _ = kapps_account_config:set(ResellerId, ?KNM_CONFIG_CAT, <<"lnp_provider">>, kz_term:to_binary(ProviderModule)),
+    io:format('user'
+             ,"set LNP provider for account ~s (reseller ~s) to ~s~n"
+             ,[AccountId, ResellerId, ProviderModule]
+             ).
+
+%% ensure module exports the required callbacks of the behaviour
+validate_provider_module(ProviderModule, Behaviour) ->
     Module = kz_module:ensure_loaded(ProviderModule),
 
-    RequiredCallbacks = knm_gen_provider:behaviour_info('callbacks')
-        -- knm_gen_provider:behaviour_info('optional_callbacks'),
+    RequiredCallbacks = Behaviour:behaviour_info('callbacks')
+        -- Behaviour:behaviour_info('optional_callbacks'),
 
     'true' = lists:all(fun({F, A}) -> kz_module:is_exported(Module, F, A) end, RequiredCallbacks).
 
