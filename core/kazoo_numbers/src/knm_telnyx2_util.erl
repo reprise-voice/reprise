@@ -389,7 +389,8 @@ is_suggestion(Error) ->
 %% @doc Drop search results that are not priced the way the system expects.
 %%
 %% v2 reports pricing per result under `cost_information', and as strings
-%% rather than the floats v1 put at the top level.
+%% rather than the floats v1 put at the top level. Other lists, such as the
+%% numbers on the Telnyx account, have no pricing and are left alone.
 %% @end
 %%------------------------------------------------------------------------------
 -spec maybe_filter_rates(kz_json:object()) -> kz_json:object().
@@ -405,8 +406,10 @@ maybe_filter_rates(JObj, 'true') ->
         Data ->
             Results = [Result
                        || Result <- Data,
-                          cost(Result, <<"upfront_cost">>) == UpfrontCost,
-                          cost(Result, <<"monthly_cost">>) == MonthlyCost
+                          'undefined' =:= kz_json:get_value(<<"cost_information">>, Result)
+                              orelse (cost(Result, <<"upfront_cost">>) == UpfrontCost
+                                      andalso cost(Result, <<"monthly_cost">>) == MonthlyCost
+                                     )
                       ],
             lager:debug("kept ~p of ~p results after rate filtering", [length(Results), length(Data)]),
             kz_json:set_value(<<"data">>, Results, JObj)

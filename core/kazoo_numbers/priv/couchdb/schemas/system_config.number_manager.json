@@ -156,6 +156,10 @@
             "description": "default value for 'force_outbound' for port_out numbers only",
             "type": "boolean"
         },
+        "lnp_provider": {
+            "description": "module that looks up whether numbers can be ported in and which carrier has them, such as knm_telnyx2_lnp",
+            "type": "string"
+        },
         "local_feature_override": {
             "default": false,
             "description": "overrides the filtering of external features for local numbers",

@@ -238,14 +238,7 @@ create(Context) ->
 
 -spec create(cb_context:context(), {kz_term:ne_binary(), kz_term:ne_binaries()}) -> cb_context:context().
 create(Context, {<<"port_requests">>, _}) ->
-    NewComments = cb_context:fetch(Context, 'req_comments', []),
-    case cb_modules_util:phonebook_comment(Context, NewComments) of
-        {'ok', _} ->
-            crossbar_doc:save(Context);
-        {'error', _} ->
-            Context1 = cb_context:store(Context, 'req_comments', []),
-            cb_context:add_system_error('datastore_fault', <<"unable to submit comment to carrier">>, Context1)
-    end;
+    crossbar_doc:save(Context);
 create(Context, _Resource) ->
     Doc = cb_context:doc(Context),
     Comments = kzd_comments:comments(Doc),

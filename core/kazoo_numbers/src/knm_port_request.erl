@@ -367,7 +367,7 @@ attempt_transition(PortReq, Metadata, ToState) ->
 -spec attempt_transition(kz_json:object(), transition_metadata(), kz_term:ne_binary(), kz_term:proplist()) -> transition_response().
 attempt_transition(PortReq, Metadata, ToState, Options) ->
     PortAuthority = maybe_find_port_authority(PortReq, Options),
-    case is_user_allowed_to_move_state(PortReq, Metadata, ToState, PortAuthority, Options) of
+    case is_user_allowed_to_move_state(PortReq, Metadata, ToState, PortAuthority) of
         'true' -> maybe_transition(PortReq, Metadata, ToState);
         'false' ->
             {'error', 'user_not_allowed'}
@@ -383,20 +383,20 @@ maybe_find_port_authority(PortReq, Options) ->
             PortAuthority
     end.
 
--spec is_user_allowed_to_move_state(kz_json:object(), transition_metadata(), kz_term:ne_binary(), kz_term:api_ne_binary(), kz_term:proplist()) ->
+-spec is_user_allowed_to_move_state(kz_json:object(), transition_metadata(), kz_term:ne_binary(), kz_term:api_ne_binary()) ->
           boolean().
-is_user_allowed_to_move_state(PortReq, #{}, ToState, _, _)
+is_user_allowed_to_move_state(PortReq, #{}, ToState, _)
   when ToState =:= ?PORT_UNCONFIRMED;
        ToState =:= ?PORT_SUBMITTED ->
     lager:debug("allowing change state from ~s to ~s", [ToState, current_state(PortReq)]),
     'true';
-is_user_allowed_to_move_state(PortReq, #{}, _, 'undefined', _) ->
+is_user_allowed_to_move_state(PortReq, #{}, _, 'undefined') ->
     lager:debug("port authority id is missing, disallowing state change for port ~s", [kz_doc:id(PortReq)]),
     {'false', <<"port_authority_id is missing">>};
-is_user_allowed_to_move_state(PortReq, #{auth_account_id := 'undefined'}, _, _, _) ->
+is_user_allowed_to_move_state(PortReq, #{auth_account_id := 'undefined'}, _, _) ->
     lager:debug("auth account is is missing, disallowing state change for port ~s", [kz_doc:id(PortReq)]),
     'false';
-is_user_allowed_to_move_state(PortReq, #{auth_account_id := AuthAccountId}, ?PORT_CANCELED, PortAuthority, _) ->
+is_user_allowed_to_move_state(PortReq, #{auth_account_id := AuthAccountId}, ?PORT_CANCELED, PortAuthority) ->
     lager:debug("checking auth_account_id ~s can cancel the port with state ~s"
                ,[AuthAccountId, current_state(PortReq)]
                ),
@@ -405,18 +405,7 @@ is_user_allowed_to_move_state(PortReq, #{auth_account_id := AuthAccountId}, ?POR
                 andalso kzd_accounts:is_in_account_hierarchy(AuthAccountId, kz_doc:account_id(PortReq), 'true')
                )
         orelse kz_services_reseller:get_id('undefined') =:= AuthAccountId; %% checks if superduper
-is_user_allowed_to_move_state(PortReq, #{auth_account_id := AuthAccountId}, ?PORT_REJECTED, PortAuthority, Options) ->
-    case props:is_true('is_phonebook', Options, 'false') of
-        'true' ->
-            lager:debug("phonebook is requesting to reject the port, allowing"),
-            'true';
-        'false' ->
-            lager:debug("checking auth_account_id ~s is allowed to reject port in ~s state"
-                       ,[AuthAccountId, current_state(PortReq)]
-                       ),
-            is_user_allowed_to_move_state(AuthAccountId, PortAuthority)
-    end;
-is_user_allowed_to_move_state(PortReq, #{auth_account_id := AuthAccountId}, _ToState, PortAuthority, _) ->
+is_user_allowed_to_move_state(PortReq, #{auth_account_id := AuthAccountId}, _ToState, PortAuthority) ->
     lager:debug("checking auth_account_id ~s is allowed change state from ~s to ~s"
                ,[AuthAccountId, current_state(PortReq), _ToState]
                ),

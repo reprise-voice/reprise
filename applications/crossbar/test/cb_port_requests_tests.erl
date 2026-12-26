@@ -31,7 +31,7 @@ port_requests_test_() ->
     {'setup'
     ,fun setup/0
     ,fun(_) -> meck:unload() end
-    ,[{Name, ?_test(Test())} || {Name, Test} <- ownership() ++ state() ++ numbers() ++ comments() ++ private_comments() ++ attachments()]
+    ,[{Name, ?_test(Test())} || {Name, Test} <- ownership() ++ state() ++ numbers() ++ comments() ++ private_comments() ++ attachments() ++ lookups()]
     }.
 
 %% The requests of all accounts are in one database.
@@ -218,12 +218,96 @@ attachments() ->
          }
         ].
 
+%% Numbers are looked up by the provider of the account that asks.
+lookups() ->
+    Ask = fun(Numbers, IsAdmin) ->
+                  Data = kz_json:from_list([{<<"numbers">>, Numbers}]),
+                  Tokens = [<<"lnp_lookup">>],
+                  C = cb_context:store(context(<<"POST">>, ?ACCOUNT_ID, Tokens, Data), 'is_superduper_admin', IsAdmin),
+                  validate(C, Tokens, <<"unconfirmed">>)
+          end,
+    Lookup = fun(Answer, IsAdmin) ->
+                     meck:expect('knm_gen_lnp', 'lookup'
+                                ,fun(?ACCOUNT_ID, [?NUMBER]) -> Answer end
+                                ),
+                     cb_port_requests:post(Ask([<<"4155550190">>], IsAdmin), <<"lnp_lookup">>)
+             end,
+    Refused = fun(Carrier) ->
+                      Number = kz_json:from_list([{<<"carriers">>, [kz_json:from_list(Carrier)]}
+                                                 ,{<<"losing_carrier">>, kz_json:from_list([{<<"name">>, <<"Comcast">>}])}
+                                                 ]),
+                      kz_json:from_list([{<<"numbers">>, kz_json:from_list([{?NUMBER, Number}])}])
+              end,
+    ByTelnyx = Refused([{<<"name">>, <<"telnyx2">>}, {<<"portability">>, 'false'}, {<<"reason">>, <<"No coverage">>}]),
+    [{"a lookup answers what the provider found"
+     ,fun() ->
+              Found = kz_json:from_list([{<<"numbers">>, numbers([?NUMBER])}]),
+              Context = Lookup({'ok', Found}, 'false'),
+              ?assertEqual('success', cb_context:resp_status(Context)),
+              ?assertEqual(Found, cb_context:resp_data(Context))
+      end
+     }
+    ,{"an admin is told which carrier refuses a number, and why"
+     ,fun() -> ?assert(kz_json:are_equal(ByTelnyx, cb_context:resp_data(Lookup({'ok', ByTelnyx}, 'true')))) end
+     }
+    ,{"others are told only that it is refused"
+     ,fun() ->
+              Expected = Refused([{<<"portability">>, 'false'}]),
+              ?assert(kz_json:are_equal(Expected, cb_context:resp_data(Lookup({'ok', ByTelnyx}, 'false'))))
+      end
+     }
+    ,{"only an admin is told what the provider said went wrong"
+     ,fun() ->
+              Said = fun(IsAdmin) ->
+                             Context = Lookup({'error', {'unauthenticated', <<"bad key">>}}, IsAdmin),
+                             kz_json:get_value(<<"message">>, cb_context:resp_data(Context))
+                     end,
+              ?assertEqual(<<"bad key">>, Said('true')),
+              ?assertEqual(<<"the numbers could not be looked up">>, Said('false'))
+      end
+     }
+    ,{"each number costs a token of the account, once"
+     ,fun() ->
+              Context = Ask([<<"4155550190">>, ?NUMBER, <<"4155550191">>], 'false'),
+              ?assertEqual('success', cb_context:resp_status(Context)),
+              ?assertEqual(2, meck:capture('last', 'kz_buckets', 'consume_tokens', [<<"lnp_lookup">>, ?ACCOUNT_ID, '_'], 3))
+      end
+     }
+    ,{"a lookup is refused without tokens for it"
+     ,fun() ->
+              meck:expect('kz_buckets', 'consume_tokens', fun(_, _, _) -> 'false' end),
+              Context = Ask([?NUMBER], 'false'),
+              meck:expect('kz_buckets', 'consume_tokens', fun(_, _, _) -> 'true' end),
+              ?assertEqual({'error', 429}, {cb_context:resp_status(Context), cb_context:resp_error_code(Context)})
+      end
+     }
+    ,{"a lookup takes 100 numbers and no more"
+     ,fun() ->
+              Many = [<<"+1415555", (integer_to_binary(N))/binary>> || N <- lists:seq(1000, 1100)],
+              ?assertEqual('success', cb_context:resp_status(Ask(tl(Many), 'false'))),
+              ?assertEqual({'error', 400}, begin C = Ask(Many, 'false'), {cb_context:resp_status(C), cb_context:resp_error_code(C)} end)
+      end
+     }
+     | [{"a lookup fails " ++ When
+        ,fun() ->
+                 Context = Lookup({'error', Error}, 'false'),
+                 ?assertEqual({'error', Code, Name}
+                             ,{cb_context:resp_status(Context), cb_context:resp_error_code(Context), cb_context:resp_error_msg(Context)}
+                             )
+         end
+        }
+        || {When, Error, Code, Name} <- [{"when there is no provider", 'no_provider', 503, <<"no_lnp_provider">>}
+                                        ,{"when the provider does", {'unauthenticated', <<"bad key">>}, 502, <<"bad_gateway">>}
+                                        ]
+       ]
+    ].
+
 %%%=============================================================================
 %%% A request, as Crossbar validates it
 %%%=============================================================================
 setup() ->
     meck:new(['kz_datamgr', 'kzd_port_requests', 'kzd_users', 'kzd_accounts', 'kz_services_reseller'
-             ,'knm_port_request', 'knm_numbers', 'kapps_config', 'crossbar_services'
+             ,'knm_port_request', 'knm_numbers', 'knm_gen_lnp', 'kapps_config', 'crossbar_services', 'kz_buckets'
              ]
             ,['passthrough']
             ),
@@ -232,6 +316,7 @@ setup() ->
     meck:expect('kapps_config', 'get_binary', fun(_, _) -> 'undefined' end),
     meck:expect('kapps_config', 'get_ne_binary', fun(_, _, Default) -> Default end),
     meck:expect('kapps_config', 'get_ne_binary', fun(_, _, Default, _) -> Default end),
+    meck:expect('kz_buckets', 'consume_tokens', fun(_, _, _) -> 'true' end),
     meck:expect('kzd_port_requests', 'find_port_authority', fun(_) -> ?PARENT_ID end),
     meck:expect('kz_services_reseller', 'get_id', fun(_) -> <<"master">> end),
     meck:expect('kzd_accounts', 'is_in_account_hierarchy', fun(_, _, _) -> 'true' end),

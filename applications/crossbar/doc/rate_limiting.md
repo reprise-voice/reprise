@@ -159,3 +159,19 @@ So a configuration to make all quickcall requests cost 20 tokens would look like
              }
          }
         }
+
+##### Number portability lookups
+
+Providers bill for each number that is looked up. `POST /v2/accounts/{ACCOUNT_ID}/port_requests/lnp_lookup` therefore takes a token for each number, on top of the cost of the request. These tokens are in a bucket of their own for each account, which is configured in `token_buckets` under `lnp_lookup`. To let an account look up 500 numbers an hour:
+
+    {"_id":"token_buckets"
+     ,"default":{
+         "lnp_lookup":{
+             "max_bucket_tokens":500
+             ,"tokens_fill_rate":500
+             ,"tokens_fill_time":"hour"
+         }
+     }
+    }
+
+`max_bucket_tokens` should be 100 or more, which is how many numbers a request can have. Each Crossbar node counts for itself.

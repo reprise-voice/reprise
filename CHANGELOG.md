@@ -8,6 +8,15 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Added
 
+- `kazoo_numbers`: `lnp_provider` in `system_config/number_manager`, or a
+  reseller's own, names the module that looks up numbers for a port request:
+  whether they can be ported and which carrier has them. `knm_telnyx2_lnp` asks
+  Telnyx. There is no default. See "LNP lookups" in
+  [core/kazoo_numbers/doc/README.md](core/kazoo_numbers/doc/README.md).
+- `crossbar`: a portability lookup takes at most 100 numbers, and a token of
+  the account for each, from the `lnp_lookup` buckets in
+  `system_config/token_buckets`. Only super duper admins are told which carrier
+  was asked and what it said.
 - `callcenter`: a `wallboards` Crossbar API, which stores the settings of the
   screens that show live queues to a room: the queues, the numbers and the
   limits at which they change colour. See
@@ -217,6 +226,13 @@ All notable changes to Reprise are recorded here. The format follows
   senders who are not allowed (`smtp_refusals_logged_per_hour` in
   `system_config/fax`). Each such email used to leave one, so anybody who could
   reach the SMTP server could fill the account's database.
+
+### Removed
+
+- The client of 2600Hz's phonebook service, which is private to 2600Hz: port
+  requests and their comments are no longer sent to it, and it no longer looks
+  up numbers. `system_config/crossbar.phonebook` and `system_config/phonebook`
+  are not read any more and can be deleted. It was off unless enabled.
 
 ### Fixed
 
