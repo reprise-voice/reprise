@@ -196,6 +196,12 @@
             "description": "fax smtp port",
             "type": "integer"
         },
+        "smtp_refusals_logged_per_hour": {
+            "default": 20,
+            "description": "how many emails an hour from senders who are not allowed are saved in an account's database",
+            "minimum": 1,
+            "type": "integer"
+        },
         "smtp_sessions": {
             "default": 50,
             "description": "fax smtp sessions",

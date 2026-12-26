@@ -53,6 +53,12 @@ If the `realm` matches the domain part, the the `from` header in the email messa
 
 If no matches are found for the `from` email address in either user or `smtp_permissions_list`, the email is rejected with a `554 not allowed` SMTP error.
 
+If the database does not answer one of these lookups, the email is answered with a `451` error, so that the sender's mail server tries again.
+
+#### Refused Senders
+
+A refused email leaves a document in the account's database, which `GET /v2/accounts/{ACCOUNT_ID}/faxes/smtplog` lists. Anybody can send one, so an account gets `smtp_refusals_logged_per_hour` of those from senders who are not allowed, 20 unless `system_config/fax` says otherwise. Each node counts its own. The rest are only in the node's log. What goes wrong after the sender was found to be allowed is always saved.
+
 #### Allowed Senders
 
 Each entry of the faxbox's `smtp_permission_list` is one of these:

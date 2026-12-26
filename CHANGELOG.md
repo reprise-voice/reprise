@@ -195,9 +195,16 @@ All notable changes to Reprise are recorded here. The format follows
   is not a valid expression is skipped, where it used to end the SMTP session.
   See "Allowed Senders" in
   [applications/fax/doc/faxbox.md](applications/fax/doc/faxbox.md).
+- Email to fax: an account gets at most 20 documents an hour about emails from
+  senders who are not allowed (`smtp_refusals_logged_per_hour` in
+  `system_config/fax`). Each such email used to leave one, so anybody who could
+  reach the SMTP server could fill the account's database.
 
 ### Fixed
 
+- Email to fax: an email that arrives while the database does not answer gets a
+  451 error, so that the sender's mail server tries again. It used to get
+  `554 Not Found`, and the sender was told that a correct address does not exist.
 - `GET /v2/accounts/{id}/queues/{id}/status` no longer answers `304 Not
   Modified` when the queue's callers or agents have changed. Its `ETag` was the
   revision of the queue document, so a browser that had cached one answer kept
