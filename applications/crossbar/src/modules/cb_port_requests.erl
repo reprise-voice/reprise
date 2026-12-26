@@ -284,13 +284,58 @@ validate_port_request(Context, Id, ?HTTP_GET) ->
 validate_port_request(Context, Id, ?HTTP_POST) ->
     update(Context, Id);
 validate_port_request(Context, Id, ?HTTP_PATCH) ->
-    ValidateFun = fun (_PortId, C) ->
-                          OnSuccess = fun(InnerC) -> validate_port_comments(InnerC, fun kz_term:identity/1) end,
-                          cb_context:validate_request_data(?SCHEMA, C, OnSuccess)
-                  end,
-    crossbar_doc:patch_and_validate(Id, Context, ValidateFun);
+    patch_port_request(open_port_request(Context, Id), Id);
 validate_port_request(Context, Id, ?HTTP_DELETE) ->
     is_deletable(load_port_request(Context, Id)).
+
+-spec patch_port_request(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
+patch_port_request(Context, Id) ->
+    case cb_context:resp_status(Context) of
+        'success' -> patch_port_request(Context, Id, can_patch_port_request(Context));
+        _ -> Context
+    end.
+
+-spec patch_port_request(cb_context:context(), kz_term:ne_binary(), boolean()) -> cb_context:context().
+patch_port_request(Context, Id, 'true') ->
+    OnSuccess = fun(C) -> validate_port_comments(C, fun(C1) -> check_added_numbers(C1, Id) end) end,
+    ValidateFun = fun(_PortId, C) -> cb_context:validate_request_data(?SCHEMA, C, OnSuccess) end,
+    crossbar_doc:patch_and_validate_doc(Id, Context, ValidateFun);
+patch_port_request(Context, _Id, 'false') ->
+    not_in_current_state(Context).
+
+%%------------------------------------------------------------------------------
+%% @doc A request that was submitted is for the port authority to change. The
+%% account it belongs to can still comment on it.
+%% @end
+%%------------------------------------------------------------------------------
+-spec can_patch_port_request(cb_context:context()) -> boolean().
+can_patch_port_request(Context) ->
+    is_only_comments(cb_context:req_data(Context))
+        orelse cb_context:fetch(Context, 'is_port_authority', 'false')
+        orelse can_update_port_request(Context).
+
+-spec is_only_comments(kz_json:object()) -> boolean().
+is_only_comments(ReqData) ->
+    Ignored = [<<"comments">>, <<"reason">> | knm_port_request:public_fields()],
+    kz_json:is_empty(kz_json:delete_keys(Ignored, kz_doc:public_fields(ReqData))).
+
+%%------------------------------------------------------------------------------
+%% @doc The numbers a PATCH adds get the check that those of a new request get.
+%% @end
+%%------------------------------------------------------------------------------
+-spec check_added_numbers(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
+check_added_numbers(Context, Id) ->
+    Before = kzd_port_requests:numbers(cb_context:fetch(Context, 'db_doc'), kz_json:new()),
+    After = kzd_port_requests:numbers(cb_context:doc(Context), kz_json:new()),
+    check_numbers_portability(Context, Id, kz_json:get_keys(After) -- kz_json:get_keys(Before)).
+
+-spec check_numbers_portability(cb_context:context(), kz_term:api_ne_binary(), kz_term:ne_binaries()) ->
+          cb_context:context().
+check_numbers_portability(Context, Id, Numbers) ->
+    lists:foldl(fun(Number, ContextAcc) -> check_number_portability(Id, Number, ContextAcc) end
+               ,Context
+               ,Numbers
+               ).
 
 -spec validate(cb_context:context(), path_token(), path_token()) ->
           cb_context:context().
@@ -324,7 +369,20 @@ validate(Context, Id, ?PATH_TOKEN_TIMELINE) ->
 validate_attachments(Context, Id, ?HTTP_GET) ->
     summary_attachments(Context, Id);
 validate_attachments(Context, Id, ?HTTP_PUT) ->
-    read(Context, Id).
+    Context1 = is_replaceable(load_port_request(Context, Id), new_attachment_name(Context)),
+    case cb_context:resp_status(Context1) of
+        'success' -> read(Context, Id);
+        _ -> Context1
+    end.
+
+%% The name `put/3' saves the attachment under.
+-spec new_attachment_name(cb_context:context()) -> kz_term:api_ne_binary().
+new_attachment_name(Context) ->
+    case cb_context:req_files(Context) of
+        [{Filename, FileJObj}] when Filename =/= 'undefined', Filename =/= <<>> ->
+            cb_modules_util:attachment_name(Filename, kz_json:get_value([<<"headers">>, <<"content_type">>], FileJObj));
+        _ -> 'undefined'
+    end.
 
 -spec validate(cb_context:context(), path_token(), path_token(), path_token()) ->
           cb_context:context().
@@ -336,7 +394,7 @@ validate(Context, Id, ?PORT_ATTACHMENT, AttachmentId) ->
 validate_attachment(Context, Id, AttachmentId, ?HTTP_GET) ->
     load_attachment(Id, AttachmentId, Context);
 validate_attachment(Context, Id, AttachmentId, ?HTTP_POST) ->
-    load_attachment(Id, AttachmentId, Context);
+    is_replaceable(load_attachment(Id, AttachmentId, Context), AttachmentId);
 validate_attachment(Context, Id, AttachmentId, ?HTTP_DELETE) ->
     is_deletable(load_attachment(Id, AttachmentId, Context)).
 
@@ -484,8 +542,8 @@ save_and_send_comments(Context, _, []) ->
     Context1 = save(Context),
     case cb_context:resp_status(Context1) of
         'success' ->
-            Doc = cb_context:doc(Context1),
-            cb_context:set_resp_data(Context1, knm_port_request:public_fields(Doc));
+            RespData = filter_private_comments(Context1, knm_port_request:public_fields(cb_context:doc(Context1))),
+            cb_context:set_resp_data(Context1, RespData);
         _ ->
             Context1
     end;
@@ -683,8 +741,7 @@ fix_phonebook_comments(Comment) ->
 %%------------------------------------------------------------------------------
 -spec load_port_request(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
 load_port_request(Context, Id) ->
-    Context1 = cb_context:set_db_name(Context, ?KZ_PORT_REQUESTS_DB),
-    Context2 = crossbar_doc:load(Id, Context1, ?TYPE_CHECK_OPTION(?TYPE_PORT_REQUEST)),
+    Context2 = open_port_request(Context, Id),
     case cb_context:resp_status(Context2) =:= 'success' of
         'false' -> Context2;
         'true' ->
@@ -696,6 +753,48 @@ load_port_request(Context, Id) ->
             cb_context:set_doc(Context2, kzd_port_requests:set_comments(Doc, Comments))
     end.
 
+%%------------------------------------------------------------------------------
+%% @doc The port requests of all accounts are in one database, so finding a
+%% request there does not mean that this account may have it. One that it may
+%% not have is answered as one that does not exist.
+%% @end
+%%------------------------------------------------------------------------------
+-spec open_port_request(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
+open_port_request(Context, Id) ->
+    Context1 = cb_context:set_db_name(Context, ?KZ_PORT_REQUESTS_DB),
+    Context2 = crossbar_doc:load(Id, Context1, ?TYPE_CHECK_OPTION(?TYPE_PORT_REQUEST)),
+    case cb_context:resp_status(Context2) =/= 'success'
+        orelse is_port_request_visible(Context2, cb_context:doc(Context2))
+    of
+        'true' -> Context2;
+        'false' ->
+            lager:info("port request ~s belongs to ~s, refusing it to ~s"
+                      ,[Id, kz_doc:account_id(cb_context:doc(Context2)), cb_context:account_id(Context2)]
+                      ),
+            crossbar_doc:handle_datamgr_errors('not_found', Id, Context1)
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc The account in the path has the request when it, or an account under
+%% it, made the request. The port authority has it through any account.
+%% @end
+%%------------------------------------------------------------------------------
+-spec is_port_request_visible(cb_context:context(), kz_json:object()) -> boolean().
+is_port_request_visible(Context, PortRequest) ->
+    AuthAccountId = cb_context:auth_account_id(Context),
+    AccountId = case cb_context:account_id(Context) of
+                    'undefined' -> AuthAccountId;
+                    Id -> Id
+                end,
+    AccountId =:= kz_doc:account_id(PortRequest)
+        orelse lists:member(AccountId, kzd_accounts:tree(PortRequest))
+        orelse is_account(AuthAccountId, kzd_port_requests:pvt_port_authority(PortRequest))
+        orelse cb_context:is_superduper_admin(Context).
+
+-spec is_account(kz_term:api_ne_binary(), kz_term:api_ne_binary()) -> boolean().
+is_account('undefined', _) -> 'false';
+is_account(AccountId, OtherId) -> AccountId =:= OtherId.
+
 -spec patch_then_validate_then_maybe_transition(cb_context:context(), kz_term:ne_binary(), kz_term:ne_binary()) ->
           cb_context:context().
 patch_then_validate_then_maybe_transition(Context, PortId, ToState) ->
@@ -706,13 +805,13 @@ patch_then_validate_then_maybe_transition(Context, PortId, ToState) ->
                           cb_context:validate_request_data(?SCHEMA, C, OnSuccess)
                   end,
     Comments = kzd_port_requests:comments(cb_context:req_data(Context), []),
-    Setters = [{fun cb_context:store/3, 'req_comments', Comments}
-              ,{fun cb_context:set_db_name/2, ?KZ_PORT_REQUESTS_DB}
-              ],
-    Context1 = cb_context:setters(Context, Setters),
-    LoadOptions = ?TYPE_CHECK_OPTION(?TYPE_PORT_REQUEST),
-    %% patch_and_validate always calls ValidateFun even if it fails to load the doc!
-    crossbar_doc:patch_and_validate(PortId, set_port_authority(Context1), ValidateFun, LoadOptions).
+    Context1 = cb_context:store(Context, 'req_comments', Comments),
+    Context2 = open_port_request(set_port_authority(Context1), PortId),
+    %% patch_and_validate_doc calls ValidateFun even if the doc was not loaded!
+    case cb_context:resp_status(Context2) of
+        'success' -> crossbar_doc:patch_and_validate_doc(PortId, Context2, ValidateFun);
+        _ -> Context2
+    end.
 
 -spec validate_lnp_lookup(cb_context:context()) -> cb_context:context().
 validate_lnp_lookup(Context) ->
@@ -733,16 +832,15 @@ validate_lnp_lookup(Context) ->
 -spec validate_port_comments(cb_context:context(), fun((cb_context:context()) -> cb_context:context())) ->
           cb_context:context().
 validate_port_comments(Context, OnSuccess) ->
-    %% this function is not guaranties to be called ONLY if resp_status is success,
-    %% read the caller funs comment, we may end up with failed load and if validation passes, this function will be
-    %% called. We have no way to check if load in patch_and_validate was successful or not.
     validate_port_comments(Context, OnSuccess, get_new_comments(Context)).
 
 -spec validate_port_comments(cb_context:context(), fun((cb_context:context()) -> cb_context:context()), kz_json:objects()) ->
           cb_context:context().
 validate_port_comments(Context, OnSuccess, []) ->
+    %% the saved ones and not the request's: they were not validated, and can
+    %% leave out what others wrote
     Doc = cb_context:doc(Context),
-    Comments = kzd_port_requests:comments(Doc, []),
+    Comments = kzd_port_requests:comments(cb_context:fetch(Context, 'db_doc'), []),
     NewDoc = kzd_port_requests:set_comments(Doc, cb_comments:sort(Comments)),
     OnSuccess(cb_context:set_doc(Context, NewDoc));
 validate_port_comments(Context, OnSuccess, NewComments) ->
@@ -867,6 +965,24 @@ is_deletable(Context, _PortState) ->
     lager:debug("port is in state ~s, can't modify", [_PortState]),
     Msg = <<"port request is not modifiable in this state">>,
     cb_context:add_system_error('invalid_method', Msg, Context).
+
+%%------------------------------------------------------------------------------
+%% @doc The documents of a request that was submitted are what the port
+%% authority works from, so only it replaces one, whether by its name or by
+%% adding another of the same name.
+%% @end
+%%------------------------------------------------------------------------------
+-spec is_replaceable(cb_context:context(), kz_term:api_ne_binary()) -> cb_context:context().
+is_replaceable(Context, AttachmentName) ->
+    case cb_context:resp_status(Context) =/= 'success'
+        orelse AttachmentName =:= 'undefined'
+        orelse kz_doc:attachment(cb_context:doc(Context), AttachmentName) =:= 'undefined'
+        orelse cb_context:fetch(Context, 'is_port_authority', 'false')
+        orelse cb_context:is_superduper_admin(Context)
+    of
+        'true' -> Context;
+        'false' -> is_deletable(Context)
+    end.
 
 %%------------------------------------------------------------------------------
 %% @doc Create a new instance with the data provided, if it is valid
@@ -1101,7 +1217,9 @@ normalize_number_summarize_results(Context, JObj, Acc) ->
     case lists:member(AccountId, kzd_accounts:tree(kz_json:get_value(<<"doc">>, JObj)))
         orelse cb_context:is_superduper_admin(Context)
     of
-        'true' -> normalize_view_results(JObj, Acc);
+        'true' ->
+            [Normalized | _] = normalize_view_results(JObj, []),
+            [filter_private_comments(Context, Normalized) | Acc];
         'false' -> Acc
     end.
 
@@ -1212,8 +1330,12 @@ add_metadata_fields(Doc, PublicJObj) ->
 -spec summary_attachments(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
 summary_attachments(Context, Id) ->
     Context1 = load_port_request(Context, Id),
-    As = kz_doc:attachments(cb_context:doc(Context1), kz_json:new()),
-    cb_context:set_resp_data(Context1, knm_port_request:normalize_attachments(As)).
+    case cb_context:resp_status(Context1) of
+        'success' ->
+            As = kz_doc:attachments(cb_context:doc(Context1), kz_json:new()),
+            cb_context:set_resp_data(Context1, knm_port_request:normalize_attachments(As));
+        _ -> Context1
+    end.
 
 %%------------------------------------------------------------------------------
 %% @doc
@@ -1223,23 +1345,23 @@ summary_attachments(Context, Id) ->
 on_successful_validation(Context, 'undefined') ->
     on_successful_validation(Context, 'undefined', 'true');
 on_successful_validation(Context, Id) ->
-    Context1 = crossbar_doc:load_merge(Id
-                                      ,cb_context:set_db_name(Context, ?KZ_PORT_REQUESTS_DB)
-                                      ,?TYPE_CHECK_OPTION(?TYPE_PORT_REQUEST)
-                                      ),
-    on_successful_validation(Context1, Id, can_update_port_request(Context1)).
+    Context1 = open_port_request(Context, Id),
+    case cb_context:resp_status(Context1) of
+        'success' ->
+            Context2 = crossbar_doc:load_merge(Id
+                                              ,cb_context:set_db_name(Context, ?KZ_PORT_REQUESTS_DB)
+                                              ,?TYPE_CHECK_OPTION(?TYPE_PORT_REQUEST)
+                                              ),
+            on_successful_validation(Context2, Id, can_update_port_request(Context2));
+        _ -> Context1
+    end.
 
 -spec on_successful_validation(cb_context:context(), kz_term:api_binary(), boolean()) -> cb_context:context().
 on_successful_validation(Context, Id, 'true') ->
     JObj = cb_context:doc(Context),
 
     Numbers = kz_json:get_keys(kz_json:get_value(<<"numbers">>, JObj)),
-    Context1 = lists:foldl(fun(Number, ContextAcc) ->
-                                   check_number_portability(Id, Number, ContextAcc)
-                           end
-                          ,Context
-                          ,Numbers
-                          ),
+    Context1 = check_numbers_portability(Context, Id, Numbers),
 
     case cb_context:resp_status(Context1) of
         'success' ->
@@ -1248,6 +1370,10 @@ on_successful_validation(Context, Id, 'true') ->
         _ -> Context1
     end;
 on_successful_validation(Context, _Id, 'false') ->
+    not_in_current_state(Context).
+
+-spec not_in_current_state(cb_context:context()) -> cb_context:context().
+not_in_current_state(Context) ->
     PortState = kzd_port_requests:pvt_port_state(cb_context:doc(Context)),
     lager:debug("port state ~s is not valid for updating a port request", [PortState]),
     Msg = kz_json:from_list(

@@ -630,6 +630,8 @@ curl -v -X POST \
 
 ### Patch a port request
 
+An account can patch its request while it is `unconfirmed` or `rejected`. In any other state only the port authority and a superduper admin can, except to add `comments`, which the account can always do. Others are answered with a `400`.
+
 > PATCH /v2/accounts/{ACCOUNT_ID}/port_requests/{PORT_REQUEST_ID}
 
 ```shell
@@ -807,7 +809,7 @@ curl -v -X GET \
 
 ### Add an attachment to a port request
 
-Note: if `ATTACHMENT_ID` does not end with `.pdf` the extension will be appended.
+Note: if `ATTACHMENT_ID` does not end with `.pdf` the extension will be appended. An `ATTACHMENT_ID` that is on the request already is replaced, under the same rule as in "Replace an attachment on a port request".
 
 > PUT /v2/accounts/{ACCOUNT_ID}/port_requests/{PORT_REQUEST_ID}/attachments
 
@@ -845,6 +847,8 @@ Streams back the contents of the PDF file `{ATTACHMENT_ID}`.
 
 
 ### Replace an attachment on a port request
+
+An account can replace an attachment while its request is `unconfirmed`, `rejected` or `canceled`. In any other state only the port authority and a superduper admin can, and others are answered with a `405`.
 
 > POST /v2/accounts/{ACCOUNT_ID}/port_requests/{PORT_REQUEST_ID}/attachments/{ATTACHMENT_ID}
 
