@@ -109,6 +109,10 @@ All notable changes to Reprise are recorded here. The format follows
   [applications/crossbar/doc/user_authentication.md](applications/crossbar/doc/user_authentication.md).
 - The link of a password reset works once. It used to give a new token each
   time it was used, for an hour.
+- The link of a password reset no longer signs in a user who has a second factor
+  without it. It used to skip `multi_factor`, so access to the user's mailbox
+  was enough. `POST /v2/user_auth/recovery` now answers with the same
+  `multi_factor_request` as a login, and takes the same `multi_factor_response`.
 - `notifications` webhooks no longer send the link of a password reset, or the
   password of a new user, which only version 1 hooks still sent. An integration
   that took either from a webhook has to get it another way.
