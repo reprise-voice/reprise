@@ -429,6 +429,10 @@ curl -v -X DELETE \
 
 ## Fetch the account doc
 
+The `metadata` of the response has the account's `reseller_id` and
+`reseller_name`: the nearest reseller above the account, or the master account
+when there is none. The name is left out when that account cannot be read.
+
 > GET /v2/accounts/{ACCOUNT_ID}
 
 ```shell

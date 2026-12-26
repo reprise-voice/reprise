@@ -33,6 +33,7 @@
 
 -ifdef(TEST).
 -export([add_metadata_api_key/1
+        ,add_metadata_reseller_id/2
         ,set_api_key_etag/1
         ]).
 -endif.
@@ -792,10 +793,19 @@ add_metadata_enabled(Context) ->
 
 -spec add_metadata_reseller_id(cb_context:context(), kz_term:api_binary()) -> cb_context:context().
 add_metadata_reseller_id(Context, PathAccountId) ->
-    cb_context:add_metadata_value(Context
-                                 ,<<"reseller_id">>
-                                 ,find_reseller_id(Context, PathAccountId)
-                                 ).
+    ResellerId = find_reseller_id(Context, PathAccountId),
+    Context1 = cb_context:add_metadata_value(Context, <<"reseller_id">>, ResellerId),
+    add_metadata_reseller_name(Context1, kzd_accounts:fetch_name(ResellerId)).
+
+%%------------------------------------------------------------------------------
+%% @doc An account may not read its reseller's document, so this is the only way
+%% its users can be told who that is.
+%% @end
+%%------------------------------------------------------------------------------
+-spec add_metadata_reseller_name(cb_context:context(), kz_term:api_ne_binary()) -> cb_context:context().
+add_metadata_reseller_name(Context, 'undefined') -> Context;
+add_metadata_reseller_name(Context, Name) ->
+    cb_context:add_metadata_value(Context, <<"reseller_name">>, Name).
 
 -spec add_metadata_is_reseller(cb_context:context()) -> cb_context:context().
 add_metadata_is_reseller(Context) ->
