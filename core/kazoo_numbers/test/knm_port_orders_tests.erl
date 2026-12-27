@@ -1093,6 +1093,24 @@ split() ->
                    ?assertEqual([], other_ids())
            end)
      }
+    ,{"until then nothing is taken for not ordered: not by a call, nor when the request went on by hand"
+     ,With(fun() ->
+                   edit([{<<"numbers">>, kz_json:from_list([{?N1, kz_json:new()}])}]),
+                   sync(),
+                   flag_set('lose_confirm', 'true'),
+                   {'error', {'no_response', _}} = submit(),
+                   ?assertEqual({'true', [<<"draft">>]}, {knm_port_orders:is_ordered(doc()), statuses()}),
+                   flag_set('down', 'true'),
+                   ?assertEqual('ok', called(?N1)),
+                   edit([{<<"pvt_port_state">>, ?PORT_PENDING}]),
+                   sync(),
+                   ?assertEqual([], [Path || {_, 'delete', Path, _} <- ets:tab2list('log')]),
+                   ?assertEqual({[<<"draft">>], [?N1], []}, {statuses(), numbers_left(), created()}),
+                   flag_set('down', 'false'),
+                   sync(),
+                   ?assertEqual([<<"submitted">>], statuses())
+           end)
+     }
     ,{"a number that is ordered by hand is on no order, and the rest is ported without it"
      ,With(fun() ->
                    sync(),

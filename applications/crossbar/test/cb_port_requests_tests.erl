@@ -447,7 +447,31 @@ carrier() ->
                        Cancel = As('true', <<"PATCH">>, [?PORT_ID, <<"canceled">>], [], <<"submitted">>),
                        ?assertEqual({409, <<"port_request_busy">>}, Error(Cancel)),
                        Delete = As('true', <<"DELETE">>, [?PORT_ID], [], <<"rejected">>),
-                       ?assertEqual({409, <<"port_request_busy">>}, Error(Delete))
+                       ?assertEqual({409, <<"port_request_busy">>}, Error(Delete)),
+                       %% nor is a number taken off, while one more can come
+                       Added = {?FREE_NUMBER, kz_json:new()},
+                       Remove = [{<<"numbers">>, kz_json:from_list([{?NUMBER, 'null'}, Added])}],
+                       [?assertEqual({Verb, {409, <<"port_request_busy">>}}, {Verb, Error(As('false', Verb, Tokens, Data, <<"rejected">>))})
+                        || {Verb, Tokens, Data} <- [{<<"PATCH">>, [?PORT_ID], Remove}
+                                                   ,{<<"POST">>, [?PORT_ID], [{<<"name">>, <<"Main office">>}, {<<"numbers">>, numbers([?FREE_NUMBER])}]}
+                                                   ,{<<"PATCH">>, [?PORT_ID, <<"submitted">>], Remove}
+                                                   ]
+                       ],
+                       Add = As('false', <<"PATCH">>, [?PORT_ID], [{<<"numbers">>, kz_json:from_list([Added])}], <<"rejected">>),
+                       ?assertEqual('success', cb_context:resp_status(Add))
+               end
+              )
+         }
+        ,{"nor while a carrier has not said whether it took the order"
+         ,With(<<"draft">>
+              ,fun() ->
+                       [Order] = kz_json:get_list_value(<<"orders">>, get('pvt_carrier')),
+                       Uncertain = kz_json:set_value(<<"is_uncertain">>, 'true', Order),
+                       put('pvt_carrier', kz_json:set_value(<<"orders">>, [Uncertain], get('pvt_carrier'))),
+                       Cancel = As('true', <<"PATCH">>, [?PORT_ID, <<"canceled">>], [], <<"submitted">>),
+                       ?assertEqual({409, <<"port_is_ordered">>}, Error(Cancel)),
+                       Delete = As('true', <<"DELETE">>, [?PORT_ID], [], <<"rejected">>),
+                       ?assertEqual({409, <<"port_is_ordered">>}, Error(Delete))
                end
               )
          }

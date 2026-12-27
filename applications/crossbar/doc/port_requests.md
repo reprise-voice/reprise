@@ -811,7 +811,7 @@ Key | Description
 `is_busy` | Whether a carrier is being asked about this request at the moment
 `can_submit`, `can_cancel` | Whether there are orders that can be submitted, or canceled
 
-While orders are under way, the request can be neither deleted nor moved to `canceled`. That is a `409` named `port_is_ordered`: cancel the orders first. Once every order is `ported` or `canceled` it can be. While `is_busy` is `true` neither works either, with a `409` named `port_request_busy`. The numbers of an order that was submitted cannot be taken off the request, which is a `409` named `port_is_ordered` too.
+While orders are under way, the request can be neither deleted nor moved to `canceled`. That is a `409` named `port_is_ordered`: cancel the orders first. Once every order is `ported` or `canceled` it can be. The numbers of such an order cannot be taken off the request, which is a `409` named `port_is_ordered` too. An order counts as submitted as well when the carrier did not answer to its submission, until the carrier says whether it has it. While `is_busy` is `true` none of this works, with a `409` named `port_request_busy`.
 
 ### Get the orders with their dates and comments
 

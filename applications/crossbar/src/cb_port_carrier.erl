@@ -196,7 +196,8 @@ check_no_orders(Context, PortRequest) ->
 
 %%------------------------------------------------------------------------------
 %% @doc A number that is taken off the request while a carrier ports it would
-%% still move, and belong to nobody.
+%% still move, and belong to nobody. While the orders are being submitted, the
+%% request does not say yet which numbers are on them.
 %% @end
 %%------------------------------------------------------------------------------
 -spec check_removed_numbers(cb_context:context()) -> cb_context:context().
@@ -205,14 +206,20 @@ check_removed_numbers(Context) ->
     Ordered = knm_port_orders:ordered_numbers(Saved),
     Before = kz_json:get_keys(kzd_port_requests:numbers(knm_port_request:normalize_numbers(Saved))),
     Left = kz_json:get_keys(kzd_port_requests:numbers(cb_context:doc(Context), kz_json:new())),
+    Removed = Before -- Left,
     case cb_context:resp_status(Context) =:= 'success'
-        andalso [Number || Number <- Before -- Left, lists:member(Number, Ordered)]
+        andalso Removed =/= []
+        andalso [Number || Number <- Removed, lists:member(Number, Ordered)]
     of
         'false' -> Context;
-        [] -> Context;
-        Removed ->
+        [] ->
+            case knm_port_orders:is_busy(Saved) of
+                'true' -> reply(Context, {'error', 'busy'});
+                'false' -> Context
+            end;
+        Moving ->
             Msg = <<"these numbers are being ported, so their order has to be canceled with the carrier first: "
-                    ,(kz_binary:join(Removed, <<", ">>))/binary
+                    ,(kz_binary:join(Moving, <<", ">>))/binary
                   >>,
             cb_context:add_system_error(409, 'port_is_ordered', Msg, Context)
     end.

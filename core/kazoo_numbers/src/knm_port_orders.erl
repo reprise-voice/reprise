@@ -110,12 +110,13 @@
 
 %%------------------------------------------------------------------------------
 %% @doc Whether a carrier was told to port the numbers, and was not told since
-%% that it should not.
+%% that it should not. Without an answer to a submission it may have the order, so
+%% that counts until the carrier says.
 %% @end
 %%------------------------------------------------------------------------------
 -spec is_ordered(kz_json:object()) -> boolean().
 is_ordered(PortReq) ->
-    lists:any(fun knm_port_order:is_submitted/1, orders(carrier(PortReq))).
+    lists:any(fun knm_port_order:is_held/1, orders(carrier(PortReq))).
 
 %%------------------------------------------------------------------------------
 %% @doc Whether something can still come of the orders.
