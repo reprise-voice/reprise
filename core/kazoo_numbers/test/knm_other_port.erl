@@ -43,7 +43,10 @@ carrier_module() -> <<"knm_bandwidth2">>.
 
 find_orders(PortReqId) ->
     log('find', PortReqId),
-    {'ok', [to_order(Order) || #{reference := Reference}=Order <- orders(), Reference =:= PortReqId]}.
+    case flag('down') of
+        'true' -> {'error', {'no_response', <<"timeout">>}};
+        'false' -> {'ok', [to_order(Order) || #{reference := Reference}=Order <- orders(), Reference =:= PortReqId]}
+    end.
 
 fetch_order(Id) ->
     case [Order || #{id := OrderId}=Order <- orders(), OrderId =:= Id] of

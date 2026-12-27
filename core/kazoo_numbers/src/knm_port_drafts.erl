@@ -252,12 +252,14 @@ keep_known(Orders, Latest) ->
     [knm_port_order:keep_known(Order, New) || {Order, New} <- lists:zip(Orders, Latest)].
 
 %%------------------------------------------------------------------------------
-%% @doc Delete the drafts among these orders, and answer with what is left.
+%% @doc Delete the drafts among these orders, and answer with what is left. One
+%% that the carrier may have taken for an order is not just a draft.
 %% @end
 %%------------------------------------------------------------------------------
 -spec delete(kz_json:object()) -> {reply(), kz_json:object()}.
 delete(Carrier) ->
-    {Drafts, Others} = lists:partition(fun knm_port_order:is_draft/1, knm_port_order:list(Carrier)),
+    IsDraft = fun(Order) -> not knm_port_order:is_held(Order) andalso knm_port_order:is_draft(Order) end,
+    {Drafts, Others} = lists:partition(IsDraft, knm_port_order:list(Carrier)),
     {Reply, Left} = delete_each(Drafts),
     {Reply, knm_port_order:set_list(Carrier, Others ++ Left)}.
 

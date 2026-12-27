@@ -1111,6 +1111,17 @@ split() ->
                    ?assertEqual([<<"submitted">>], statuses())
            end)
      }
+    ,{"canceling it asks the carrier first, which may have it"
+     ,With(fun() ->
+                   edit([{<<"numbers">>, kz_json:from_list([{?N1, kz_json:new()}])}]),
+                   sync(),
+                   flag_set('lose_confirm', 'true'),
+                   {'error', {'no_response', _}} = submit(),
+                   {'ok', _} = knm_port_orders:cancel(doc(), 'undefined', metadata()),
+                   ?assertEqual([], [Path || {_, 'delete', Path, _} <- ets:tab2list('log')]),
+                   ?assertEqual({[<<"canceling">>], 1}, {statuses(), length(requests("cancel"))})
+           end)
+     }
     ,{"a number that is ordered by hand is on no order, and the rest is ported without it"
      ,With(fun() ->
                    sync(),
@@ -1287,6 +1298,31 @@ no_drafts() ->
                                Test()
                        end)
            end,
+    CancelLost =
+        fun(IsWhole) ->
+            fun() ->
+                    sync(),
+                    knm_other_port:flag('lose_answer', 'true'),
+                    {'error', {'no_response', _}} = submit(),
+                    OrderId = case IsWhole of
+                                  'true' -> 'undefined';
+                                  'false' -> kz_doc:id(hd(orders()))
+                              end,
+                    %% not while the carrier does not say
+                    knm_other_port:flag('down', 'true'),
+                    ?assertMatch({'error', {'no_response', _}}, knm_port_orders:cancel(doc(), OrderId, metadata())),
+                    ?assertEqual({?PORT_SUBMITTED, [<<"draft">>], 'true'}, {state(), statuses(), knm_port_orders:is_ordered(doc())}),
+                    knm_other_port:flag('down', 'false'),
+                    {'ok', _} = knm_port_orders:cancel(doc(), OrderId, metadata()),
+                    ?assertEqual([<<"canceling">>], statuses()),
+                    ?assertNotEqual(?PORT_CANCELED, state()),
+                    [Id] = other_ids(),
+                    ?assertEqual([Id], [kz_doc:id(Order) || Order <- orders()]),
+                    knm_other_port:says(Id, <<"CANCELLED">>),
+                    sync(),
+                    ?assertEqual({[<<"canceled">>], IsWhole}, {statuses(), state() =:= ?PORT_CANCELED})
+            end
+        end,
     [{"the review is the same, and the carrier hears of it when it is submitted"
      ,With(fun() ->
                    sync(),
@@ -1308,6 +1344,18 @@ no_drafts() ->
                    _ = submit(),
                    ?assertEqual(1, length(other_ids())),
                    ?assertEqual({[<<"submitted">>], ?PORT_PENDING}, {statuses(), state()})
+           end)
+     }
+    ,{"an order whose answer got lost is canceled at the carrier", With(CancelLost('true'))}
+    ,{"also when only that order is canceled", With(CancelLost('false'))}
+    ,{"one that the carrier did not get is a draft after all"
+     ,With(fun() ->
+                   sync(),
+                   knm_other_port:flag('lose_answer', 'true'),
+                   {'error', {'no_response', _}} = submit(),
+                   'ok' = knm_other_port:delete_order(kz_json:from_list([{<<"id">>, hd(other_ids())}])),
+                   {'ok', _} = knm_port_orders:cancel(doc(), 'undefined', metadata()),
+                   ?assertEqual({?PORT_CANCELED, [<<"canceled">>]}, {state(), statuses()})
            end)
      }
     ,{"drafts of a request that is canceled are just forgotten"

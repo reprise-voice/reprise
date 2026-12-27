@@ -243,7 +243,7 @@ A provider is a module with the `knm_gen_lnp` behaviour.
 
 A request goes to the first provider, unless it names the carrier of another in `winning_carrier`. When it names a carrier that has no provider, its numbers are ordered by hand.
 
-An admin can have any number of a request go to another provider, or be ordered by hand, so one request can be split between carriers. Each carrier gets as many orders as it needs for its numbers. A number that is on a submitted order stays there until that order is canceled, which can be done for one order while the request and its other orders go on. When a submission got no answer, the number stays too, until the carrier says whether it has the order: it is never ordered twice.
+An admin can have any number of a request go to another provider, or be ordered by hand, so one request can be split between carriers. Each carrier gets as many orders as it needs for its numbers. A number that is on a submitted order stays there until that order is canceled, which can be done for one order while the request and its other orders go on. When a submission got no answer, the number stays too, until the carrier says whether it has the order: it is never ordered twice. Canceling such an order asks the carrier first, and fails while the carrier does not say.
 
 `knm_port_orders` does the rest, the same for every carrier:
 

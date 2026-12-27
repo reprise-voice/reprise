@@ -343,22 +343,47 @@ submit_order(PortReq, Carrier, Order) ->
 %%
 %% With the ID of an order only that one is canceled, and the request stays: its
 %% numbers can go to another carrier then.
+%%
+%% When a submission got no answer the carrier is asked first whether it has the
+%% order. What is a draft here can be under way there.
 %% @end
 %%------------------------------------------------------------------------------
 -spec cancel(kz_json:object(), kz_term:api_ne_binary(), metadata()) -> return().
 cancel(PortReq, OrderId, Metadata) ->
-    Filter = fun(Order) ->
-                     knm_port_order:can_cancel(Order)
-                         andalso lists:member(OrderId, ['undefined', kz_doc:id(Order)])
-             end,
-    Fun = fun(_Claimed, Carrier) ->
-                  {Reply, Changed} = change_orders('cancel', Filter, fun cancel_order/1, knm_port_order:forget_failures(Carrier)),
+    Fun = fun(Claimed, Carrier) ->
+                  Known = look_up_uncertain(Claimed, knm_port_order:forget_failures(Carrier)),
+                  Filter = fun(Order) ->
+                                   knm_port_order:can_cancel(Order)
+                                       andalso is_meant(Order, OrderId, orders(Carrier))
+                           end,
+                  {Reply, Changed} = change_orders('cancel', Filter, fun cancel_order/1, Known),
                   case OrderId of
-                      'undefined' -> {Reply, set_canceled(Changed, Reply, orders(Carrier))};
+                      'undefined' -> {Reply, set_canceled(Changed, Reply, orders(Known))};
                       _ -> {Reply, Changed}
                   end
           end,
     with_claim(PortReq, Fun, Metadata).
+
+%% One whose carrier does not say now stays uncertain.
+-spec look_up_uncertain(kz_json:object(), kz_json:object()) -> kz_json:object().
+look_up_uncertain(PortReq, Carrier) ->
+    Uncertain = lists:usort([knm_port_order:provider(Order) || Order <- orders(Carrier), knm_port_order:is_uncertain(Order)]),
+    Others = [Order || Order <- orders(Carrier), not lists:member(knm_port_order:provider(Order), Uncertain)],
+    Latest = [latest_orders(Provider, kz_doc:id(PortReq), knm_port_order:list(Carrier, Provider)) || Provider <- Uncertain],
+    knm_port_order:set_list(Carrier, Others ++ lists:append(Latest)).
+
+%% A draft that is only kept here has another ID than the order that the carrier
+%% made of it, which has its numbers.
+-spec is_meant(knm_gen_port_provider:order(), kz_term:api_ne_binary(), knm_gen_port_provider:orders()) -> boolean().
+is_meant(_Order, 'undefined', _Before) -> 'true';
+is_meant(Order, OrderId, Before) ->
+    Id = kz_doc:id(Order),
+    IsNew = not lists:member(Id, [kz_doc:id(Old) || Old <- Before]),
+    Wanted = lists:append([knm_port_order:numbers(Old) || Old <- Before, kz_doc:id(Old) =:= OrderId]),
+    Id =:= OrderId
+        orelse (IsNew
+                andalso lists:any(fun(Number) -> lists:member(Number, Wanted) end, knm_port_order:numbers(Order))
+               ).
 
 %% The carriers can all refuse, and then the numbers are ported all the same. An
 %% order that was canceled before says nothing about that.
@@ -377,8 +402,11 @@ set_canceled(Carrier, Reply, Before) ->
 
 -spec cancel_order(knm_gen_port_provider:order()) -> change().
 cancel_order(Order) ->
+    IsUncertain = knm_port_order:is_uncertain(Order),
     Provider = knm_port_order:provider(Order),
     Reply = case {knm_port_order:is_draft(Order), knm_port_order:is_local(Order)} of
+                {'true', _} when IsUncertain ->
+                    {'error', {'no_response', <<"The carrier does not say whether it has this order.">>}};
                 {'true', 'true'} -> 'ok';
                 {'true', 'false'} -> Provider:delete_order(Order);
                 {'false', _} -> Provider:cancel_order(Order)

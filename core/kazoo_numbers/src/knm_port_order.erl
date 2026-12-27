@@ -35,7 +35,7 @@
         ,is_local/1
         ,is_submitted/1
         ,is_held/1
-        ,set_uncertain/1
+        ,set_uncertain/1, is_uncertain/1
         ,is_missing/1
         ,set_failure/3, failure/1
         ,forget_failures/1
@@ -117,11 +117,15 @@ is_submitted(Order) ->
 -spec is_held(order()) -> boolean().
 is_held(Order) ->
     is_submitted(Order)
-        orelse kz_json:is_true(<<"is_uncertain">>, Order).
+        orelse is_uncertain(Order).
 
 -spec set_uncertain(order()) -> order().
 set_uncertain(Order) ->
     kz_json:set_value(<<"is_uncertain">>, 'true', Order).
+
+-spec is_uncertain(order()) -> boolean().
+is_uncertain(Order) ->
+    kz_json:is_true(<<"is_uncertain">>, Order).
 
 -spec is_missing(order()) -> boolean().
 is_missing(Order) ->
