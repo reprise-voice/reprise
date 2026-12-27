@@ -133,4 +133,5 @@ code_change(_OldVsn, State, _Extra) ->
 crawl_port_requests() ->
     Start = kz_time:start_time(),
     knm_port_request:send_submitted_requests(),
+    knm_port_orders:sync(),
     lager:info("port_request crawler completed a full crawl in ~pms", [kz_time:elapsed_ms(Start)]).

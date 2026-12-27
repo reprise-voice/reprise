@@ -88,7 +88,8 @@ cleanup(Db, OldPortRequests) ->
     lager:debug("checking ~b old port requests", [length(OldPortRequests)]),
     Deletable = [kz_json:get_json_value(<<"doc">>, OldPortRequest)
                  || OldPortRequest <- OldPortRequests,
-                    should_delete_port_request(kz_json:get_value(<<"key">>, OldPortRequest))
+                    should_delete_port_request(kz_json:get_value(<<"key">>, OldPortRequest)),
+                    not knm_port_orders:is_open(kz_json:get_json_value(<<"doc">>, OldPortRequest))
                 ],
     lager:debug("found ~p deletable", [length(Deletable)]),
     _ = kz_datamgr:del_docs(Db, Deletable),
@@ -96,6 +97,7 @@ cleanup(Db, OldPortRequests) ->
 
 -spec should_delete_port_request([pos_integer() | kz_term:ne_binary(),...]) -> boolean().
 should_delete_port_request([_Modified, ?PORT_SUBMITTED]) -> 'false';
+should_delete_port_request([_Modified, ?PORT_PENDING]) -> 'false';
 should_delete_port_request([_Modified, ?PORT_SCHEDULED]) -> 'false';
 should_delete_port_request(_) -> 'true'.
 

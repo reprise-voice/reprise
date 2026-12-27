@@ -31,10 +31,12 @@ Once the module is enabled in number manager the first requests to it will gener
 This document has the following parameters.
 
 * `account_id`: this is the account-id that is provided by bandwidth for your account
-* `api_username`: username to log into the api with
-* `api_password`: password to log into the api with
-* `site_id`: the site-id to use when purchasing numbers
-* `sip_peer`: the sip peer to use when purchasing numbers
+* `client_id`: the ID of the API credential to sign in with
+* `client_secret`: the secret of that credential
+* `site_id`: the site-id to use when purchasing numbers and porting them in. Bandwidth calls it a sub-account now
+* `sip_peer`: the sip peer to use when purchasing numbers and porting them in. Bandwidth calls it a location now
+* `voice_configuration_package_id`: only for ports, and only when your account uses Voice Configuration Packages
+* `resp_org_id`: only for ports of toll-free numbers, the RespOrg that they go to. The default is Bandwidth's `JYT01`
 * `debug`: If this parameter is set to `true` then each request and reply from Bandwidth will be written as a text file to /tmp/bandwidth.log for developers.
 * `enable_provisioning`: If this parameter is set to `true` then the ability to active numbers will be enabled.  If set to `false` then the module will only perform number searches.
 * `sandbox_provisioning`: intended to be used with `enable_provisioning`.  If set to `true` then all number provisioning will pretend to be successful without actually activating.
@@ -47,8 +49,8 @@ Example:
    "_id": "number_manager.bandwidth2",
    "default": {
        "account_id": "20902288",
-       "api_username": "XXXXXX",
-       "api_password": "XXXXXX",
+       "client_id": "XXXXXX",
+       "client_secret": "XXXXXX",
        "site_id": "1234",
        "sip_peer": "234222",
        "debug": false,
@@ -59,11 +61,19 @@ Example:
 }
 ```
 
+#### Signing in
+
+Bandwidth stopped accepting user names and passwords on December 2, 2026. Create an API credential in the Bandwidth dashboard, with the roles for ordering numbers and, if you use `knm_bandwidth2_port` or `knm_bandwidth2_lnp`, for porting. The secret is only shown once.
+
+The module gets an access token with the credential, uses it until shortly before it expires, and then gets another. Neither the secret nor a token is written to the debug file.
+
+See [Bandwidth's documentation of credentials](https://dev.bandwidth.com/docs/account/credentials/management).
+
 #### Obtaining Site-ID and Sip-Peer
 
 There are sup commands that will list the Site-ID's and Sip-Peers that are associated with your account to enable you to more easily find these values.
 
-Once you have correctly configured the `api_username`, `api_password`, and `account_id` you may use the following sup commands:
+Once you have correctly configured the `client_id`, `client_secret`, and `account_id` you may use the following sup commands:
 
 ```shell
 sup knm_bandwidth2 sites

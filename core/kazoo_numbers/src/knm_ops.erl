@@ -73,7 +73,7 @@ from_jobjs(JObjs) ->
 -define(OPTIONS_FOR_LOAD(_Nums, Options),
         case knm_options:ported_in(Options) of
             'false' -> Options;
-            'true' -> [{'module_name', ?PORT_IN_MODULE_NAME}|Options]
+            'true' -> [{'module_name', knm_options:port_in_module_name(Options)}|Options]
         end).
 
 %%------------------------------------------------------------------------------

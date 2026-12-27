@@ -156,7 +156,7 @@
             "type": "boolean"
         },
         "lnp_provider": {
-            "description": "module that looks up whether numbers can be ported in and which carrier has them, such as knm_telnyx2_lnp",
+            "description": "module that looks up whether numbers can be ported in and which carrier has them: knm_telnyx2_lnp or knm_bandwidth2_lnp",
             "type": "string"
         },
         "local_feature_override": {
@@ -191,6 +191,13 @@
             "default": "knm_local",
             "description": "completed port requests will create numbers with this carrier module name",
             "type": "string"
+        },
+        "port_providers": {
+            "description": "modules that port numbers in through the API of a carrier, such as knm_telnyx2_port and knm_bandwidth2_port. The first is used for numbers that no other is chosen for",
+            "items": {
+                "type": "string"
+            },
+            "type": "array"
         },
         "providers": {
             "description": "legacy value for number_manager.features.allow",

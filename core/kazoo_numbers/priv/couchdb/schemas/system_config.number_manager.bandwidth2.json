@@ -5,17 +5,17 @@
     "properties": {
         "account_id": {
             "default": "",
-            "description": "account ID for the asynchronous Bandwidth API",
+            "description": "Bandwidth account ID",
             "type": "string"
         },
-        "api_password": {
+        "client_id": {
             "default": "",
-            "description": "number_manager.bandwidth2 api password",
+            "description": "ID of the Bandwidth API credential",
             "type": "string"
         },
-        "api_username": {
+        "client_secret": {
             "default": "",
-            "description": "number_manager.bandwidth2 api username",
+            "description": "Secret of the Bandwidth API credential",
             "type": "string"
         },
         "debug": {
@@ -39,6 +39,11 @@
             "description": "number_manager.bandwidth2 order name prefix",
             "type": "string"
         },
+        "resp_org_id": {
+            "default": "JYT01",
+            "description": "The Bandwidth RespOrg that toll-free numbers are ported to",
+            "type": "string"
+        },
         "sandbox_provisioning": {
             "default": true,
             "description": "number_manager.bandwidth2 sandbox provisioning",
@@ -46,12 +51,16 @@
         },
         "sip_peer": {
             "default": "",
-            "description": "number_manager.bandwidth2 sip peer",
+            "description": "Bandwidth location (SIP peer) that numbers are ordered to",
             "type": "string"
         },
         "site_id": {
             "default": "",
-            "description": "number_manager.bandwidth2 site id",
+            "description": "Bandwidth sub-account (site) that numbers are ordered to",
+            "type": "string"
+        },
+        "voice_configuration_package_id": {
+            "description": "The Voice Configuration Package for numbers that are ported in, when the Bandwidth account uses these",
             "type": "string"
         }
     },

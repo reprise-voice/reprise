@@ -784,6 +784,84 @@ curl -v -X POST \
 ```
 </details>
 
+## Port through the APIs of the carriers
+
+When port providers are set up, the numbers of a port request are ordered from their carriers through the API, and the request follows what the carriers say about the orders. The numbers of one request can go to several carriers. See [Port orders](../../../core/kazoo_numbers/doc/README.md#port-orders) for the providers and for what happens by itself.
+
+This is for super duper admins only. Others get a `403`, and nothing in their replies says which carriers are used.
+
+A super duper admin finds the orders in `metadata.carrier` of a port request, and in `_read_only.carrier` of each one in a list:
+
+Key | Description
+--- | -----------
+`choices` | The carriers that there are to choose from
+`numbers.{NUMBER}.carrier` | The carrier that the number goes to. Without it, the number is ordered by hand: that was chosen, or `winning_carrier` names a carrier that has no provider
+`numbers.{NUMBER}.can_move` | Whether the number can go to another carrier now. One that is ordered cannot, until its order is canceled
+`orders` | The orders at the carriers. One carrier can need several for its numbers
+`orders.[].carrier` | The carrier that has the order
+`orders.[].numbers` | The numbers that are on it
+`orders.[].reference` | What the carrier calls the order
+`orders.[].status` | `draft`, `submitted`, `exception`, `scheduled`, `activating`, `ported`, `canceling` or `canceled`. An order with an `exception` was refused, and can be corrected and submitted again
+`orders.[].requested_date`, `orders.[].scheduled_date` | The date that was asked for, and the one the carrier confirmed
+`orders.[].missing` | What the carrier still needs before the order can be submitted
+`orders.[].problems` | Why the carrier refused the order
+`orders.[].can_comment` | Whether comments can be sent to this carrier
+`alerts` | What needs a person, each with a `code`, a `message`, the `order_id` if it is about one order, and the `carrier` if it is about one
+`requested_date` | The date chosen when the orders were submitted
+`is_busy` | Whether a carrier is being asked about this request at the moment
+`can_submit`, `can_cancel` | Whether there are orders that can be submitted, or canceled
+
+While orders are under way, the request can be neither deleted nor moved to `canceled`. That is a `409` named `port_is_ordered`: cancel the orders first. Once every order is `ported` or `canceled` it can be. The numbers of such an order cannot be taken off the request, which is a `409` named `port_is_ordered` too. An order counts as submitted as well when the carrier did not answer to its submission, until the carrier says whether it has it. While `is_busy` is `true` none of this works, with a `409` named `port_request_busy`.
+
+### Get the orders with their dates and comments
+
+This asks the carriers each time. On top of the keys above, the reply has `available_dates`, a list of `start` and `end` that suits all orders that can be submitted. It is empty when no carrier says, or when they have no date in common, and then any day can be asked for. The reply also has the `comments` of each order that was submitted. The `author` of a comment is `us` or `carrier`.
+
+> GET /v2/accounts/{ACCOUNT_ID}/port_requests/{PORT_REQUEST_ID}/carrier
+
+```shell
+curl -v -X GET \
+    -H "X-Auth-Token: {AUTH_TOKEN}" \
+    http://{SERVER}:8000/v2/accounts/{ACCOUNT_ID}/port_requests/{PORT_REQUEST_ID}/carrier
+```
+
+### Assign numbers, and submit, check or cancel the orders
+
+> POST /v2/accounts/{ACCOUNT_ID}/port_requests/{PORT_REQUEST_ID}/carrier
+
+```shell
+curl -v -X POST \
+    -H "X-Auth-Token: {AUTH_TOKEN}" \
+    -d '{ "data": { "action": "prepare", "carrier": "Bandwidth", "numbers": ["+14155550101"] } }' \
+    http://{SERVER}:8000/v2/accounts/{ACCOUNT_ID}/port_requests/{PORT_REQUEST_ID}/carrier
+```
+
+```shell
+curl -v -X POST \
+    -H "X-Auth-Token: {AUTH_TOKEN}" \
+    -d '{ "data": { "action": "submit", "requested_date": 63972558000 } }' \
+    http://{SERVER}:8000/v2/accounts/{ACCOUNT_ID}/port_requests/{PORT_REQUEST_ID}/carrier
+```
+
+`action` | What it does
+-------- | ------------
+`prepare` | Makes the drafts, or brings them in line with the request. It happens by itself about a minute after a request is submitted or changed. With one of the `choices` as `carrier`, the `numbers` go to that carrier, or the whole request does when there are none. With `by_hand` as `carrier` no order is made for them
+`submit` | Submits the orders at all carriers, which makes the request `pending`. Nothing is submitted while one of them cannot be told what the request says. Orders that were refused are submitted again with what the request says now. Without a `requested_date`, it is the one chosen before, or the day in `transfer_date`
+`refresh` | Asks the carriers how the orders are
+`cancel` | Cancels the orders. The request is `canceled` once all of them are, or have been ported before that. Numbers that were ported stay in service. With an `order_id` only that order is canceled, and the request stays open, so that its numbers can go to another carrier
+`comment` | Sends `content` to the carrier, as a comment on the order `order_id`
+
+The reply has the keys of the first table. When a carrier takes long, it comes after about 25 seconds with `is_busy` as `true`. The action goes on, and the request has the outcome once `is_busy` is `false`. When the carrier refuses to submit or cancel an order, the reason is also in `alerts`, with the `code` `submit_failed` or `cancel_failed`, until the next `submit` or `cancel`, or a `prepare` with a `carrier`. It fails with:
+
+Status | Message | Reason
+------ | ------- | ------
+`400` | `validation error` | There is no provider for this `carrier`, or `numbers` came without one
+`409` | `port_request_busy` | A carrier is being asked about this request already. Try again in a moment
+`409` | `invalid_port_state` | The orders do not allow that now, or one of the `numbers` cannot move
+`422` | `carrier_refused` | The carrier refused. `data.message` is what it said
+`502` | `bad_gateway` | The carrier could not be reached, or failed
+`503` | `no_port_provider` | No port provider is set up
+
 ## Attachment Management
 
 ### List attachments on a port request

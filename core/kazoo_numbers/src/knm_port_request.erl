@@ -26,6 +26,8 @@
         ,normalize_numbers/1
         ,transition_to_complete/2
         ,attempt_transition/3, attempt_transition/4
+        ,transition/3
+        ,complete_numbers/2
         ,compatibility_transition/2
         ,assign_to_app/3, assign_to_app_bulk/1
         ,send_submitted_requests/0
@@ -61,7 +63,7 @@
 -define(TRUNKSTORE_LIST, <<"trunkstore/lookup_did">>).
 
 -type transition_response() :: {'ok', kz_json:object()} |
-                               {'error', 'invalid_state_transition' | 'user_not_allowed' | kz_json:object()}.
+                               {'error', 'invalid_state_transition' | 'user_not_allowed' | kazoo_data:data_errors() | kz_json:object()}.
 
 -define(NAME_KEY, <<"name">>).
 -define(NUMBERS_KEY, <<"numbers">>).
@@ -368,7 +370,7 @@ attempt_transition(PortReq, Metadata, ToState) ->
 attempt_transition(PortReq, Metadata, ToState, Options) ->
     PortAuthority = maybe_find_port_authority(PortReq, Options),
     case is_user_allowed_to_move_state(PortReq, Metadata, ToState, PortAuthority) of
-        'true' -> maybe_transition(PortReq, Metadata, ToState);
+        'true' -> transition(PortReq, Metadata, ToState);
         'false' ->
             {'error', 'user_not_allowed'}
     end.
@@ -392,7 +394,7 @@ is_user_allowed_to_move_state(PortReq, #{}, ToState, _)
     'true';
 is_user_allowed_to_move_state(PortReq, #{}, _, 'undefined') ->
     lager:debug("port authority id is missing, disallowing state change for port ~s", [kz_doc:id(PortReq)]),
-    {'false', <<"port_authority_id is missing">>};
+    'false';
 is_user_allowed_to_move_state(PortReq, #{auth_account_id := 'undefined'}, _, _) ->
     lager:debug("auth account is is missing, disallowing state change for port ~s", [kz_doc:id(PortReq)]),
     'false';
@@ -415,18 +417,23 @@ is_user_allowed_to_move_state(AuthAccountId, PortAuthority) ->
     AuthAccountId =:= PortAuthority
         orelse kz_services_reseller:get_id('undefined') =:= AuthAccountId. %% checks if superduper
 
--spec maybe_transition(kz_json:object(), transition_metadata(), kz_term:ne_binary()) -> transition_response().
-maybe_transition(PortReq, Metadata, ?PORT_SUBMITTED) ->
+%%------------------------------------------------------------------------------
+%% @doc Move to another state without asking who does. Only for what the system
+%% does itself: see {@link attempt_transition/4} for a user.
+%% @end
+%%------------------------------------------------------------------------------
+-spec transition(kz_json:object(), transition_metadata(), kz_term:ne_binary()) -> transition_response().
+transition(PortReq, Metadata, ?PORT_SUBMITTED) ->
     transition_to_submitted(PortReq, Metadata);
-maybe_transition(PortReq, Metadata, ?PORT_PENDING) ->
+transition(PortReq, Metadata, ?PORT_PENDING) ->
     transition_to_pending(PortReq, Metadata);
-maybe_transition(PortReq, Metadata, ?PORT_SCHEDULED) ->
+transition(PortReq, Metadata, ?PORT_SCHEDULED) ->
     transition_to_scheduled(PortReq, Metadata);
-maybe_transition(PortReq, Metadata, ?PORT_COMPLETED) ->
+transition(PortReq, Metadata, ?PORT_COMPLETED) ->
     transition_to_complete(PortReq, Metadata);
-maybe_transition(PortReq, Metadata, ?PORT_REJECTED) ->
+transition(PortReq, Metadata, ?PORT_REJECTED) ->
     transition_to_rejected(PortReq, Metadata);
-maybe_transition(PortReq, Metadata, ?PORT_CANCELED) ->
+transition(PortReq, Metadata, ?PORT_CANCELED) ->
     transition_to_canceled(PortReq, Metadata).
 
 %%------------------------------------------------------------------------------
@@ -653,12 +660,17 @@ migrate() ->
 %%------------------------------------------------------------------------------
 -spec completed_port(kz_json:object()) -> transition_response().
 completed_port(PortReq) ->
-    Numbers = kz_json:get_keys(kzd_port_requests:numbers(PortReq)),
-    case transition_numbers(PortReq) of
-        {'ok', Save} ->
-            reconcile_app_used_by(Numbers, PortReq),
-            {'ok', Save};
-        Error -> Error
+    case kz_json:get_keys(kzd_port_requests:numbers(PortReq, kz_json:new())) of
+        [] ->
+            lager:debug("all numbers were ported before"),
+            {'ok', PortReq};
+        Numbers ->
+            case complete_numbers(PortReq, Numbers) of
+                {'ok', Completed} -> save_cleared(Completed);
+                {'error', _Completed} ->
+                    %% nothing is saved, so trying again goes over all of them
+                    {'error', PortReq}
+            end
     end.
 
 -spec completed_portin(kz_term:ne_binary(), kz_term:ne_binary(), transition_metadata()) -> 'ok' | {'error', any()}.
@@ -681,11 +693,31 @@ completed_portin(Num, AccountId, #{optional_reason := OptionalReason}) ->
     end.
 
 %%------------------------------------------------------------------------------
-%% @doc
+%% @doc Put these numbers of the port request in service, and move them to those
+%% that were ported. The port request is not saved. When some cannot be put in
+%% service, those are still on the port request that comes with the error.
 %% @end
 %%------------------------------------------------------------------------------
--spec transition_numbers(kz_json:object()) -> transition_response().
-transition_numbers(PortReq) ->
+-spec complete_numbers(kz_json:object(), kz_term:ne_binaries()) ->
+          {'ok', kz_json:object()} | {'error', kz_json:object()}.
+complete_numbers(PortReq, Numbers) ->
+    ByModule = maps:groups_from_list(fun(Number) -> knm_port_orders:carrier_module(PortReq, Number) end, Numbers),
+    maps:fold(fun(Module, Ported, {Result, Acc}) ->
+                      {InService, Left} = transition_numbers(Acc, Ported, Module),
+                      _ = InService =/= []
+                          andalso reconcile_app_used_by(InService, PortReq),
+                      {case Left of [] -> Result; _ -> 'error' end
+                      ,clear_numbers_from_port(Acc, InService)
+                      }
+              end
+             ,{'ok', PortReq}
+             ,ByModule
+             ).
+
+%% Those of one carrier: which are in service now, and which are not.
+-spec transition_numbers(kz_json:object(), kz_term:ne_binaries(), kz_term:api_ne_binary()) ->
+          {kz_term:ne_binaries(), kz_term:ne_binaries()}.
+transition_numbers(PortReq, Numbers, Module) ->
     PortReqId = kz_doc:id(PortReq),
     AccountId = kz_doc:account_id(PortReq),
     Options = [{'auth_by', ?KNM_DEFAULT_AUTH_BY}
@@ -693,24 +725,24 @@ transition_numbers(PortReq) ->
               ,{'dry_run', 'false'}
               ,{'ported_in', 'true'}
               ,{'public_fields', kz_json:from_list([{<<"port_id">>, PortReqId}])}
+              | [{'port_in_module_name', Module} || Module =/= 'undefined']
               ],
-    lager:debug("account ~p creating local numbers for port ~s", [AccountId, PortReqId]),
-    Numbers = kz_json:get_keys(kzd_port_requests:numbers(PortReq)),
+    lager:debug("account ~p creating ~b numbers for port ~s", [AccountId, length(Numbers), PortReqId]),
     case knm_ops:create(Numbers, Options) of
         %% FIXME: opaque
         #{'failed' := Failed} when map_size(Failed) =:= 0 ->
             lager:debug("all numbers ported, removing from port request"),
-            clear_numbers_from_port(PortReq);
-        #{'failed' := Failed, 'succeeded' := _OKs} ->
+            {Numbers, []};
+        #{'failed' := Failed} ->
             NumsFailed = maps:keys(Failed),
             case numbers_not_in_account_nor_in_service(AccountId, NumsFailed) of
                 [] ->
                     lager:debug("these were already assigned and in service: ~p", [NumsFailed]),
-                    clear_numbers_from_port(PortReq);
-                _NumsNotTransitioned ->
-                    lager:debug("failed to transition ~p/~p numbers"
-                               ,[length(_NumsNotTransitioned), length(_OKs)]),
-                    {'error', PortReq}
+                    {Numbers, []};
+                NotTransitioned ->
+                    lager:error("failed to transition ~b of ~b numbers: ~s"
+                               ,[length(NotTransitioned), length(Numbers), kz_binary:join(NotTransitioned)]),
+                    {Numbers -- NotTransitioned, NotTransitioned}
             end
     end.
 
@@ -795,19 +827,28 @@ is_in_account_and_in_service(AccountId, PN) ->
 %% @doc
 %% @end
 %%------------------------------------------------------------------------------
--spec clear_numbers_from_port(kz_json:object()) -> {'ok', kz_json:object()}.
-clear_numbers_from_port(PortReq) ->
-    Setters = [{fun kzd_port_requests:set_numbers/2, kz_json:new()}
-              ,{fun kzd_port_requests:set_pvt_ported_numbers/2, kzd_port_requests:numbers(PortReq)}
+-spec clear_numbers_from_port(kz_json:object(), kz_term:ne_binaries()) -> kz_json:object().
+clear_numbers_from_port(PortReq, Ported) ->
+    Numbers = kzd_port_requests:numbers(PortReq, kz_json:new()),
+    {Moved, Left} = lists:partition(fun({Number, _}) -> lists:member(Number, Ported) end
+                                   ,kz_json:to_proplist(Numbers)
+                                   ),
+    Before = kzd_port_requests:pvt_ported_numbers(PortReq, kz_json:new()),
+    Setters = [{fun kzd_port_requests:set_numbers/2, kz_json:from_list(Left)}
+              ,{fun kzd_port_requests:set_pvt_ported_numbers/2, kz_json:merge(Before, kz_json:from_list(Moved))}
               ],
-    Cleared = kz_doc:setters(PortReq, Setters),
-    case save_doc(Cleared) of
+    kz_doc:setters(PortReq, Setters).
+
+-spec save_cleared(kz_json:object()) -> {'ok', kz_json:object()} | {'error', 'conflict'}.
+save_cleared(PortReq) ->
+    case save_doc(PortReq) of
         {'ok', _PortReq1}=Ok ->
             lager:debug("port numbers cleared"),
             Ok;
-        {'error', 'conflict'} ->
+        {'error', 'conflict'}=Conflict ->
+            %% the numbers are in service by now, so trying again only clears them
             lager:error("port request doc was updated before we could re-save"),
-            {'ok', PortReq};
+            Conflict;
         {'error', _E} ->
             lager:debug("failed to clear numbers: ~p", [_E]),
             {'ok', PortReq}

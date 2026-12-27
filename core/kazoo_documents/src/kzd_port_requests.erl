@@ -39,6 +39,7 @@
 
 %% Private fields
 -export([pvt_account_name/1, pvt_account_name/2, set_pvt_account_name/2, pvt_account_name_path/0]).
+-export([pvt_carrier/1, pvt_carrier/2, set_pvt_carrier/2, pvt_carrier_path/0]).
 -export([pvt_port_authority/1, pvt_port_authority/2, set_pvt_port_authority/2, pvt_port_authority_path/0]).
 -export([pvt_port_authority_name/1, pvt_port_authority_name/2, set_pvt_port_authority_name/2, pvt_port_authority_name_path/0]).
 -export([pvt_port_state/1, pvt_port_state/2, set_pvt_port_state/2, pvt_port_state_path/0]).
@@ -454,6 +455,26 @@ set_pvt_port_state(Doc, PortAuthority) ->
 
 -spec pvt_port_state_path() -> kz_json:path().
 pvt_port_state_path() -> [<<"pvt_port_state">>].
+
+%%------------------------------------------------------------------------------
+%% @doc What the carrier that ports the numbers has for this request.
+%% @see knm_port_orders
+%% @end
+%%------------------------------------------------------------------------------
+-spec pvt_carrier(doc()) -> kz_term:api_object().
+pvt_carrier(Doc) ->
+    pvt_carrier(Doc, 'undefined').
+
+-spec pvt_carrier(doc(), Default) -> kz_json:object() | Default.
+pvt_carrier(Doc, Default) ->
+    kz_json:get_json_value(pvt_carrier_path(), Doc, Default).
+
+-spec set_pvt_carrier(doc(), kz_json:object()) -> doc().
+set_pvt_carrier(Doc, Carrier) ->
+    kz_json:set_value(pvt_carrier_path(), Carrier, Doc).
+
+-spec pvt_carrier_path() -> kz_json:path().
+pvt_carrier_path() -> [<<"pvt_carrier">>].
 
 %%------------------------------------------------------------------------------
 %% @doc

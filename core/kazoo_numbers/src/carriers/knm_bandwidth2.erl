@@ -28,10 +28,6 @@
 
 -elvis([{elvis_style, no_debug_call, disable}]).
 
--ifdef(TEST).
--export([http_options/0]).
--endif.
-
 -include("knm.hrl").
 
 -define(KNM_BW2_CONFIG_CAT, <<(?KNM_CONFIG_CAT)/binary, ".bandwidth2">>).
@@ -47,10 +43,8 @@
         andalso file:write_file(?BW2_DEBUG_FILE, io_lib:format(Format, Args), ['append'])
        ).
 
--define(BW2_BASE_URL, "https://dashboard.bandwidth.com/api").
-
 -define(BW2_ACCOUNT_ID
-       ,kapps_config:get_string(?KNM_BW2_CONFIG_CAT, <<"account_id">>, "")
+       ,kapps_config:get_binary(?KNM_BW2_CONFIG_CAT, <<"account_id">>, <<>>)
        ).
 
 -define(IS_SANDBOX_PROVISIONING_TRUE
@@ -63,18 +57,8 @@
        ,kapps_config:get_string(?KNM_BW2_CONFIG_CAT, <<"order_name_prefix">>, "Kazoo")
        ).
 
--define(BW2_API_USERNAME
-       ,kapps_config:get_binary(?KNM_BW2_CONFIG_CAT, <<"api_username">>, <<>>)
-       ).
--define(BW2_API_PASSWORD
-       ,kapps_config:get_binary(?KNM_BW2_CONFIG_CAT, <<"api_password">>, <<>>)
-       ).
--define(BW2_SIP_PEER
-       ,kapps_config:get_string(?KNM_BW2_CONFIG_CAT, <<"sip_peer">>, "")
-       ).
--define(BW2_SITE_ID
-       ,kapps_config:get_string(?KNM_BW2_CONFIG_CAT, <<"site_id">>, "")
-       ).
+-define(BW2_SIP_PEER, binary_to_list(knm_bandwidth2_util:sip_peer())).
+-define(BW2_SITE_ID, binary_to_list(knm_bandwidth2_util:site_id())).
 
 -define(MAX_SEARCH_QUANTITY
        ,kapps_config:get_pos_integer(?KNM_BW2_CONFIG_CAT, <<"max_search_quantity">>, 500)
@@ -220,7 +204,7 @@ acquire_number(PhoneNumber) ->
                     ],
             Body = xmerl:export_simple([{'Order', Props}], 'xmerl_xml'),
 
-            case api_post(url(["orders"]), Body) of
+            case api_post("orders", Body) of
                 {'error', Reason} ->
                     Error = <<"Unable to acquire number: ", (kz_term:to_binary(Reason))/binary>>,
                     knm_errors:by_carrier(?MODULE, Error, PhoneNumber);
@@ -236,8 +220,7 @@ acquire_number(PhoneNumber) ->
           knm_phone_number:pn_record().
 check_order(OrderId, <<"RECEIVED">>, _Response, PhoneNumber) ->
     timer:sleep(?BW2_ORDER_POLL_INTERVAL),
-    Url = ["orders/", kz_term:to_list(OrderId)],
-    case api_get(url(Url)) of
+    case api_get("orders/" ++ kz_term:to_list(OrderId)) of
         {'error', Reason} ->
             Error = <<"Unable to acquire number: ", (kz_term:to_binary(Reason))/binary>>,
             Num = to_bandwidth2(knm_phone_number:number(PhoneNumber)),
@@ -281,7 +264,7 @@ disconnect_number(_Number) -> _Number.
 
 -spec sites() -> 'ok'.
 sites() ->
-    {'ok', Xml} = api_get(url(["sites"])),
+    {'ok', Xml} = api_get("sites"),
     io:format("listing all sites for account ~p~n", [?BW2_ACCOUNT_ID]),
     Sites = xmerl_xpath:string("Sites/Site", Xml),
     lists:foreach(fun process_site/1, Sites),
@@ -295,7 +278,7 @@ process_site(Site) ->
 
 -spec peers(binary()) -> 'ok'.
 peers(SiteId) ->
-    {'ok', Xml} = api_get(url(["sites/", ?BW2_SITE_ID, "/sippeers"])),
+    {'ok', Xml} = api_get("sites/" ++ ?BW2_SITE_ID ++ "/sippeers"),
     io:format("listing all peers for account ~p, site ~p~n", [?BW2_ACCOUNT_ID, SiteId]),
     Peers = xmerl_xpath:string("SipPeers/SipPeer", Xml),
     lists:foreach(fun process_peer/1, Peers),
@@ -309,61 +292,34 @@ process_peer(Peer) ->
 
 %%% Internals
 
--spec url([nonempty_string()]) -> nonempty_string().
-url(RelativePath) ->
-    lists:flatten(
-      [io_lib:format("~s/accounts/~s/", [?BW2_BASE_URL, ?BW2_ACCOUNT_ID])
-      | RelativePath
-      ]).
-
 -spec search(kz_term:ne_binary(), [nonempty_string()]) -> api_res().
 search(_Num, Params) ->
-    api_get(url(["availableNumbers?" | Params])).
-
--spec auth() -> {'basic_auth', {kz_term:ne_binary(), kz_term:ne_binary()}}.
-auth() ->
-    {'basic_auth', {?BW2_API_USERNAME, ?BW2_API_PASSWORD}}.
-
--spec http_options() -> kz_term:proplist().
-http_options() ->
-    [auth()
-    ,{'ssl', kz_ssl:https_opts()}
-    ,{'timeout', 180 * ?MILLISECONDS_IN_SECOND}
-    ,{'connect_timeout', 180 * ?MILLISECONDS_IN_SECOND}
-    ,{'body_format', 'string'}
-    ].
+    api_get(lists:flatten(["availableNumbers?" | Params])).
 
 -ifndef(TEST).
 -spec api_get(nonempty_string()) -> api_res().
-api_get(Url) ->
-    ?DEBUG_WRITE("Request:~n~s ~s~n", ['get', Url]),
-    Response = kz_http:get(Url, [], [auth()]),
-    handle_response(Response).
+api_get(Path) ->
+    ?DEBUG_WRITE("Request:~n~s ~s~n", ['get', Path]),
+    handle_response(knm_bandwidth2_util:req('v1', 'get', knm_bandwidth2_util:account_path(Path))).
 
--spec api_post(nonempty_string(), binary()) -> api_res().
-api_post(Url, Body) ->
+-spec api_post(nonempty_string(), iodata()) -> api_res().
+api_post(Path, Body) ->
     UnicodeBody = unicode:characters_to_binary(Body),
-    Headers = [{"Accept", "*/*"}
-              ,{"User-Agent", ?KNM_USER_AGENT}
-              ,{"X-BWC-IN-Control-Processing-Type", "process"}
-              ,{"Content-Type", "application/xml"}
-              ],
-    ?DEBUG_WRITE("Request:~n~s ~s~n~p~n~p~p~n", ['post', Url, Headers, Body, UnicodeBody]),
-    Response = kz_http:post(Url, Headers, UnicodeBody, http_options()),
-    handle_response(Response).
+    ?DEBUG_WRITE("Request:~n~s ~s~n~s~n", ['post', Path, UnicodeBody]),
+    handle_response(knm_bandwidth2_util:req('v1', 'post', knm_bandwidth2_util:account_path(Path), "application/xml", UnicodeBody)).
 -else.
 %% A test can answer for Bandwidth itself by putting a fun in the process
 %% dictionary; otherwise the fixtures below do.
 -spec api_get(nonempty_string()) -> api_res().
-api_get(Url) -> handle_response(http('get', Url)).
+api_get(Path) -> handle_response(http('get', Path)).
 
--spec api_post(nonempty_string(), binary()) -> api_res().
-api_post(Url, Body) ->
+-spec api_post(nonempty_string(), iodata()) -> api_res().
+api_post(Path, Body) ->
     _UnicodeBody = unicode:characters_to_binary(Body),
-    handle_response(http('post', Url)).
+    handle_response(http('post', Path)).
 
 -spec http('get' | 'post', nonempty_string()) -> kz_http:ret().
-http(Method, "https://dashboard.bandwidth.com/api/accounts//" ++ Path) ->
+http(Method, Path) ->
     case get('bandwidth2_http') of
         'undefined' -> {'ok', 200, [], fixture(Method, Path)};
         Fun -> Fun(Method, Path)

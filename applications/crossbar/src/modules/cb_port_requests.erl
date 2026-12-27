@@ -24,7 +24,7 @@
         ,get/3
         ,put/1, put/3
         ,patch/3, patch/2
-        ,post/2, post/4
+        ,post/2, post/3, post/4
         ,delete/2, delete/4
         ,acceptable_content_types/0
 
@@ -58,6 +58,7 @@
 -define(PATH_TOKEN_TIMELINE, <<"timeline">>).
 -define(PATH_TOKEN_LAST_SUBMITTED, <<"last_submitted">>).
 -define(PATH_LNP_LOOKUP, <<"lnp_lookup">>).
+-define(PATH_TOKEN_CARRIER, <<"carrier">>).
 
 -define(REQ_TRANSITION, <<"reason">>).
 
@@ -149,7 +150,9 @@ allowed_methods(_PortRequestId, ?PORT_ATTACHMENT) ->
 allowed_methods(_PortRequestId, ?PATH_TOKEN_LOA) ->
     [?HTTP_GET];
 allowed_methods(_PortRequestId, ?PATH_TOKEN_TIMELINE) ->
-    [?HTTP_GET].
+    [?HTTP_GET];
+allowed_methods(_PortRequestId, ?PATH_TOKEN_CARRIER) ->
+    [?HTTP_GET, ?HTTP_POST].
 
 -spec allowed_methods(path_token(), path_token(), path_token()) -> http_methods().
 allowed_methods(_PortRequestId, ?PORT_ATTACHMENT, _AttachmentId) ->
@@ -182,6 +185,7 @@ resource_exists(_PortRequestId, ?PORT_CANCELED) -> 'true';
 resource_exists(_PortRequestId, ?PORT_ATTACHMENT) -> 'true';
 resource_exists(_PortRequestId, ?PATH_TOKEN_LOA) -> 'true';
 resource_exists(_PortRequestId, ?PATH_TOKEN_TIMELINE) -> 'true';
+resource_exists(_PortRequestId, ?PATH_TOKEN_CARRIER) -> 'true';
 resource_exists(_PortRequestId, _) -> 'false'.
 
 -spec resource_exists(path_token(), path_token(), path_token()) -> 'true'.
@@ -286,7 +290,7 @@ validate_port_request(Context, Id, ?HTTP_POST) ->
 validate_port_request(Context, Id, ?HTTP_PATCH) ->
     patch_port_request(open_port_request(Context, Id), Id);
 validate_port_request(Context, Id, ?HTTP_DELETE) ->
-    is_deletable(load_port_request(Context, Id)).
+    cb_port_carrier:check_no_orders(is_deletable(load_port_request(Context, Id))).
 
 -spec patch_port_request(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
 patch_port_request(Context, Id) ->
@@ -297,7 +301,7 @@ patch_port_request(Context, Id) ->
 
 -spec patch_port_request(cb_context:context(), kz_term:ne_binary(), boolean()) -> cb_context:context().
 patch_port_request(Context, Id, 'true') ->
-    OnSuccess = fun(C) -> validate_port_comments(C, fun(C1) -> check_added_numbers(C1, Id) end) end,
+    OnSuccess = fun(C) -> validate_port_comments(C, fun(C1) -> check_changed_numbers(C1, Id) end) end,
     ValidateFun = fun(_PortId, C) -> cb_context:validate_request_data(?SCHEMA, C, OnSuccess) end,
     crossbar_doc:patch_and_validate_doc(Id, Context, ValidateFun);
 patch_port_request(Context, _Id, 'false') ->
@@ -320,14 +324,21 @@ is_only_comments(ReqData) ->
     kz_json:is_empty(kz_json:delete_keys(Ignored, kz_doc:public_fields(ReqData))).
 
 %%------------------------------------------------------------------------------
-%% @doc The numbers a PATCH adds get the check that those of a new request get.
+%% @doc The numbers a PATCH adds are saved in the form that those of a new request
+%% are, and get the same check. The orders at the carriers go by that form.
 %% @end
 %%------------------------------------------------------------------------------
--spec check_added_numbers(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
-check_added_numbers(Context, Id) ->
-    Before = kzd_port_requests:numbers(cb_context:fetch(Context, 'db_doc'), kz_json:new()),
-    After = kzd_port_requests:numbers(cb_context:doc(Context), kz_json:new()),
-    check_numbers_portability(Context, Id, kz_json:get_keys(After) -- kz_json:get_keys(Before)).
+-spec check_changed_numbers(cb_context:context(), kz_term:ne_binary()) -> cb_context:context().
+check_changed_numbers(Context, Id) ->
+    Normalized = normalize_numbers(Context),
+    Before = knm_port_request:normalize_numbers(cb_context:fetch(Context, 'db_doc')),
+    Added = kz_json:get_keys(kzd_port_requests:numbers(cb_context:doc(Normalized)))
+        -- kz_json:get_keys(kzd_port_requests:numbers(Before)),
+    cb_port_carrier:check_removed_numbers(check_numbers_portability(Normalized, Id, Added)).
+
+-spec normalize_numbers(cb_context:context()) -> cb_context:context().
+normalize_numbers(Context) ->
+    cb_context:set_doc(Context, knm_port_request:normalize_numbers(cb_context:doc(Context))).
 
 -spec check_numbers_portability(cb_context:context(), kz_term:api_ne_binary(), kz_term:ne_binaries()) ->
           cb_context:context().
@@ -362,7 +373,9 @@ validate(Context, Id, ?PATH_TOKEN_TIMELINE) ->
         'true' ->
             NewDoc = prepare_timeline(C1, cb_context:doc(C1)),
             cb_context:set_resp_data(C1, NewDoc)
-    end.
+    end;
+validate(Context, Id, ?PATH_TOKEN_CARRIER) ->
+    cb_port_carrier:authorize(Context, fun(C) -> cb_port_carrier:validate(open_port_request(C, Id)) end).
 
 -spec validate_attachments(cb_context:context(), kz_term:ne_binary(), http_method()) ->
           cb_context:context().
@@ -480,6 +493,10 @@ post(Context, ?PATH_LNP_LOOKUP) ->
     end;
 post(Context, Id) ->
     save_and_send_comments(Context, Id, get_new_comments(Context)).
+
+-spec post(cb_context:context(), path_token(), path_token()) -> cb_context:context().
+post(Context, _Id, ?PATH_TOKEN_CARRIER) ->
+    cb_port_carrier:run(Context).
 
 -spec post(cb_context:context(), path_token(), path_token(), path_token()) -> cb_context:context().
 post(Context, Id, ?PORT_ATTACHMENT, AttachmentId) ->
@@ -658,7 +675,7 @@ is_account(AccountId, OtherId) -> AccountId =:= OtherId.
           cb_context:context().
 patch_then_validate_then_maybe_transition(Context, PortId, ToState) ->
     OnSuccess = fun(C) ->
-                        validate_port_comments(C, fun(OtherC) -> maybe_move_state(OtherC, ToState) end)
+                        validate_port_comments(C, fun(OtherC) -> maybe_move_state(check_changed_numbers(OtherC, PortId), ToState) end)
                 end,
     ValidateFun = fun (_PortId, C) ->
                           cb_context:validate_request_data(?SCHEMA, C, OnSuccess)
@@ -897,7 +914,8 @@ read(Context, Id) ->
     Context1 = load_port_request(Context, Id),
     case cb_context:resp_status(Context1) of
         'success' ->
-            PubDoc = knm_port_request:public_fields(cb_context:doc(Context1)),
+            Doc = cb_context:doc(Context1),
+            PubDoc = cb_port_carrier:add_fields(Context1, Doc, knm_port_request:public_fields(Doc)),
             UseDoc = filter_private_comments(Context1, PubDoc),
             cb_context:set_resp_data(cb_context:set_doc(Context1, UseDoc)
                                     ,UseDoc
@@ -1012,7 +1030,7 @@ load_summary_by_type(Context, Type) ->
     end.
 
 summary_by_type_options(Context, Type, IsRanged, AuthorityType) ->
-    [{'mapper', fun normalize_view_results/2}
+    [{'mapper', fun normalize_view_results/3}
     ,{'databases', [?KZ_PORT_REQUESTS_DB]}
     ,{'unchunkable', 'true'}
     ,{'should_paginate', 'false'}
@@ -1113,7 +1131,7 @@ normalize_number_summarize_results(Context, JObj, Acc) ->
         orelse cb_context:is_superduper_admin(Context)
     of
         'true' ->
-            [Normalized | _] = normalize_view_results(JObj, []),
+            [Normalized | _] = normalize_view_results(Context, JObj, []),
             [filter_private_comments(Context, Normalized) | Acc];
         'false' -> Acc
     end.
@@ -1205,11 +1223,11 @@ run_comment_filter(Comments, Filters) ->
 %% @doc
 %% @end
 %%------------------------------------------------------------------------------
--spec normalize_view_results(kz_json:object(), kz_json:objects()) ->
+-spec normalize_view_results(cb_context:context(), kz_json:object(), kz_json:objects()) ->
           kz_json:objects().
-normalize_view_results(ViewResult, Acc) ->
+normalize_view_results(Context, ViewResult, Acc) ->
     Doc = kz_json:get_json_value(<<"doc">>, ViewResult),
-    Normalized = knm_port_request:public_fields(Doc),
+    Normalized = cb_port_carrier:add_fields(Context, Doc, knm_port_request:public_fields(Doc)),
     [add_metadata_fields(Doc, Normalized)
     | Acc
     ].
@@ -1313,8 +1331,7 @@ successful_validation(Context, 'undefined') ->
                                   ),
     cb_context:set_doc(Context, PortReq);
 successful_validation(Context, _Id) ->
-    Normalized = knm_port_request:normalize_numbers(cb_context:doc(Context)),
-    cb_context:set_doc(Context, Normalized).
+    cb_port_carrier:check_removed_numbers(normalize_numbers(Context)).
 
 %%------------------------------------------------------------------------------
 %% @doc
@@ -1435,7 +1452,14 @@ maybe_move_state(Context, PortState, 'success') ->
                                                    ,cb_context:auth_user_id(Context)
                                                    ,cb_context:req_value(Context, ?REQ_TRANSITION)
                                                    ),
-    move_state(Context, PortState, Metadata);
+    Context1 = case PortState of
+                   ?PORT_CANCELED -> cb_port_carrier:check_no_orders(Context);
+                   _ -> Context
+               end,
+    case cb_context:resp_status(Context1) of
+        'success' -> move_state(Context1, PortState, Metadata);
+        _ -> Context1
+    end;
 maybe_move_state(Context, _, _) ->
     Context.
 
@@ -1460,6 +1484,8 @@ move_state(Context, PortState, Metadata) ->
                     ,{<<"cause">>, PortState}
                     ]),
             cb_context:add_validation_error(<<"port_state">>, <<"enum">>, Msg, Context);
+        {'error', 'conflict'} ->
+            cb_context:add_system_error('datastore_conflict', Context);
         {'error', Error} ->
             JObj = kz_json:from_list([{<<"message">>, Error}]),
             cb_context:add_system_error('transition_errors', JObj, Context)

@@ -187,7 +187,7 @@ options_for_new_setters(Options) ->
          ,?NUMBER_STATE_PORT_IN =:= knm_options:state(Options)
          }
     of
-        {'true', 'false'} -> props:set_value('module_name', ?PORT_IN_MODULE_NAME, Options);
+        {'true', 'false'} -> props:set_value('module_name', knm_options:port_in_module_name(Options), Options);
         {_, 'true'} ->       props:set_value('module_name', ?CARRIER_LOCAL, Options);
         _ -> Options
     end.
