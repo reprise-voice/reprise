@@ -18,6 +18,7 @@
         ,mdn_run/1
         ,module_name/1
         ,ported_in/1
+        ,port_in_module_name/1
         ,public_fields/1
         ,state/1, state/2
         ,crossbar/1, crossbar/2
@@ -63,6 +64,7 @@
                   {'dry_run', boolean()} |
                   {'mdn_run', boolean()} |
                   {'module_name', kz_term:ne_binary()} |
+                  {'port_in_module_name', kz_term:ne_binary()} |
                   {'ported_in', boolean()} |
                   {'public_fields', kz_json:object()} |
                   {'state', kz_term:ne_binary()}.
@@ -130,7 +132,7 @@ to_phone_number_setters(Options) ->
     [{setter_fun(Option), Value}
      || {Option, Value} <- props:unique(Options),
         is_atom(Option),
-        Option =/= 'crossbar'
+        not lists:member(Option, ['crossbar', 'port_in_module_name'])
     ].
 
 -spec setter_fun(atom()) -> knm_phone_number:set_function().
@@ -216,6 +218,18 @@ crossbar(Options, Default) ->
 -spec ported_in(options()) -> boolean().
 ported_in(Options) ->
     props:get_is_true('ported_in', Options, 'false').
+
+%%------------------------------------------------------------------------------
+%% @doc The carrier module of a number that is `ported_in'. That is a setting,
+%% whatever `module_name' says, unless it is known which carrier ported it.
+%% @end
+%%------------------------------------------------------------------------------
+-spec port_in_module_name(options()) -> kz_term:ne_binary().
+port_in_module_name(Options) ->
+    case props:get_ne_binary_value('port_in_module_name', Options) of
+        'undefined' -> ?PORT_IN_MODULE_NAME;
+        ModuleName -> ModuleName
+    end.
 
 -spec module_name(options()) -> kz_term:ne_binary().
 module_name(Options) ->

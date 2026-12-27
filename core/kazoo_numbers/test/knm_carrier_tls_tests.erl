@@ -20,14 +20,14 @@
 %%------------------------------------------------------------------------------
 carriers() ->
     [{"bandwidth", fun knm_bandwidth:http_options/0}
-    ,{"bandwidth2", fun knm_bandwidth2:http_options/0}
+    ,{"bandwidth2", fun knm_bandwidth2_util:http_options/0}
     ,{"dash_e911", fun knm_dash_e911:http_options/0}
     ,{"simwood", fun knm_simwood:http_options/0}
     ,{"telnyx", fun knm_telnyx_util:http_options/0}
     ,{"telnyx2", fun knm_telnyx2_util:http_options/0}
     ,{"voip_innovations", fun knm_voip_innovations:http_options/0}
     ,{"voxbone", fun knm_voxbone_util:default_http_options/0}
-     %% vitelity, other and bandwidth2's searches pass no `ssl' option
+     %% vitelity and other pass no `ssl' option
     ,{"no ssl option", fun() -> [] end}
     ].
 
@@ -133,7 +133,7 @@ start_server(ServerConfig) ->
                              {'ok', Listen} = ssl:listen(0, [{'active', 'false'}
                                                             ,{'mode', 'binary'}
                                                             ,{'log_level', 'none'}
-                                                             | ServerConfig
+                                                            | ServerConfig
                                                             ]),
                              {'ok', {_, Port}} = ssl:sockname(Listen),
                              Self ! {self(), Port},

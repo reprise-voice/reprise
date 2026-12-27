@@ -39,6 +39,8 @@
 -export([set_e911_provider/1, set_account_e911_provider/2]).
 -export([lnp_provider/1
         ,set_lnp_provider/1, set_account_lnp_provider/2
+        ,port_providers/1
+        ,set_port_providers/1, set_account_port_providers/2
         ]).
 
 -define(CNAM_PROVIDER(AccountId)
@@ -53,6 +55,9 @@
        ).
 -define(LNP_PROVIDER(AccountId)
        ,kapps_account_config:get_from_reseller(AccountId, ?KNM_CONFIG_CAT, <<"lnp_provider">>, 'undefined')
+       ).
+-define(PORT_PROVIDERS(AccountId)
+       ,kapps_account_config:get_from_reseller(AccountId, ?KNM_CONFIG_CAT, <<"port_providers">>, [])
        ).
 
 -define(SYSTEM_PROVIDERS, kapps_config:get_ne_binaries(?KNM_CONFIG_CAT, <<"providers">>)).
@@ -747,6 +752,39 @@ set_account_lnp_provider(ProviderModule, <<AccountId/binary>>) ->
              ,"set LNP provider for account ~s (reseller ~s) to ~s~n"
              ,[AccountId, ResellerId, ProviderModule]
              ).
+
+%%------------------------------------------------------------------------------
+%% @doc The modules that port numbers in for an account. The first is used unless
+%% another is chosen.
+%% @see knm_gen_port_provider
+%% @end
+%%------------------------------------------------------------------------------
+-spec port_providers(kz_term:api_ne_binary()) -> kz_term:ne_binaries().
+port_providers(AccountId) ->
+    ?PORT_PROVIDERS(AccountId).
+
+%% The modules with commas in between.
+-spec set_port_providers(kz_term:text()) -> 'ok'.
+set_port_providers(ProviderModules) ->
+    Modules = valid_port_providers(ProviderModules),
+    _ = kapps_config:set_default(?KNM_CONFIG_CAT, <<"port_providers">>, Modules),
+    io:format('user', "set port providers to ~s~n", [?PP(Modules)]).
+
+-spec set_account_port_providers(kz_term:text(), kz_term:ne_binary()) -> 'ok'.
+set_account_port_providers(ProviderModules, <<AccountId/binary>>) ->
+    ResellerId = reseller_id(AccountId),
+    Modules = valid_port_providers(ProviderModules),
+    _ = kapps_account_config:set(ResellerId, ?KNM_CONFIG_CAT, <<"port_providers">>, Modules),
+    io:format('user'
+             ,"set port providers for account ~s (reseller ~s) to ~s~n"
+             ,[AccountId, ResellerId, ?PP(Modules)]
+             ).
+
+-spec valid_port_providers(kz_term:text()) -> kz_term:ne_binaries().
+valid_port_providers(ProviderModules) ->
+    Modules = binary:split(kz_term:to_binary(ProviderModules), <<",">>, ['global', 'trim_all']),
+    'true' = lists:all(fun(Module) -> validate_provider_module(Module, 'knm_gen_port_provider') end, Modules),
+    Modules.
 
 %% ensure module exports the required callbacks of the behaviour
 validate_provider_module(ProviderModule, Behaviour) ->

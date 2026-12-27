@@ -1,0 +1,51 @@
+{
+    "$schema": "http://json-schema.org/draft-04/schema#",
+    "_id": "port_requests.carrier",
+    "description": "Schema for what an admin has the carriers do with a port request",
+    "properties": {
+        "action": {
+            "description": "What to do: assign numbers to a carrier and make or update the drafts, submit the orders, look up what became of them, cancel them, or comment on one",
+            "enum": [
+                "prepare",
+                "submit",
+                "refresh",
+                "cancel",
+                "comment"
+            ],
+            "type": "string"
+        },
+        "carrier": {
+            "description": "The name of the carrier that the numbers go to, for `prepare`, or `by_hand` when no order is to be made for them. Without it, each number stays where it is assigned",
+            "minLength": 1,
+            "type": "string"
+        },
+        "content": {
+            "description": "The comment for the carrier",
+            "maxLength": 5000,
+            "minLength": 1,
+            "type": "string"
+        },
+        "numbers": {
+            "description": "The numbers that go to `carrier`. Without it, the whole request does, and what is added to it later on",
+            "items": {
+                "minLength": 1,
+                "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+        },
+        "order_id": {
+            "description": "The order that the comment is on. For `cancel`, the only order to cancel, and then the port request stays open. Without it, all are canceled and the request with them",
+            "minLength": 1,
+            "type": "string"
+        },
+        "requested_date": {
+            "description": "Gregorian timestamp at which the numbers should move, for `submit`. Without it, it is the one chosen before, or the day the customer asked for.",
+            "type": "integer"
+        }
+    },
+    "required": [
+        "action"
+    ],
+    "type": "object"
+}

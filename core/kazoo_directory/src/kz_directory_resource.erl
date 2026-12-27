@@ -284,14 +284,27 @@ transition_port_in(NumberProps) ->
     Comment = <<(?APP_NAME)/binary, "-", (?APP_VERSION)/binary, " automagic">>,
     Metadata = knm_port_request:transition_metadata(MasterAccountId, 'undefined', Comment),
     case knm_port_request:get(Number) of
-        {'ok', PortReq} ->
-            _ = knm_port_request:transition_to_complete(PortReq, Metadata),
-            'ok';
+        {'ok', PortReq} -> transition_port_request(PortReq, Number, Metadata);
         {'error', 'not_found'} ->
             _ = knm_port_request:compatibility_transition(NumberProps, Metadata),
             'ok';
         {'error', _Reason} ->
             lager:debug("failed to transition pending port number ~s: ~p", [Number, _Reason])
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc When carriers were told to port the numbers through their API, a call is
+%% only about its own number. A request that is all done by hand is completed.
+%% @see knm_port_orders:called/2
+%% @end
+%%------------------------------------------------------------------------------
+-spec transition_port_request(kz_json:object(), kz_term:ne_binary(), knm_port_request:transition_metadata()) -> 'ok'.
+transition_port_request(PortReq, Number, Metadata) ->
+    case knm_port_orders:called(PortReq, Number) of
+        'ok' -> 'ok';
+        'not_ordered' ->
+            _ = knm_port_request:transition_to_complete(PortReq, Metadata),
+            'ok'
     end.
 
 -spec generate_profile(resource_param()) -> {'ok', kz_json:object()}.

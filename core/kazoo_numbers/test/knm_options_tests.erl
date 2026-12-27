@@ -34,6 +34,7 @@ to_phone_number_setters_test_() ->
                      [{'module_name', M_1}
                      ,{'module_name', <<"blaaa">>}
                      ,{'module_name', ?CARRIER_MDN}
+                     ,{'port_in_module_name', <<"knm_telnyx2">>}
                      ])
                   )
     ].

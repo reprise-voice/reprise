@@ -15,16 +15,17 @@
 
 -define(PORTABLE, <<"+14155550101">>).
 -define(REFUSED, <<"+14155550102">>).
+-define(TOLL_FREE, <<"+18005550103">>).
 
 lnp_test_() ->
     {'foreach'
     ,fun setup/0
     ,fun(_) -> meck:unload() end
-    ,[{Name, Test} || {Name, Test} <- provider() ++ telnyx() ++ rates()]
+    ,[{Name, Test} || {Name, Test} <- provider() ++ telnyx() ++ rates() ++ bandwidth()]
     }.
 
 setup() ->
-    meck:new(['kapps_config', 'kapps_account_config'], ['passthrough']),
+    meck:new(['kapps_config', 'kapps_account_config', 'kz_cache', 'kz_http'], ['passthrough']),
     meck:expect('kapps_config', 'get_is_true', fun(_, _, Default) -> Default end),
     meck:expect('kapps_config', 'get_float', fun(_, _, Default) -> Default end),
     use_provider(<<"knm_telnyx2_lnp">>).
@@ -52,9 +53,10 @@ provider() ->
      ,fun() ->
               meck:expect('kapps_config', 'set_default', fun(_, _, _) -> {'ok', kz_json:new()} end),
               ?assertEqual('ok', knm_providers:set_lnp_provider('knm_telnyx2_lnp')),
+              ?assertEqual('ok', knm_providers:set_lnp_provider('knm_bandwidth2_lnp')),
               ?assertError(_, knm_providers:set_lnp_provider('knm_telnyx2_e911')),
               ?assertError(_, knm_providers:set_lnp_provider('knm_missing_lnp')),
-              ?assertEqual(1, meck:num_calls('kapps_config', 'set_default', '_'))
+              ?assertEqual(2, meck:num_calls('kapps_config', 'set_default', '_'))
       end
      }
     ].
@@ -196,6 +198,106 @@ rates() ->
       end
      }
     ].
+
+bandwidth() ->
+    [{"says whether Bandwidth can take each number, who has it and where it is"
+     ,fun() ->
+              bandwidth(fun portability/1),
+              Numbers = numbers(lookup([?PORTABLE, ?REFUSED, ?TOLL_FREE])),
+              Portable = json([{<<"carriers">>, [json([{<<"name">>, <<"bandwidth2">>}, {<<"portability">>, 'true'}])]}
+                              ,{<<"losing_carrier">>, json([{<<"name">>, <<"BellSouth">>}, {<<"spid">>, <<"9417">>}])}
+                              ,{<<"rate_center">>, json([{<<"name">>, <<"RALEIGH">>}, {<<"state">>, <<"NC">>}, {<<"lata">>, <<"426">>}, {<<"tier">>, <<"2">>}])}
+                              ]),
+              ?assert(kz_json:are_equal(Portable, value(?PORTABLE, Numbers))),
+              Refused = json([{<<"name">>, <<"bandwidth2">>}, {<<"portability">>, 'false'}, {<<"reason">>, <<"No coverage, Not valid">>}]),
+              ?assert(kz_json:are_equal(json([{<<"carriers">>, [Refused]}]), value(?REFUSED, Numbers))),
+              ?assertEqual('true', value([?TOLL_FREE, <<"carriers">>, 1, <<"portability">>], Numbers)),
+              ?assertEqual([<<"carriers">>], kz_json:get_keys(value(?TOLL_FREE, Numbers)))
+      end
+     }
+    ,{"a number that Bandwidth says nothing about is not refused"
+     ,fun() ->
+              bandwidth(fun(_) -> portability([?PORTABLE]) end),
+              Numbers = numbers(lookup([?PORTABLE, ?TOLL_FREE])),
+              ?assertEqual('undefined', value([?TOLL_FREE, <<"carriers">>], Numbers))
+      end
+     }
+    ,{"too many numbers for one check are checked in parts"
+     ,fun() ->
+              Many = [<<"+1415555", (integer_to_binary(N))/binary>> || N <- lists:seq(1000, 1099)],
+              bandwidth(fun(Numbers) when length(Numbers) > 30 -> bandwidth_error(400, <<"Too many phone numbers">>);
+                           (Numbers) -> portability(Numbers)
+                        end),
+              Numbers = numbers(lookup(Many)),
+              ?assertEqual(Many, [N || N <- Many, value([N, <<"carriers">>, 1, <<"portability">>], Numbers)]),
+              ?assertEqual(7, meck:num_calls('kz_http', 'req', '_'))
+      end
+     }
+    ,{"the lookup fails with Bandwidth's reason, and does not try parts for another failure than a bad request"
+     ,fun() ->
+              bandwidth(fun(_) -> bandwidth_error(500, <<"An unexpected error">>) end),
+              ?assertEqual({'error', {'server_error', <<"An unexpected error">>}}, lookup([?PORTABLE, ?REFUSED])),
+              ?assertEqual(1, meck:num_calls('kz_http', 'req', '_'))
+      end
+     }
+    ,{"nobody waits for Bandwidth forever, and what it answered is kept"
+     ,fun() ->
+              bandwidth(fun(_) -> timer:sleep('infinity') end),
+              ?assertMatch({'error', {'timeout', _}}, lookup([?PORTABLE])),
+              bandwidth(fun([_, _]) -> bandwidth_error(400, <<"Too many phone numbers">>);
+                           ([?PORTABLE]) -> portability([?PORTABLE]);
+                           ([_]) -> timer:sleep('infinity')
+                        end),
+              Numbers = numbers(lookup([?PORTABLE, ?REFUSED])),
+              ?assertEqual('true', value([?PORTABLE, <<"carriers">>, 1, <<"portability">>], Numbers)),
+              ?assertEqual('undefined', value([?REFUSED, <<"carriers">>], Numbers))
+      end
+     }
+    ,{"no numbers, no requests to Bandwidth"
+     ,fun() ->
+              bandwidth(fun(_) -> error('asked') end),
+              ?assert(kz_json:is_empty(numbers(lookup([])))),
+              ?assertEqual(0, meck:num_calls('kz_http', 'req', '_'))
+      end
+     }
+    ].
+
+%%%=============================================================================
+%%% A stand-in for Bandwidth, which takes only the request it documents
+%%%=============================================================================
+bandwidth(Check) ->
+    use_provider(<<"knm_bandwidth2_lnp">>),
+    meck:expect('kapps_config', 'get_binary'
+               ,fun(_, <<"account_id">>, _) -> <<"9900">>;
+                   (_, _, Default) -> Default
+                end),
+    meck:expect('kz_cache', 'peek_local', fun(_, _) -> {'ok', <<"token">>} end),
+    meck:expect('kz_http', 'req'
+               ,fun('post', "https://api.bandwidth.com/api/v2/accounts/9900/porting/portability/phoneNumbers", _, Body, _) ->
+                        Check(kz_json:get_list_value(<<"phoneNumbers">>, kz_json:decode(Body)))
+                end).
+
+portability(Numbers) ->
+    Not = json([{<<"phoneNumber">>, ?REFUSED}, {<<"countryCodeA3">>, <<"USA">>}, {<<"reasons">>, [<<"No coverage">>, <<"Not valid">>]}]),
+    Data = json([{<<"portablePhoneNumbers">>, [group(Number) || Number <- Numbers, Number =/= ?REFUSED]}
+                ,{<<"nonPortablePhoneNumbers">>, [Not || lists:member(?REFUSED, Numbers)]}
+                ]),
+    {'ok', 200, [], kz_json:encode(json([{<<"data">>, Data}, {<<"errors">>, []}]))}.
+
+group(?TOLL_FREE) ->
+    json([{<<"phoneNumberType">>, <<"TOLL_FREE">>}
+         ,{<<"phoneNumbers">>, [?TOLL_FREE]}
+         ,{<<"respOrg">>, json([{<<"exception">>, 'false'}, {<<"id">>, <<"RespOrg 1">>}])}
+         ]);
+group(Number) ->
+    json([{<<"phoneNumberType">>, <<"GEOGRAPHIC">>}
+         ,{<<"phoneNumbers">>, [Number]}
+         ,{<<"losingCarrier">>, json([{<<"name">>, <<"BellSouth">>}, {<<"spid">>, <<"9417">>}])}
+         ,{<<"rateCenter">>, json([{<<"name">>, <<"RALEIGH">>}, {<<"lata">>, <<"426">>}, {<<"state">>, <<"NC">>}, {<<"tier">>, 2}, {<<"vendor">>, <<"Bandwidth CLEC">>}])}
+         ]).
+
+bandwidth_error(Code, Description) ->
+    {'ok', Code, [], kz_json:encode(json([{<<"data">>, 'null'}, {<<"errors">>, [json([{<<"code">>, 1010}, {<<"description">>, Description}])]}]))}.
 
 %%%=============================================================================
 %%% A stand-in for Telnyx, which takes only the two requests it documents

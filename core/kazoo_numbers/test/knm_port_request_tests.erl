@@ -25,6 +25,28 @@ db_dependant() ->
     ,transition_port_from_available()
     ,transition_port_from_available_not_specifying()
     ,transition_port_from_not_found()
+    ,carrier_module_of_ported_numbers()
+    ].
+
+%% What an import says of the carrier has never counted for a ported number. Only
+%% the port request knows better.
+carrier_module_of_ported_numbers() ->
+    Module = fun(Number, Extra) ->
+                     Options = [{'auth_by', ?MASTER_ACCOUNT_ID}, {'ported_in', 'true'} | Extra ++ base()],
+                     [PN] = knm_pipe:succeeded(knm_ops:create([Number], Options)),
+                     knm_phone_number:module_name(PN)
+             end,
+    Import = [{'module_name', <<"knm_telnyx2">>}],
+    Port = [{'port_in_module_name', <<"knm_telnyx2">>}],
+    [{"a new number that is imported as ported gets the configured module"
+     ,?_assertEqual(?PORT_IN_MODULE_NAME, Module(?TEST_CREATE_NUM, Import))
+     }
+    ,{"a new number that a carrier ported gets the module of that carrier"
+     ,?_assertEqual(<<"knm_telnyx2">>, Module(?TEST_CREATE_NUM, Port))
+     }
+    ,{"and so does one that was known already"
+     ,?_assertEqual(<<"knm_telnyx2">>, Module(?TEST_PORT_IN_NUM, Port))
+     }
     ].
 
 base() ->

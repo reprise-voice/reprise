@@ -255,7 +255,7 @@ http_headers(BodyJObj) ->
     [{"Accept", "application/json"}
     ,{"Authorization", "Bearer " ++ binary_to_list(?TOKEN)}
     ,{"User-Agent", ?KNM_USER_AGENT}
-     | [{"Content-Type", "application/json"} || not kz_json:is_empty(BodyJObj)]
+    | [{"Content-Type", "application/json"} || not kz_json:is_empty(BodyJObj)]
     ].
 
 -endif.
@@ -297,6 +297,9 @@ rep({'ok', Code, _Headers, <<"{",_/binary>>=Response})
        Code =:= 202 ->
     ?DEBUG_APPEND("Response:~n~p~n~p~n~s~n", [Code, _Headers, Response]),
     {'ok', maybe_filter_rates(kz_json:decode(Response))};
+rep({'ok', 204, _Headers, _NoContent}) ->
+    ?DEBUG_APPEND("Response:~n204~n~p~n", [_Headers]),
+    {'ok', kz_json:new()};
 rep({'ok', Code, _Headers, Response}) ->
     ?DEBUG_APPEND("Response:~n~p~n~p~n~s~n", [Code, _Headers, Response]),
     Reason = http_code(Code),
@@ -312,6 +315,7 @@ http_code(400) -> 'bad_request';
 http_code(401) -> 'unauthenticated';
 http_code(403) -> 'unauthorized';
 http_code(404) -> 'not_found';
+http_code(409) -> 'conflict';
 http_code(422) -> 'unprocessable_entity';
 http_code(429) -> 'too_many_requests';
 http_code(Code) when Code >= 500 -> 'server_error';

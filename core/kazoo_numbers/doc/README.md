@@ -166,7 +166,8 @@ These provider modules can be configured on the reseller document.
 Here are their defaults and possible values:
 
 * `"cnam_provider"`: `"knm_cnam_notifier"` (other possible values: `"knm_telnyx_cnam"`, `"knm_telnyx2_cnam"`, `"knm_vitelity_cnam"`)
-* `"lnp_provider"`: not set (possible values: `"knm_telnyx2_lnp"`). It answers portability lookups, see below.
+* `"lnp_provider"`: not set (possible values: `"knm_telnyx2_lnp"`, `"knm_bandwidth2_lnp"`). It answers portability lookups, see below.
+* `"port_providers"`: none (possible values: `"knm_telnyx2_port"`, `"knm_bandwidth2_port"`). They port numbers in through the APIs of carriers, see below.
 * `"e911_provider"`: `"knm_intrado_e911"`, which is not part of this codebase (other possible values: `"knm_dash_e911"`, `"knm_telnyx_e911"`, `"knm_telnyx2_e911"`, `"knm_vitelity_e911"`)
 
 !!! warning
@@ -206,6 +207,9 @@ Before a number is ported in, `POST /v2/accounts/{ACCOUNT_ID}/port_requests/lnp_
 * `sup knm_providers set_lnp_provider {MODULE}` sets it for the system, and `sup knm_providers set_account_lnp_provider {MODULE} {ACCOUNT_ID}` for the reseller of an account. Both refuse a module that does not exist or cannot do lookups.
 * There is no default. Without a provider a lookup fails with a `503` named `no_lnp_provider`.
 * `"knm_telnyx2_lnp"` asks Telnyx, with the `"token"` in `system_config/number_manager.telnyx2`.
+* `"knm_bandwidth2_lnp"` asks Bandwidth, with the `"client_id"`, `"client_secret"` and `"account_id"` in `system_config/number_manager.bandwidth2`.
+
+One provider answers for all numbers, whichever carrier ports them in the end. Choose that of the carrier that gets most of the ports.
 
 A provider is a module with the `knm_gen_lnp` behaviour.
 
@@ -218,6 +222,72 @@ A provider is a module with the `knm_gen_lnp` behaviour.
 * Which carrier has a number that was ported is licensed NPAC data. Telnyx gives it only to accounts it has approved as Permitted NPAC Users; ask Telnyx support for that. Other accounts get the carrier that the number's block was first given to, and the type of line it had there. `losing_carrier.is_confirmed` is `false` then.
 * `rate_center` is left out, because Telnyx does not have it.
 * A lookup takes 15 seconds at most. What Telnyx has not answered by then, or answers with an error, is left out of the reply. The lookup fails with a `502` when Telnyx answered nothing at all.
+
+
+##### LNP lookups through the Bandwidth API v2
+
+* `carriers` has one entry, `"bandwidth2"`: whether Bandwidth can take the number, and in `reason` why not. It is the check that `knm_bandwidth2_port` drafts its orders with.
+* `losing_carrier` has the name and the SPID, and `rate_center` the name, state, LATA and tier. Bandwidth gives neither for a toll-free number, nor for one that it cannot take. It does not say whether the carrier is wireless.
+* When Bandwidth refuses a check as a bad request, for example because it has too many numbers, it is sent again in halves.
+* A lookup takes 15 seconds at most. What Bandwidth has not answered by then, or answers with an error, is left out of the reply. The lookup fails with a `502` when Bandwidth answered nothing at all.
+
+
+#### Port orders
+
+`"port_providers"` in `system_config/number_manager` lists the modules that carry out port requests, each through the API of one carrier. A reseller's own list takes precedence over the system's.
+
+* `sup knm_providers set_port_providers {MODULE},{MODULE}` sets them for the system, and `sup knm_providers set_account_port_providers {MODULE},{MODULE} {ACCOUNT_ID}` for the reseller of an account. Both refuse a module that does not exist or cannot order ports.
+* There is no default. Without a provider, port requests are carried out by hand.
+* `"knm_telnyx2_port"` orders them from Telnyx, with the `"token"` in `system_config/number_manager.telnyx2`.
+* `"knm_bandwidth2_port"` orders them from Bandwidth, with the credential and the site in `system_config/number_manager.bandwidth2`, see [Bandwidth2](./knm_bandwidth2.md).
+
+A request goes to the first provider, unless it names the carrier of another in `winning_carrier`. When it names a carrier that has no provider, its numbers are ordered by hand.
+
+An admin can have any number of a request go to another provider, or be ordered by hand, so one request can be split between carriers. Each carrier gets as many orders as it needs for its numbers. A number that is on a submitted order stays there until that order is canceled, which can be done for one order while the request and its other orders go on. When a submission got no answer, the number stays too, until the carrier says whether it has the order: it is never ordered twice.
+
+`knm_port_orders` does the rest, the same for every carrier:
+
+1. When a request is `submitted`, its orders are drafted at the carriers and kept in line with the request. Nothing is ordered yet.
+2. An admin reviews the request, assigns its numbers and has the orders submitted, all at once, through [`/port_requests/{PORT_REQUEST_ID}/carrier`](../../../applications/crossbar/doc/port_requests.md#port-through-the-apis-of-the-carriers). The request becomes `pending`.
+3. When the carriers have confirmed the date of every order, the request becomes `scheduled`, with the first of these dates as `scheduled_date`.
+4. When an order is ported, its numbers are put in service. The request becomes `completed` with the last of them. A number gets the carrier module of the provider that ported it, `knm_telnyx2` for Telnyx and `knm_bandwidth2` for Bandwidth, and nothing is bought. A number that was ordered by hand is put in service by its first call, or when somebody completes the request, which stays open until then.
+5. When an admin cancels the whole port, the request becomes `canceled` once no order is under way. Numbers that had moved by then are in service, and those that had not are left on the request.
+
+The `port_request` crawler of the `tasks` application asks the carriers how the orders are: every five minutes, and every minute from a day before the date of an order until it is ported. A call to a number that is on an order has it asked at once. Several nodes can run the crawler, because a node claims a request in the database before it changes anything.
+
+What needs a person is an alert on the request, and a private comment, which goes to the port authority by email. The customer is not told, and the request keeps its state. That is so when the carrier refuses or cancels an order, when a date has passed by a day without the numbers being ported, when a carrier no longer finds an order that was submitted, when an order has a number that is not on the request, and when ported numbers could not be put in service. Only those that failed are named and left on the request.
+
+When a carrier does not submit or cancel an order that somebody asked for, that is an alert too, but it is not mailed. It goes with the next try, or when the order gets another status.
+
+An order that its carrier no longer finds is not taken for canceled, because that is also so for all orders when the settings name another account. When it really is gone, an admin cancels it.
+
+##### Port orders through another carrier
+
+A provider is a module with the `knm_gen_port_provider` behaviour, which says what each function has to do. It turns what the carrier has into orders of one form, and keeps to itself all that is particular to the carrier. Carriers can differ in this without a change to `knm_port_orders`:
+
+* One order can take any numbers, or only those of one current carrier or one kind. The provider divides them.
+* The carrier can delete drafts after a while, or have no drafts. Without them, the drafts are only kept here, and `place_order/4` makes an order of each when the request is submitted.
+* An order that was refused can have to be submitted again, or be under way again as soon as it is corrected. It is only corrected when an admin submits it.
+* `available_dates/1` is optional. Without it an admin can ask for any day.
+* `comments/1` and `add_comment/2` are optional.
+
+##### Port orders through the Telnyx API v2
+
+* Telnyx splits the numbers of a request into several orders, by country, type and current carrier. The orders have the ID of the request as their `customer_reference`.
+* The letter of authorization is the attachment `loa.pdf` or `form.pdf`, and the bill is `bill.pdf`.
+* Telnyx deletes a draft after 30 days. It is made again while the request waits for review.
+* Telnyx cancels an order that it refused when nobody corrects it for 14 days.
+* Telnyx does not cancel an order in the last 48 hours before its date. Its answer is passed on.
+
+##### Port orders through the Bandwidth API v2
+
+* Bandwidth ports numbers of one current carrier and rate center together, so a request gets an order for each group that its portability check names. The orders have the ID of the request as their `customerOrderId`.
+* Numbers that Bandwidth cannot port are named in an alert, with its reason. Send these to another carrier.
+* The numbers go to the sub-account `"site_id"` and the location `"sip_peer"`. Toll-free numbers go to the RespOrg `"resp_org_id"`. Accounts that use Voice Configuration Packages need `"voice_configuration_package_id"`.
+* Bandwidth deletes a draft that was not changed for 48 hours. It is made again while the request waits for review.
+* Correcting a refused order submits it again.
+* An order cannot be changed or canceled in the last 24 hours before its date.
+* The search for orders and the notes are only documented for v1 of the API, so they are asked for there.
 
 
 ### Converters

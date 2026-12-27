@@ -11,12 +11,30 @@ All notable changes to Reprise are recorded here. The format follows
 - `kazoo_numbers`: `lnp_provider` in `system_config/number_manager`, or a
   reseller's own, names the module that looks up numbers for a port request:
   whether they can be ported and which carrier has them. `knm_telnyx2_lnp` asks
-  Telnyx. There is no default. See "LNP lookups" in
+  Telnyx and `knm_bandwidth2_lnp` asks Bandwidth. There is no default. See
+  "LNP lookups" in
   [core/kazoo_numbers/doc/README.md](core/kazoo_numbers/doc/README.md).
 - `crossbar`: a portability lookup takes at most 100 numbers, and a token of
   the account for each, from the `lnp_lookup` buckets in
   `system_config/token_buckets`. Only super duper admins are told which carrier
   was asked and what it said.
+- `kazoo_numbers`: `port_providers` in `system_config/number_manager`, or a
+  reseller's own, lists the modules that port numbers in, each through the API of
+  a carrier. A number goes to the first of them, to the one its request names, or
+  to the one an admin chooses for it, so that a request can be split between
+  carriers. Orders are drafted when a customer submits a port request, and an
+  admin reviews and submits them. From then on the request takes its date from
+  the carrier, and its numbers are put in service when the carrier has ported
+  them. `knm_telnyx2_port` does this with Telnyx and
+  `knm_bandwidth2_port` with Bandwidth. There is no default, and
+  without a provider ports are carried out by hand as before. Refresh the
+  views of the `port_requests` database after an upgrade. See "Port orders" in
+  [core/kazoo_numbers/doc/README.md](core/kazoo_numbers/doc/README.md).
+- `crossbar`: `/port_requests/{id}/carrier`, where a super duper admin sees the
+  orders of a port request at the carriers, assigns its numbers, submits, checks
+  and cancels the orders, and writes to the carriers. See "Port through the APIs
+  of the carriers" in
+  [applications/crossbar/doc/port_requests.md](applications/crossbar/doc/port_requests.md).
 - `callcenter`: a `wallboards` Crossbar API, which stores the settings of the
   screens that show live queues to a room: the queues, the numbers and the
   limits at which they change colour. See
@@ -59,6 +77,21 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Changed
 
+- Bandwidth v2 (`knm_bandwidth2`): requests are signed in with an access token.
+  `client_id` and `client_secret` in `system_config/number_manager.bandwidth2`
+  replace `api_username` and `api_password`, which Bandwidth stopped accepting
+  on December 2, 2026. Set them to those of an API credential from the Bandwidth
+  dashboard.
+- `tasks`: old port requests that are `pending`, or have orders that are still
+  open at a carrier, are no longer deleted by the cleanup.
+- `kazoo_directory`: a call to a number that is being ported completes its port
+  request only when the whole port was carried out by hand. When orders were
+  submitted through a carrier's API, the carrier is asked which numbers have
+  moved, and a number of that request that was ordered by hand is put in service
+  on its own.
+- `crossbar`: moving a port request to another state answers with a `409`
+  `datastore_conflict` when the request was changed at the same time, and with a
+  validation error instead of a `500` when its port authority is not known.
 - `callcenter`: a user on a queue is an agent. They used to need a
   `call_center` object on their user document as well, and without one the
   `agents` API did not list them or let them log in, and do-not-disturb did

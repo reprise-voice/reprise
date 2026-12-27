@@ -31,7 +31,7 @@ port_requests_test_() ->
     {'setup'
     ,fun setup/0
     ,fun(_) -> meck:unload() end
-    ,[{Name, ?_test(Test())} || {Name, Test} <- ownership() ++ state() ++ numbers() ++ comments() ++ private_comments() ++ attachments() ++ lookups()]
+    ,[{Name, ?_test(Test())} || {Name, Test} <- ownership() ++ state() ++ numbers() ++ comments() ++ private_comments() ++ attachments() ++ lookups() ++ carrier()]
     }.
 
 %% The requests of all accounts are in one database.
@@ -61,21 +61,21 @@ ownership() ->
               ?assertEqual('success', cb_context:resp_status(validate(C, [?PORT_ID], <<"unconfirmed">>)))
       end
      }
-     | [{"another account cannot " ++ What
-        ,fun() ->
-                 Context = request(Verb, ?STRANGER_ID, Tokens, Data, <<"unconfirmed">>),
-                 ?assertEqual('error', cb_context:resp_status(Context))
-         end
-        }
-        || {What, Verb, Tokens, Data} <- [{"change it", <<"PATCH">>, [?PORT_ID], Rename}
-                                         ,{"replace it", <<"POST">>, [?PORT_ID], kz_json:set_value(<<"numbers">>, numbers([?NUMBER]), Rename)}
-                                         ,{"delete it", <<"DELETE">>, [?PORT_ID], 'undefined'}
-                                         ,{"submit it", <<"PATCH">>, [?PORT_ID, <<"submitted">>], kz_json:new()}
-                                         ,{"read its timeline", <<"GET">>, [?PORT_ID, <<"timeline">>], 'undefined'}
-                                         ,{"list its attachments", <<"GET">>, [?PORT_ID, <<"attachments">>], 'undefined'}
-                                         ,{"add an attachment", <<"PUT">>, [?PORT_ID, <<"attachments">>], 'undefined'}
-                                         ]
-       ]
+    | [{"another account cannot " ++ What
+       ,fun() ->
+                Context = request(Verb, ?STRANGER_ID, Tokens, Data, <<"unconfirmed">>),
+                ?assertEqual('error', cb_context:resp_status(Context))
+        end
+       }
+       || {What, Verb, Tokens, Data} <- [{"change it", <<"PATCH">>, [?PORT_ID], Rename}
+                                        ,{"replace it", <<"POST">>, [?PORT_ID], kz_json:set_value(<<"numbers">>, numbers([?NUMBER]), Rename)}
+                                        ,{"delete it", <<"DELETE">>, [?PORT_ID], 'undefined'}
+                                        ,{"submit it", <<"PATCH">>, [?PORT_ID, <<"submitted">>], kz_json:new()}
+                                        ,{"read its timeline", <<"GET">>, [?PORT_ID, <<"timeline">>], 'undefined'}
+                                        ,{"list its attachments", <<"GET">>, [?PORT_ID, <<"attachments">>], 'undefined'}
+                                        ,{"add an attachment", <<"PUT">>, [?PORT_ID, <<"attachments">>], 'undefined'}
+                                        ]
+      ]
     ].
 
 %% What was submitted is what the port authority works from.
@@ -126,6 +126,24 @@ numbers() ->
      ,fun() ->
               Context = Add(?FREE_NUMBER),
               ?assertEqual('success', cb_context:resp_status(Context)),
+              ?assertEqual([?NUMBER, ?FREE_NUMBER]
+                          ,lists:sort(kz_json:get_keys(kzd_port_requests:numbers(cb_context:doc(Context))))
+                          )
+      end
+     }
+    ,{"it is saved in the form that carriers use, however it was written"
+     ,fun() ->
+              Context = Add(<<"4155550191">>),
+              ?assertEqual('success', cb_context:resp_status(Context)),
+              ?assertEqual([?NUMBER, ?FREE_NUMBER]
+                          ,lists:sort(kz_json:get_keys(kzd_port_requests:numbers(cb_context:doc(Context))))
+                          )
+      end
+     }
+    ,{"also along with a change of its state"
+     ,fun() ->
+              Data = kz_json:from_list([{<<"numbers">>, numbers([<<"4155550191">>])}]),
+              Context = request(<<"PATCH">>, ?ACCOUNT_ID, [?PORT_ID, <<"submitted">>], Data, <<"unconfirmed">>),
               ?assertEqual([?NUMBER, ?FREE_NUMBER]
                           ,lists:sort(kz_json:get_keys(kzd_port_requests:numbers(cb_context:doc(Context))))
                           )
@@ -288,26 +306,193 @@ lookups() ->
               ?assertEqual({'error', 400}, begin C = Ask(Many, 'false'), {cb_context:resp_status(C), cb_context:resp_error_code(C)} end)
       end
      }
-     | [{"a lookup fails " ++ When
-        ,fun() ->
-                 Context = Lookup({'error', Error}, 'false'),
-                 ?assertEqual({'error', Code, Name}
-                             ,{cb_context:resp_status(Context), cb_context:resp_error_code(Context), cb_context:resp_error_msg(Context)}
-                             )
-         end
-        }
-        || {When, Error, Code, Name} <- [{"when there is no provider", 'no_provider', 503, <<"no_lnp_provider">>}
-                                        ,{"when the provider does", {'unauthenticated', <<"bad key">>}, 502, <<"bad_gateway">>}
-                                        ]
-       ]
+    | [{"a lookup fails " ++ When
+       ,fun() ->
+                Context = Lookup({'error', Error}, 'false'),
+                ?assertEqual({'error', Code, Name}
+                            ,{cb_context:resp_status(Context), cb_context:resp_error_code(Context), cb_context:resp_error_msg(Context)}
+                            )
+        end
+       }
+       || {When, Error, Code, Name} <- [{"when there is no provider", 'no_provider', 503, <<"no_lnp_provider">>}
+                                       ,{"when the provider does", {'unauthenticated', <<"bad key">>}, 502, <<"bad_gateway">>}
+                                       ]
+      ]
     ].
+
+%% The carrier is asked with the account of the platform.
+carrier() ->
+    Path = [?PORT_ID, <<"carrier">>],
+    Orders = fun(Status) ->
+                     Order = kz_json:from_list([{<<"id">>, <<"order1">>}, {<<"provider">>, <<"knm_telnyx2_port">>}, {<<"status">>, Status}, {<<"numbers">>, [?NUMBER]}]),
+                     kz_json:from_list([{<<"orders">>, [Order]}, {<<"is_open">>, 'true'}])
+             end,
+    As = fun(IsAdmin, Verb, Tokens, Data, State) ->
+                 C = context(Verb, ?ACCOUNT_ID, Tokens, kz_json:from_list(Data)),
+                 validate(cb_context:store(C, 'is_superduper_admin', IsAdmin), Tokens, State)
+         end,
+    Error = fun(Context) -> {cb_context:resp_error_code(Context), cb_context:resp_error_msg(Context)} end,
+    Run = fun(Data, Answer) ->
+                  [meck:expect('knm_port_orders', F, A, Answer) || {F, A} <- [{'prepare', 1}, {'prepare', 3}, {'submit', 3}, {'cancel', 3}]],
+                  Context = As('true', <<"POST">>, Path, Data, <<"submitted">>),
+                  ?assertEqual('success', cb_context:resp_status(Context)),
+                  cb_port_requests:post(Context, ?PORT_ID, <<"carrier">>)
+          end,
+    With = fun(Status, Test) ->
+                   fun() ->
+                           put('pvt_carrier', Orders(Status)),
+                           Test(),
+                           erase('pvt_carrier')
+                   end
+           end,
+    [{"only an admin asks the carrier, or has it do anything"
+     ,fun() ->
+              [?assertMatch({403, _}, Error(As('false', Verb, Path, Data, <<"submitted">>)))
+               || {Verb, Data} <- [{<<"GET">>, []}, {<<"POST">>, [{<<"action">>, <<"submit">>}]}]
+              ]
+      end
+     }
+    ,{"an action has to be one there is, and complete"
+     ,fun() ->
+              [?assertMatch({400, _}, Error(As('true', <<"POST">>, Path, Data, <<"submitted">>)))
+               || Data <- [[]
+                          ,[{<<"action">>, <<"port">>}]
+                          ,[{<<"action">>, <<"comment">>}, {<<"content">>, <<"hello">>}]
+                          ,[{<<"action">>, <<"submit">>}, {<<"requested_date">>, <<"tomorrow">>}]
+                          ,[{<<"action">>, <<"prepare">>}, {<<"numbers">>, [?NUMBER]}]
+                          ,[{<<"action">>, <<"prepare">>}, {<<"carrier">>, <<"Telnyx">>}, {<<"numbers">>, []}]
+                          ]
+              ]
+      end
+     }
+    ,{"an admin submits the request on a date"
+     ,With(<<"draft">>
+          ,fun() ->
+                   Submitted = kzd_port_requests:set_pvt_carrier(port_request(<<"pending">>), Orders(<<"submitted">>)),
+                   Context = Run([{<<"action">>, <<"submit">>}, {<<"requested_date">>, 64000000000}], {'ok', Submitted}),
+                   ?assertEqual('success', cb_context:resp_status(Context)),
+                   ?assertEqual(<<"Telnyx">>, carrier_name(cb_context:resp_data(Context))),
+                   ?assertEqual(64000000000, meck:capture('last', 'knm_port_orders', 'submit', '_', 2))
+           end
+          )
+     }
+    ,{"an admin has some of the numbers, all of them, or none in particular go to a carrier"
+     ,With(<<"draft">>
+          ,fun() ->
+                   Prepare = fun(Data) ->
+                                     Context = Run([{<<"action">>, <<"prepare">>} | Data], {'ok', port_request(<<"submitted">>)}),
+                                     ?assertEqual('success', cb_context:resp_status(Context)),
+                                     {_, {_, 'prepare', [_ | Args]}, _} = lists:last([Call || {_, {_, 'prepare', _}, _}=Call <- meck:history('knm_port_orders')]),
+                                     Args
+                             end,
+                   ?assertEqual([<<"Bandwidth">>, [?NUMBER]], Prepare([{<<"carrier">>, <<"Bandwidth">>}, {<<"numbers">>, [?NUMBER]}])),
+                   ?assertEqual([<<"by_hand">>, 'all'], Prepare([{<<"carrier">>, <<"by_hand">>}])),
+                   ?assertEqual([], Prepare([]))
+           end
+          )
+     }
+    ,{"an admin cancels one order, or the port"
+     ,With(<<"submitted">>
+          ,fun() ->
+                   Cancel = fun(Data) ->
+                                    _ = Run([{<<"action">>, <<"cancel">>} | Data], {'ok', port_request(<<"pending">>)}),
+                                    meck:capture('last', 'knm_port_orders', 'cancel', '_', 2)
+                            end,
+                   ?assertEqual(<<"order1">>, Cancel([{<<"order_id">>, <<"order1">>}])),
+                   ?assertEqual('undefined', Cancel([]))
+           end
+          )
+     }
+    | [{"an admin is told " ++ What
+       ,fun() -> ?assertEqual(Expected, Error(Run([{<<"action">>, <<"submit">>}], {'error', Reason}))) end
+       }
+       || {What, Reason, Expected} <- [{"what the carrier refuses", {'unprocessable_entity', <<"Bad address">>}, {422, <<"carrier_refused">>}}
+                                      ,{"that the carrier is out of reach", {'no_response', <<"timeout">>}, {502, <<"bad_gateway">>}}
+                                      ,{"that somebody else is at it", 'busy', {409, <<"port_request_busy">>}}
+                                      ,{"that there is nothing to submit", 'nothing_to_do', {409, <<"invalid_port_state">>}}
+                                      ,{"that no carrier is set up", 'no_provider', {503, <<"no_port_provider">>}}
+                                      ,{"that it is no carrier we port with", 'unknown_carrier', {400, <<"validation error">>}}
+                                      ]
+      ]
+    ] ++
+        [{"the carrier is on the request for an admin, and for nobody else"
+         ,With(<<"exception">>
+              ,fun() ->
+                       Carrier = fun(IsAdmin) ->
+                                         Context = As(IsAdmin, <<"GET">>, [?PORT_ID], [], <<"pending">>),
+                                         ?assertEqual('success', cb_context:resp_status(Context)),
+                                         carrier_name(kz_json:get_json_value(<<"carrier">>, cb_context:get_metadata(Context), kz_json:new()))
+                                 end,
+                       ?assertEqual(<<"Telnyx">>, Carrier('true')),
+                       ?assertEqual('undefined', Carrier('false')),
+                       Shown = kz_json:encode(cb_context:resp_data(As('false', <<"GET">>, [?PORT_ID], [], <<"pending">>))),
+                       ?assertEqual('nomatch', binary:match(Shown, [<<"telnyx">>, <<"Telnyx">>]))
+               end
+              )
+         }
+        ,{"a request that the carrier works on is not canceled or deleted here"
+         ,With(<<"submitted">>
+              ,fun() ->
+                       Cancel = As('true', <<"PATCH">>, [?PORT_ID, <<"canceled">>], [], <<"pending">>),
+                       ?assertEqual({409, <<"port_is_ordered">>}, Error(Cancel)),
+                       Delete = As('true', <<"DELETE">>, [?PORT_ID], [], <<"rejected">>),
+                       ?assertEqual({409, <<"port_is_ordered">>}, Error(Delete))
+               end
+              )
+         }
+        ,{"nor while its orders are being submitted, which it does not say yet"
+         ,With(<<"draft">>
+              ,fun() ->
+                       put('pvt_carrier', kz_json:set_value(<<"claimed_until">>, kz_time:now_s() + 60, get('pvt_carrier'))),
+                       Cancel = As('true', <<"PATCH">>, [?PORT_ID, <<"canceled">>], [], <<"submitted">>),
+                       ?assertEqual({409, <<"port_request_busy">>}, Error(Cancel)),
+                       Delete = As('true', <<"DELETE">>, [?PORT_ID], [], <<"rejected">>),
+                       ?assertEqual({409, <<"port_request_busy">>}, Error(Delete))
+               end
+              )
+         }
+        ,{"a number that a carrier ports is not taken off the request"
+         ,With(<<"submitted">>
+              ,fun() ->
+                       Other = [{<<"numbers">>, numbers([?FREE_NUMBER])}],
+                       Patch = [{<<"numbers">>, kz_json:from_list([{?NUMBER, 'null'}, {?FREE_NUMBER, kz_json:new()}])}],
+                       Replace = [{<<"name">>, <<"Main office">>} | Other],
+                       [?assertEqual({Verb, {409, <<"port_is_ordered">>}}, {Verb, Error(As('false', Verb, Path1, Data, <<"rejected">>))})
+                        || {Verb, Path1, Data} <- [{<<"PATCH">>, [?PORT_ID], Patch}
+                                                  ,{<<"POST">>, [?PORT_ID], Replace}
+                                                  ,{<<"PATCH">>, [?PORT_ID, <<"submitted">>], Patch}
+                                                  ]
+                       ],
+                       Kept = As('false', <<"PATCH">>, [?PORT_ID], Other, <<"rejected">>),
+                       ?assertEqual('success', cb_context:resp_status(Kept))
+               end
+              )
+         }
+        ,{"one that is only on a draft is"
+         ,With(<<"draft">>
+              ,fun() ->
+                       Patch = [{<<"numbers">>, kz_json:from_list([{?NUMBER, 'null'}, {?FREE_NUMBER, kz_json:new()}])}],
+                       Context = As('false', <<"PATCH">>, [?PORT_ID], Patch, <<"rejected">>),
+                       ?assertEqual('success', cb_context:resp_status(Context)),
+                       ?assertEqual([?FREE_NUMBER], kz_json:get_keys(kzd_port_requests:numbers(cb_context:doc(Context))))
+               end
+              )
+         }
+        ,{"one with only a draft there is"
+         ,With(<<"draft">>
+              ,fun() ->
+                       ?assertEqual('success', cb_context:resp_status(As('true', <<"DELETE">>, [?PORT_ID], [], <<"rejected">>)))
+               end
+              )
+         }
+        ].
 
 %%%=============================================================================
 %%% A request, as Crossbar validates it
 %%%=============================================================================
 setup() ->
     meck:new(['kz_datamgr', 'kzd_port_requests', 'kzd_users', 'kzd_accounts', 'kz_services_reseller'
-             ,'knm_port_request', 'knm_numbers', 'knm_gen_lnp', 'kapps_config', 'crossbar_services', 'kz_buckets'
+             ,'knm_port_request', 'knm_numbers', 'knm_gen_lnp', 'knm_port_orders', 'knm_providers', 'kapps_config', 'crossbar_services', 'kz_buckets'
              ]
             ,['passthrough']
             ),
@@ -317,6 +502,7 @@ setup() ->
     meck:expect('kapps_config', 'get_ne_binary', fun(_, _, Default) -> Default end),
     meck:expect('kapps_config', 'get_ne_binary', fun(_, _, Default, _) -> Default end),
     meck:expect('kz_buckets', 'consume_tokens', fun(_, _, _) -> 'true' end),
+    meck:expect('knm_providers', 'port_providers', fun(_) -> [] end),
     meck:expect('kzd_port_requests', 'find_port_authority', fun(_) -> ?PARENT_ID end),
     meck:expect('kz_services_reseller', 'get_id', fun(_) -> <<"master">> end),
     meck:expect('kzd_accounts', 'is_in_account_hierarchy', fun(_, _, _) -> 'true' end),
@@ -379,12 +565,16 @@ context(Verb, AccountId, Tokens, Data) ->
                        ]
                       ).
 
+%% Of the first order.
+carrier_name(Carrier) -> kz_json:get_value([<<"orders">>, 1, <<"carrier">>], Carrier).
+
 rename() -> kz_json:from_list([{<<"name">>, <<"Renamed">>}]).
 
 numbers(Numbers) -> kz_json:from_list([{Number, kz_json:new()} || Number <- Numbers]).
 
 port_request(State) ->
-    kz_json:from_list([{<<"_id">>, ?PORT_ID}
+    kz_json:from_list([{<<"pvt_carrier">>, get('pvt_carrier')}
+                      ,{<<"_id">>, ?PORT_ID}
                       ,{<<"_rev">>, <<"1-abc">>}
                       ,{<<"pvt_type">>, <<"port_request">>}
                       ,{<<"pvt_account_id">>, ?ACCOUNT_ID}
