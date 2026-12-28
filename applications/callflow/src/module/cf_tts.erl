@@ -7,6 +7,10 @@
 %%%   <dt>`text'</dt>
 %%%   <dd>This is what should be said.</dd>
 %%%
+%%%   <dt>`id'</dt>
+%%%   <dd>Optional, the media ID of a recording of the text. It is played
+%%%   instead of having an engine speak the text while the caller waits.</dd>
+%%%
 %%%   <dt>`voice'</dt>
 %%%   <dd>One of: `male' or `female'.</dd>
 %%%
@@ -35,6 +39,13 @@
 %%------------------------------------------------------------------------------
 -spec handle(kz_json:object(), kapps_call:call()) -> 'ok'.
 handle(Data, Call) ->
+    case kz_json:get_ne_binary_value(<<"id">>, Data) of
+        'undefined' -> speak(Data, Call);
+        _MediaId -> cf_play:handle(Data, Call)
+    end.
+
+-spec speak(kz_json:object(), kapps_call:call()) -> 'ok'.
+speak(Data, Call) ->
     kapps_call_command:answer(Call),
 
     Command = kz_json:from_list(
