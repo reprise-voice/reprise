@@ -293,6 +293,11 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Fixed
 
+- `sup kazoo_media_maintenance import_prompts` (and `media_mgr_maintenance`)
+  keeps the document of a prompt that has audio when a new upload fails. It
+  deleted the document, so importing again into storage that refused to
+  overwrite a file took every prompt away. An upload to storage outside CouchDB
+  is no longer reported as an error.
 - `GET /v2/phone_numbers` finds numbers for an E.164 prefix such as `+1800`.
   The country's dialling code was put in front of a prefix that already had it,
   so carriers were asked for `+1+1800`, and `knm_telnyx2` found nothing. An

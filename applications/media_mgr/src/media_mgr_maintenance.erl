@@ -26,6 +26,8 @@
 
 -include("media.hrl").
 
+-elvis([{elvis_style, no_debug_call, disable}]).
+
 
 -spec prompt_url(kz_term:ne_binary()) -> 'ok'.
 prompt_url(PromptId) ->
@@ -144,8 +146,11 @@ import_prompt(Path0, Lang0, Contents) ->
     ContentLength = byte_size(Contents),
 
     MetaJObj = media_meta_doc(Path, Lang, ContentLength),
+    Update = [{'update', kz_json:to_proplist(kz_json:flatten(MetaJObj))}
+             ,{'ensure_saved', 'true'}
+             ],
 
-    case kz_datamgr:ensure_saved(?KZ_MEDIA_DB, MetaJObj) of
+    case kz_datamgr:update_doc(?KZ_MEDIA_DB, kz_doc:id(MetaJObj), Update) of
         {'ok', MetaJObj1} ->
             io:format("  saved metadata about '~s'~n", [Path]),
 
@@ -228,6 +233,8 @@ upload_prompt(ID, AttachmentName, Contents, Options, Retries) ->
     case kz_datamgr:put_attachment(?KZ_MEDIA_DB, ID, AttachmentName, Contents, Options) of
         {'ok', _MetaJObj} ->
             io:format("  uploaded prompt binary to ~s as ~s~n", [ID, AttachmentName]);
+        {'ok', _MetaJObj, _HandlerProps} ->
+            io:format("  uploaded prompt binary to ~s as ~s~n", [ID, AttachmentName]);
         {'error', 'conflict'} ->
             io:format("  conflict when uploading media binary; checking doc to see if it was actually successful~n"),
             maybe_retry_upload(ID, AttachmentName, Contents, Options, Retries);
@@ -238,6 +245,21 @@ upload_prompt(ID, AttachmentName, Contents, Options, Retries) ->
 
 -spec maybe_cleanup_metadoc(kz_term:ne_binary(), any()) -> {'error', any()}.
 maybe_cleanup_metadoc(ID, E) ->
+    case kz_datamgr:open_doc(?KZ_MEDIA_DB, ID) of
+        {'ok', JObj} ->
+            case kz_doc:attachment_names(JObj) of
+                [] -> cleanup_metadoc(ID, E);
+                _Names ->
+                    io:format("  keeping ~s with the audio it had~n", [ID]),
+                    {'error', E}
+            end;
+        {'error', _E} ->
+            io:format("  failed to open ~s, leaving it as it is: ~p~n", [ID, _E]),
+            {'error', E}
+    end.
+
+-spec cleanup_metadoc(kz_term:ne_binary(), any()) -> {'error', any()}.
+cleanup_metadoc(ID, E) ->
     io:format("  deleting metadata from ~s~n", [?KZ_MEDIA_DB]),
     case kz_datamgr:del_doc(?KZ_MEDIA_DB, ID) of
         {'ok', _} ->
