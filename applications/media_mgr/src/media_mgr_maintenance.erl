@@ -26,6 +26,8 @@
 
 -include("media.hrl").
 
+-elvis([{elvis_style, no_debug_call, disable}]).
+
 
 -spec prompt_url(kz_term:ne_binary()) -> 'ok'.
 prompt_url(PromptId) ->

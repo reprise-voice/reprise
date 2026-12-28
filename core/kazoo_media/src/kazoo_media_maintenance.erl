@@ -22,6 +22,8 @@
 
 -include("kazoo_media.hrl").
 
+-elvis([{elvis_style, no_debug_call, disable}]).
+
 -spec migrate() -> 'no_return'.
 migrate() ->
     io:format("migrating relevant settings from system_config/callflow to system_config/~s~n", [?CONFIG_CAT]),
