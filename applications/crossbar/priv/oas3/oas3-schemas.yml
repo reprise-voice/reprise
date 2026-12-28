@@ -4591,6 +4591,7 @@
       'type': string
     'loop_count':
       'description': How many times to play the recording (if an 'id' is set). Not used in an audio macro
+      'minimum': 1
       'type': integer
     'skip_module':
       'description': |-
