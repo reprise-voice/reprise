@@ -13,46 +13,48 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -define(ID, <<"en-us/vm-test">>).
--define(STORED, kz_json:from_list([{<<"_id">>, ?ID}
-                                  ,{<<"_rev">>, <<"1-a">>}
-                                  ,{<<"prompt_id">>, <<"vm-test">>}
-                                  ])).
+-define(NO_AUDIO, kz_json:from_list([{<<"_id">>, ?ID}
+                                    ,{<<"_rev">>, <<"1-a">>}
+                                    ,{<<"prompt_id">>, <<"vm-test">>}
+                                    ])).
+-define(WITH_AUDIO(Key), kz_json:set_value([Key, <<"vm-test.wav">>, <<"length">>], 4, ?NO_AUDIO)).
 
 import_prompt_test_() ->
     {'foreach'
     ,fun setup/0
     ,fun cleanup/1
-    ,[fun failed_upload_keeps_a_stored_prompt/1
+    ,[fun failed_upload_keeps_audio_in_the_database/1
+     ,fun failed_upload_keeps_audio_in_external_storage/1
      ,fun failed_lookup_keeps_the_prompt/1
-     ,fun failed_upload_removes_a_new_prompt/1
+     ,fun failed_upload_removes_a_prompt_with_no_audio/1
      ,fun external_storage_is_a_success/1
      ,fun database_storage_is_a_success/1
      ]
     }.
 
-failed_upload_keeps_a_stored_prompt(Path) ->
-    Result = import(Path, {'ok', ?STORED}, {'error', 'forbidden'}),
-    [{"the failure is reported", ?_assertEqual({'error', 'forbidden'}, Result)}
-    ,{"the prompt is not deleted", ?_assertEqual(0, deletes())}
-    ].
+failed_upload_keeps_audio_in_the_database(Path) ->
+    failed_upload(Path, {'ok', ?WITH_AUDIO(<<"_attachments">>)}, 0).
+
+failed_upload_keeps_audio_in_external_storage(Path) ->
+    failed_upload(Path, {'ok', ?WITH_AUDIO(<<"pvt_attachments">>)}, 0).
 
 failed_lookup_keeps_the_prompt(Path) ->
-    Result = import(Path, {'error', 'timeout'}, {'error', 'forbidden'}),
-    [{"the failure is reported", ?_assertEqual({'error', 'forbidden'}, Result)}
-    ,{"the prompt is not deleted", ?_assertEqual(0, deletes())}
-    ].
+    failed_upload(Path, {'error', 'timeout'}, 0).
 
-failed_upload_removes_a_new_prompt(Path) ->
-    Result = import(Path, {'error', 'not_found'}, {'error', 'forbidden'}),
-    [{"the failure is reported", ?_assertEqual({'error', 'forbidden'}, Result)}
-    ,{"a document with no audio is not left behind", ?_assertEqual(1, deletes())}
-    ].
+failed_upload_removes_a_prompt_with_no_audio(Path) ->
+    failed_upload(Path, {'ok', ?NO_AUDIO}, 1).
 
 external_storage_is_a_success(Path) ->
-    ?_assertEqual('ok', import(Path, {'ok', ?STORED}, {'ok', ?STORED, [{'attachment', []}]})).
+    ?_assertEqual('ok', import(Path, {'ok', ?NO_AUDIO}, {'ok', ?NO_AUDIO, [{'attachment', []}]})).
 
 database_storage_is_a_success(Path) ->
-    ?_assertEqual('ok', import(Path, {'ok', ?STORED}, {'ok', ?STORED})).
+    ?_assertEqual('ok', import(Path, {'ok', ?NO_AUDIO}, {'ok', ?NO_AUDIO})).
+
+failed_upload(Path, Lookup, Deletes) ->
+    Result = import(Path, Lookup, {'error', 'forbidden'}),
+    [{"the failure is reported", ?_assertEqual({'error', 'forbidden'}, Result)}
+    ,{"documents deleted", ?_assertEqual(Deletes, deletes())}
+    ].
 
 import(Path, Lookup, Upload) ->
     meck:expect('kz_datamgr', 'open_doc', fun(_Db, ?ID) -> Lookup end),
@@ -65,8 +67,8 @@ deletes() ->
 setup() ->
     meck:new('kz_datamgr', ['passthrough']),
     meck:expect('kz_datamgr', 'db_create', fun(_Db) -> 'true' end),
-    meck:expect('kz_datamgr', 'update_doc', fun(_Db, ?ID, _Update) -> {'ok', ?STORED} end),
-    meck:expect('kz_datamgr', 'del_doc', fun(_Db, ?ID) -> {'ok', ?STORED} end),
+    meck:expect('kz_datamgr', 'update_doc', fun(_Db, ?ID, _Update) -> {'ok', ?NO_AUDIO} end),
+    meck:expect('kz_datamgr', 'del_doc', fun(_Db, ?ID) -> {'ok', ?NO_AUDIO} end),
     Dir = filename:join(["/tmp", kz_binary:rand_hex(8)]),
     Path = filename:join(Dir, "vm-test.wav"),
     'ok' = filelib:ensure_dir(Path),
