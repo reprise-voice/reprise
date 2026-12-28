@@ -144,8 +144,12 @@ import_prompt(Path0, Lang0, Contents) ->
     ContentLength = byte_size(Contents),
 
     MetaJObj = media_meta_doc(Path, Lang, ContentLength),
+    Update = [{'update', kz_json:to_proplist(kz_json:flatten(MetaJObj))}
+             ,{'ensure_saved', 'true'}
+             ],
+    IsNew = is_new_prompt(kz_doc:id(MetaJObj)),
 
-    case kz_datamgr:ensure_saved(?KZ_MEDIA_DB, MetaJObj) of
+    case kz_datamgr:update_doc(?KZ_MEDIA_DB, kz_doc:id(MetaJObj), Update) of
         {'ok', MetaJObj1} ->
             io:format("  saved metadata about '~s'~n", [Path]),
 
@@ -159,11 +163,18 @@ import_prompt(Path0, Lang0, Contents) ->
                           ,{'content_length', ContentLength}
                           ,{'rev', kz_doc:revision(MetaJObj1)}
                           ]
+                         ,IsNew
                          );
         {'error', E}=Error ->
             io:format("  error saving metadata: ~p~n", [E]),
             Error
     end.
+
+%% Anything but `not_found' counts as a prompt that is there: its document must
+%% outlive an upload that fails.
+-spec is_new_prompt(kz_term:ne_binary()) -> boolean().
+is_new_prompt(ID) ->
+    kz_datamgr:open_doc(?KZ_MEDIA_DB, ID) =:= {'error', 'not_found'}.
 
 -spec media_meta_doc(file:filename_all(), kz_term:ne_binary(), pos_integer()) ->
           kz_json:object().
@@ -212,32 +223,37 @@ content_type_from_path(Path) ->
 media_description(PromptName, Lang) ->
     <<"System prompt in ", Lang/binary, " for ", PromptName/binary>>.
 
--spec upload_prompt(kz_term:ne_binary(), kz_term:ne_binary(), kz_term:ne_binary(), kz_term:proplist()) ->
+-spec upload_prompt(kz_term:ne_binary(), kz_term:ne_binary(), kz_term:ne_binary(), kz_term:proplist(), boolean()) ->
           'ok' |
           {'error', any()}.
-upload_prompt(ID, AttachmentName, Contents, Options) ->
-    upload_prompt(ID, AttachmentName, Contents, Options, 3).
+upload_prompt(ID, AttachmentName, Contents, Options, IsNew) ->
+    upload_prompt(ID, AttachmentName, Contents, Options, IsNew, 3).
 
--spec upload_prompt(kz_term:ne_binary(), kz_term:ne_binary(), kz_term:ne_binary(), kz_term:proplist(), non_neg_integer()) ->
+-spec upload_prompt(kz_term:ne_binary(), kz_term:ne_binary(), kz_term:ne_binary(), kz_term:proplist(), boolean(), non_neg_integer()) ->
           'ok' |
           {'error', any()}.
-upload_prompt(_ID, _AttachmentName, _Contents, _Options, 0) ->
+upload_prompt(_ID, _AttachmentName, _Contents, _Options, _IsNew, 0) ->
     io:format("  retries exceeded for uploading ~s to ~s~n", [_AttachmentName, _ID]),
     {'error', 'retries_exceeded'};
-upload_prompt(ID, AttachmentName, Contents, Options, Retries) ->
+upload_prompt(ID, AttachmentName, Contents, Options, IsNew, Retries) ->
     case kz_datamgr:put_attachment(?KZ_MEDIA_DB, ID, AttachmentName, Contents, Options) of
         {'ok', _MetaJObj} ->
             io:format("  uploaded prompt binary to ~s as ~s~n", [ID, AttachmentName]);
+        {'ok', _MetaJObj, _HandlerProps} ->
+            io:format("  uploaded prompt binary to ~s as ~s~n", [ID, AttachmentName]);
         {'error', 'conflict'} ->
             io:format("  conflict when uploading media binary; checking doc to see if it was actually successful~n"),
-            maybe_retry_upload(ID, AttachmentName, Contents, Options, Retries);
+            maybe_retry_upload(ID, AttachmentName, Contents, Options, IsNew, Retries);
         {'error', E} ->
             io:format("  error uploading prompt binary: ~p~n", [E]),
-            maybe_cleanup_metadoc(ID, E)
+            maybe_cleanup_metadoc(ID, E, IsNew)
     end.
 
--spec maybe_cleanup_metadoc(kz_term:ne_binary(), any()) -> {'error', any()}.
-maybe_cleanup_metadoc(ID, E) ->
+-spec maybe_cleanup_metadoc(kz_term:ne_binary(), any(), boolean()) -> {'error', any()}.
+maybe_cleanup_metadoc(ID, E, 'false') ->
+    io:format("  keeping ~s with the audio it had~n", [ID]),
+    {'error', E};
+maybe_cleanup_metadoc(ID, E, 'true') ->
     io:format("  deleting metadata from ~s~n", [?KZ_MEDIA_DB]),
     case kz_datamgr:del_doc(?KZ_MEDIA_DB, ID) of
         {'ok', _} ->
@@ -248,17 +264,17 @@ maybe_cleanup_metadoc(ID, E) ->
             Error
     end.
 
--spec maybe_retry_upload(kz_term:ne_binary(), kz_term:ne_binary(), kz_term:ne_binary(), kz_term:proplist(), non_neg_integer()) ->
+-spec maybe_retry_upload(kz_term:ne_binary(), kz_term:ne_binary(), kz_term:ne_binary(), kz_term:proplist(), boolean(), non_neg_integer()) ->
           'ok' |
           {'error', any()}.
-maybe_retry_upload(ID, AttachmentName, Contents, Options, Retries) ->
+maybe_retry_upload(ID, AttachmentName, Contents, Options, IsNew, Retries) ->
     case kz_datamgr:open_doc(?KZ_MEDIA_DB, ID) of
         {'ok', JObj} ->
             case kz_doc:attachment(JObj, AttachmentName) of
                 'undefined' ->
                     io:format("  attachment does not appear on the document, retrying after a pause~n"),
                     timer:sleep(?MILLISECONDS_IN_SECOND),
-                    upload_prompt(ID, AttachmentName, Contents, Options, Retries-1);
+                    upload_prompt(ID, AttachmentName, Contents, Options, IsNew, Retries-1);
                 _Attachment ->
                     io:format("  attachment appears to have uploaded successfully!~n")
             end;
