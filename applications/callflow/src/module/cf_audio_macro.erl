@@ -105,6 +105,19 @@ get_macro_entry(Macro, {Macros, Data, AccountId}=Acc, <<"say">>) ->
             {[SayMacro | Macros], Data, AccountId}
     end;
 get_macro_entry(Macro, {Macros, Data, AccountId}=Acc, <<"tts">>) ->
+    %% a recording of the text is played instead of having an engine speak it
+    case kz_media_util:media_path(kz_json:get_ne_binary_value(<<"id">>, Macro), AccountId) of
+        'undefined' -> get_tts_entry(Macro, Acc);
+        Media ->
+            Terminators = kz_json:find(<<"terminators">>, [Macro, Data], ?ANY_DIGIT),
+            {[{'play', Media, Terminators} | Macros], Data, AccountId}
+    end;
+get_macro_entry(Macro, {Macros, Data, AccountId}, <<"tone">>) ->
+    Tone = kz_json:delete_key(<<"macro">>, Macro),
+    {[{'tones', [Tone]} | Macros], Data, AccountId}.
+
+-spec get_tts_entry(kz_json:object(), acc()) -> acc().
+get_tts_entry(Macro, {Macros, Data, AccountId}=Acc) ->
     TTSData = [kz_json:get_binary_value(<<"text">>, Macro)
               ,kz_json:get_binary_value(<<"voice">>, Macro)
               ,kz_json:find(<<"language">>, [Macro, Data])
@@ -116,10 +129,7 @@ get_macro_entry(Macro, {Macros, Data, AccountId}=Acc, <<"tts">>) ->
             Acc;
         TTSMacro ->
             {[TTSMacro | Macros], Data, AccountId}
-    end;
-get_macro_entry(Macro, {Macros, Data, AccountId}, <<"tone">>) ->
-    Tone = kz_json:delete_key(<<"macro">>, Macro),
-    {[{'tones', [Tone]} | Macros], Data, AccountId}.
+    end.
 
 -spec say_macro(kz_term:api_ne_binaries()) ->
           kapps_call_command:audio_macro_prompt() | 'undefined'.
@@ -451,6 +461,36 @@ yas_test_() ->
              ]
              }">>,
     build_tests(Data).
+
+recorded_tts_test_() ->
+    AccountId = <<"4b1f0c2d7e8a9b0c1d2e3f4051627384">>,
+    MediaId = <<"0a1b2c3d4e5f60718293a4b5c6d7e8f9">>,
+    Data = kz_json:from_list_recursive(
+             [{<<"macros">>
+              ,[[{<<"macro">>, <<"tts">>}
+                ,{<<"text">>, <<"recorded">>}
+                ,{<<"id">>, MediaId}
+                ]
+               ,[{<<"macro">>, <<"tts">>}
+                ,{<<"text">>, <<"spoken">>}
+                ,{<<"voice">>, <<"female">>}
+                ]
+               ]
+              }
+             ,{<<"terminators">>, [<<"1">>]}
+             ]),
+    Call = kapps_call:set_account_id(AccountId, kapps_call:new()),
+    Media = kz_media_util:media_path(MediaId, AccountId),
+
+    [{"a recording is played and text without one is spoken"
+     ,?_assertMatch([{'play', Media, [<<"1">>]}
+                    ,{'tts', <<"spoken">>, <<"female">>}
+                    ]
+                   ,get_macro(Data, Call)
+                   )
+     }
+     | build_tests(kz_json:encode(Data))
+    ].
 
 build_tests(Data) ->
     lists:foldl(fun(TestF, Tests) ->

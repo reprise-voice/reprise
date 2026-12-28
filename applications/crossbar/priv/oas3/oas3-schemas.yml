@@ -4567,6 +4567,10 @@
 'callflows.tts':
   'description': Validator for the TTS (Text-to-speech) callflow action
   'properties':
+    'answer':
+      'description': |-
+        Whether to answer the call before playing the recording (if an 'id' is set). Not used in an audio macro
+      'type': boolean
     'endless_playback':
       'description': Loop the media until canceled
       'type': boolean
@@ -4578,9 +4582,16 @@
         - ispeech
         - voicefabric
       'type': string
+    'id':
+      'description': |-
+        Media ID of a recording of the text, played instead of speaking the text while the caller waits
+      'type': string
     'language':
       'description': The language of the speaker
       'type': string
+    'loop_count':
+      'description': How many times to play the recording (if an 'id' is set). Not used in an audio macro
+      'type': integer
     'skip_module':
       'description': |-
         When set to true this callflow action is skipped, advancing to the wildcard branch (if any)
@@ -4605,7 +4616,7 @@
       'type': array
     'text':
       'description': The text to speak
-      'maxLength': 1000
+      'maxLength': 3000
       'minLength': 1
       'type': string
     'voice':
