@@ -73,7 +73,7 @@ if [ -n "${KAM_TLS_DOMAIN:-}" ]; then
   TLS_DESC="letsencrypt $KAM_TLS_DOMAIN"
 else
   rm -f "$CERTS/cert.pem" "$CERTS/key.pem"
-  openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=$MY_HOSTNAME" \
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -days 30 -subj "/CN=$MY_HOSTNAME" \
     -keyout "$CERTS/key.pem" -out "$CERTS/cert.pem" 2>/dev/null
   TLS_DESC="self-signed (no certificate at $LE)"
 fi

@@ -147,7 +147,7 @@ container an FQDN hostname too. The RTP port range (16384-32768) is set in
 | `MY_HOSTNAME` | `hostname -f` | Server name in the configuration. |
 | `MY_LOCAL_IP` | detected (GCE metadata, else `hostname -i`) | Address the listeners bind. |
 | `MY_PUBLIC_IP` | `MY_LOCAL_IP` | Address advertised in Via, Record-Route and Contact. |
-| `MY_WEBSOCKET_DOMAIN` | `MY_HOSTNAME` | Origin a secure-websocket client must present. |
+| `MY_WEBSOCKET_DOMAIN` | `MY_HOSTNAME` | Extended regular expression the `Origin` of a secure-websocket client must match; anything else gets 400. A `$` or `!` in it stops Kamailio from starting. |
 | `KAM_TLS_DOMAIN` | unset | Use the Let's Encrypt certificate under `/etc/letsencrypt/live/<domain>/`; unset generates a self-signed certificate at each start. |
 | `KAMAILIO_LOCAL_CFG_TEMPLATE` | `/local.cfg.tpl` | Alternative template for `local.cfg`. |
 | `KAMAILIO_CHECK_CONFIG` | `0` | `1`: parse the configuration and exit. |
