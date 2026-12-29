@@ -74,6 +74,10 @@ All notable changes to Reprise are recorded here. The format follows
 - `crossbar`: the metadata of an account response has `reseller_name`, the name
   of the account in `reseller_id`. An account may not read its reseller's
   document, so its users could not be shown who their reseller is.
+- `crossbar`: `provisioning_internal_url` in `system_config/provisioner` is
+  where device and account changes are sent, for a provisioner that Crossbar and
+  UIs reach at different addresses. It is not in the token response. Without it
+  they go to `provisioning_url`, as before, which UIs are still given.
 
 ### Changed
 

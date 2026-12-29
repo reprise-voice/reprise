@@ -579,6 +579,7 @@
     "privacy.privacy_number": "Default Caller ID Number should be shown for anonymous calls",
     "provisioner.combo_keys": "provisioner combo keys",
     "provisioner.feature_keys": "provisioner feature keys",
+    "provisioner.provisioning_internal_url": "Where Crossbar sends device and account changes, when that is not the provisioning_url UIs are given. It is never sent to a UI.",
     "provisioner.provisioning_type": "provisioner provisioning type",
     "provisioner.provisioning_url": "provisioner provisioning url",
     "pusher.User-Agents": "pusher User-Agents",
