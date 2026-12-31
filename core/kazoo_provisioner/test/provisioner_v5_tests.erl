@@ -87,3 +87,42 @@ device_display_name_test_() ->
     [?_assertEqual(Result, provisioner_v5:device_display_name(Device, User, Account)) ||
         {Result, [Device, User, Account]} <- Tests
     ].
+
+provisioning_uri_test_() ->
+    External = {<<"provisioning_url">>, <<"https://prov.example.com/api">>},
+    Internal = {<<"provisioning_internal_url">>, <<"http://127.0.0.1:8100/api/v1">>},
+    EmptyInternal = {<<"provisioning_internal_url">>, <<>>},
+
+    Tests = [{"provisioning_url alone is used"
+             ,"https://prov.example.com/api/accounts/a1"
+             ,[External]
+             }
+            ,{"provisioning_internal_url is used over provisioning_url"
+             ,"http://127.0.0.1:8100/api/v1/accounts/a1"
+             ,[External, Internal]
+             }
+            ,{"provisioning_internal_url needs no provisioning_url"
+             ,"http://127.0.0.1:8100/api/v1/accounts/a1"
+             ,[Internal]
+             }
+            ,{"an empty provisioning_internal_url is not used"
+             ,"https://prov.example.com/api/accounts/a1"
+             ,[External, EmptyInternal]
+             }
+            ],
+    [{Title, ?_assertEqual(Expected, provisioning_uri(Config))}
+     || {Title, Expected, Config} <- Tests
+    ].
+
+provisioning_uri(Config) ->
+    meck:new('kapps_config', ['passthrough']),
+    meck:expect('kapps_config', 'get_binary'
+               ,fun(<<"provisioner">>, Key) -> props:get_value(Key, Config) end
+               ),
+    meck:expect('kapps_config', 'get_ne_binary'
+               ,fun(<<"provisioner">>, Key) -> props:get_ne_binary_value(Key, Config) end
+               ),
+    try provisioner_v5:provisioning_uri([<<"accounts">>, <<"a1">>])
+    after
+        meck:unload('kapps_config')
+    end.

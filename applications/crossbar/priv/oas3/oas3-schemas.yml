@@ -15469,6 +15469,9 @@
             'speed_dial': 13
       'description': provisioner feature keys
       'type': object
+    'provisioning_internal_url':
+      'description': Where Crossbar sends device and account changes, when that is not the provisioning_url UIs are given. It is never sent to a UI.
+      'type': string
     'provisioning_type':
       'description': provisioner provisioning type
       'type': string

@@ -21,6 +21,7 @@
 -ifdef(TEST).
 -export([is_device_enabled/3
         ,device_display_name/3
+        ,provisioning_uri/1
         ]).
 -endif.
 
@@ -649,9 +650,23 @@ req_uri('devices', AccountId, MACAddress) ->
 
 -spec provisioning_uri(iolist()) -> iolist().
 provisioning_uri(ExplodedPath) ->
-    Url = kapps_config:get_binary(?MOD_CONFIG_CAT, <<"provisioning_url">>),
-    Uri = kz_http_util:uri(Url, ExplodedPath),
+    Uri = kz_http_util:uri(provisioning_url(), ExplodedPath),
     binary:bin_to_list(Uri).
+
+%%------------------------------------------------------------------------------
+%% @doc The base URL this node reaches the provisioner at.
+%%
+%% `provisioning_url' is also handed to UIs in the token response, for them to
+%% call the provisioner directly. `provisioning_internal_url' is for when the
+%% two differ, and is never sent to a UI.
+%% @end
+%%------------------------------------------------------------------------------
+-spec provisioning_url() -> kz_term:api_binary().
+provisioning_url() ->
+    case kapps_config:get_ne_binary(?MOD_CONFIG_CAT, <<"provisioning_internal_url">>) of
+        'undefined' -> kapps_config:get_binary(?MOD_CONFIG_CAT, <<"provisioning_url">>);
+        URL -> URL
+    end.
 
 -spec account_payload(kz_json:object(), kz_term:ne_binary()) -> kz_json:object().
 account_payload(JObj, AccountId) ->
