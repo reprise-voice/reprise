@@ -220,11 +220,12 @@ redact_term_credential_keys_test_() ->
                   ,<<"refresh_token">>, <<"X-Auth-Token">>, 'basic_auth'
                   ,<<"Authorization">>, <<"credentials">>, <<"creds">>
                   ,<<"cookie">>, 'cookie', <<"pin">>
+                  ,<<"multi_factor_response">>, <<"mfa_resp">>
                   ],
     NotCredentials = [<<"username">>, 'user', <<"host">>, <<"url">>
                      ,<<"keepalive">>, <<"topology_keys">>, <<"oauth_doc_id">>
                      ,<<"passive">>, <<"ping">>, <<"monkey">>, <<"author">>
-                     ,<<"bucket">>, 'undefined', 42, {<<"password">>}, <<255, 254>>
+                     ,<<"bucket">>, <<"multi_factor">>, 'undefined', 42, {<<"password">>}, <<255, 254>>
                      ],
     [?_assertEqual({Key, 'true'}, {Key, is_redacted(Key)}) || Key <- Credentials]
         ++ [?_assertEqual({Key, 'false'}, {Key, is_redacted(Key)}) || Key <- NotCredentials].

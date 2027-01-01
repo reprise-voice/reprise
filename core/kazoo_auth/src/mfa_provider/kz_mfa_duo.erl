@@ -114,7 +114,7 @@ verify_response(#{<<"integration_key">> := IKey
                  ,<<"secret_key">> := SKey
                  ,<<"application_secret_key">> := AKey
                  }=Identity, SigResponse) ->
-    lager:debug("verifying duo payload ~s", [SigResponse]),
+    lager:debug("verifying duo response"),
     case binary:split(SigResponse, ?AUTH_PART_SEP, ['global']) of
         ?SIG_RESP(AuthSig, AppSig) ->
             AuthUser = parse_value(IKey, SKey, AuthSig, ?AUTH_PREFIX),
@@ -125,12 +125,18 @@ verify_response(#{<<"integration_key">> := IKey
             {'error', 'unauthorized'}
     end.
 
+%%------------------------------------------------------------------------------
+%% @doc Both parts of the response must name the user who is being challenged.
+%% That they name the same user is not enough: a user of the same integration can
+%% complete Duo as themselves and submit that response in the login of another.
+%% @end
+%%------------------------------------------------------------------------------
 -spec verify_user(map(), kz_term:api_binary(), kz_term:api_binary()) -> mfa_result().
 verify_user(_Identity, 'undefined', _AppUser) ->
     {'error', 'unauthorized'};
 verify_user(_Identity, _AuthUser, 'undefined') ->
     {'error', 'unauthorized'};
-verify_user(_Identity, User, User) ->
+verify_user(#{<<"user_name">> := User}, User, User) ->
     {'ok', 'authenticated'};
 verify_user(#{<<"user_name">> := _UserId}, _AuthUser, _AppUser) ->
     lager:debug("user ~s mismatched (user_name: ~s auth_user: ~s app_user: ~s)"

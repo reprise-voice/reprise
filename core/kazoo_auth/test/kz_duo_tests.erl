@@ -19,6 +19,7 @@
 -define(SKEY, <<"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef">>).
 -define(AKEY, <<"useacustomerprovidedapplicationsecretkey">>).
 -define(USER, <<"testuser">>).
+-define(OTHER_USER, <<"otheruser">>).
 -define(API_HOST, <<"http://imaginary_app.whatever.com">>).
 
 
@@ -136,27 +137,45 @@ is_challenge_resp({'error', 401, J}) -> kz_json:is_json_object(J);
 is_challenge_resp(_) -> 'false'.
 
 verify_request_test_() ->
-    %% {_, _,InvalidSigReq} = kz_mfa_duo:authenticate(?TEST_SIGN_CLAIM, ?WRONG_XKEY(<<"application_secret_key">>, ?WRONG_AKEY)),
-    %% [_, InvalidAppSig] = binary:split(InvalidSigReq, <<":">>, ['global']),
+    AuthSig = duo_auth_sig(?USER),
+    AppSig = app_sig(?USER),
+    OtherAuthSig = duo_auth_sig(?OTHER_USER),
+    OtherAppSig = app_sig(?OTHER_USER),
 
-    %% FIXME: Disabling this for now beacuse our only valid sig_auth (copied from Duo test) is expired now
-    %% and we are waiting on them to update their sherry.
-    %%
-    %% {_, _, SignReq} = kz_mfa_duo:authenticate(?TEST_SIGN_CLAIM, ?TEST_CONFIG_JOBJ),
-    %% [_, ValidAppSig] = binary:split(kz_json:get_value([<<"settings">>, <<"duo_sig_request">>], SignReq), <<":">>, ['global']),
-
-    %% [{"Verifying verify response with correct value"
-    %%  ,?_assertEqual({'ok', 'authenticated'}
-    %%                ,kz_mfa_duo:authenticate(?TEST_VERIFY_CLAIM(?VALID_SIG_AUTH_RESP, ValidAppSig)
-    %%                                        ,?TEST_CONFIG_JOBJ
-    %%                                        )
-    %%                )
-    %%  }
-    %% ].
-
-    [{"Verifying that we don't forget this lonely sig_auth verification test"
-     ,?_assertEqual({'ok', 'i_am_not_happy'}
-                   ,{'ok', 'i_am_not_happy'}
-                   )
+    [{"Verifying response for the challenged user"
+     ,?_assertEqual({'ok', 'authenticated'}, verify(AuthSig, AppSig))
+     }
+    ,{"Verifying the whole response of another user is refused"
+     ,?_assertEqual({'error', 'unauthorized'}, verify(OtherAuthSig, OtherAppSig))
+     }
+    ,{"Verifying the auth part of another user is refused"
+     ,?_assertEqual({'error', 'unauthorized'}, verify(OtherAuthSig, AppSig))
+     }
+    ,{"Verifying the app part of another user is refused"
+     ,?_assertEqual({'error', 'unauthorized'}, verify(AuthSig, OtherAppSig))
+     }
+    ,{"Verifying an invalid auth part is refused"
+     ,?_assertEqual({'error', 'unauthorized'}, verify(?INVALID_AUTH_RESP, AppSig))
+     }
+    ,{"Verifying an expired auth part is refused"
+     ,?_assertEqual({'error', 'unauthorized'}, verify(?EXPIRED_AUTH_RESP, AppSig))
      }
     ].
+
+verify(AuthSig, AppSig) ->
+    kz_mfa_duo:authenticate(?TEST_VERIFY_CLAIM(AuthSig, AppSig), ?TEST_CONFIG_JOBJ).
+
+%% the app part of the sig_request a user gets when they are challenged
+app_sig(UserId) ->
+    {'error', 401, SignReq} = kz_mfa_duo:authenticate([{<<"owner_id">>, UserId}], ?TEST_CONFIG_JOBJ),
+    SigRequest = kz_json:get_ne_binary_value([<<"settings">>, <<"duo_sig_request">>], SignReq),
+    [_DuoSig, AppSig] = binary:split(SigRequest, <<":">>),
+    AppSig.
+
+%% what Duo answers, signed with the secret key, when a user completes the challenge
+duo_auth_sig(UserId) ->
+    Expire = integer_to_binary(kz_time:current_unix_tstamp() + 300),
+    Value = base64:encode(<<UserId/binary, "|", (?IKEY)/binary, "|", Expire/binary>>),
+    Cookie = <<"AUTH|", Value/binary>>,
+    Signature = kz_binary:hexencode(crypto:mac('hmac', 'sha', ?SKEY, Cookie)),
+    <<Cookie/binary, "|", Signature/binary>>.
