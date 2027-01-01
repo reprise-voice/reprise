@@ -100,7 +100,7 @@ maybe_from_auth_db(AccountId, ConfigId) ->
                        ),
             kz_json:set_value(<<"from">>, AccountId, JObj);
         {'error', _E} ->
-            lager:debug("failed to find config ~s in db ~s: ~p", [ConfigId, ?KZ_AUTH_DB, _E]),
+            lager:warning("failed to find config ~s in db ~s: ~p", [ConfigId, ?KZ_AUTH_DB, _E]),
             'undefined'
     end.
 
@@ -111,7 +111,7 @@ get_system_configs() ->
     case kz_datamgr:open_cache_doc(?KZ_AUTH_DB, DefaultProvider) of
         {'ok', JObj} -> kz_json:set_value(<<"from">>, <<"system">>, JObj);
         {'error', _R} ->
-            lager:debug("failed to open default ~s multi factor provider config", [DefaultProvider]),
+            lager:warning("failed to open default ~s multi factor provider config: ~p", [DefaultProvider, _R]),
             'undefined'
     end.
 

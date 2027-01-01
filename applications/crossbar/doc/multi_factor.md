@@ -13,6 +13,9 @@ If you want to use multi factor authentication for a module, set the `multi_fact
 !!! note
     You can specify the `id` of multi factor provider settings. If you miss this value, system's default MFA provider will be used!
 
+!!! warning
+    Once `multi_factor.enabled` is `true`, a login through that module needs the second factor. It is refused with a 401 when the provider does not exist, cannot be read or has invalid settings. Duo needs a user to challenge, so it refuses every login that belongs to no user, such as those of `cb_api_auth`. Test the provider with one account before you enable it for others.
+
 ## Multi Factor Authentication (MFA) flow summary
 
 The MFA process in Kazoo is straight forward. Configure the KAZOO integrated MFA service provider and enable the multi-factor setting for an authentication endpoint. A user (for example) will authenticate as usual by their KAZOO credentials. If the first factor authentication passed, second-factor provider information (usually a signed token) would be returned to client with HTTP `401 Unauthorized` status.

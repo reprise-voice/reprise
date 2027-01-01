@@ -141,17 +141,17 @@ create_auth_token(Context, <<Method/binary>>, TokenOptions, JObj, AccountId) ->
     end.
 
 create_auth_token(Context, Method, TokenOptions, JObj, AccountId, AuthConfig) ->
-    Data = cb_context:req_data(Context),
     OwnerId = kz_json:get_first_defined([<<"owner_id">>, [<<"Claims">>, <<"owner_id">>]], JObj),
 
     Expiration = token_auth_expiry(Method, TokenOptions, AuthConfig),
 
-    ReqClaims = kz_json:get_json_value(<<"Claims">>, JObj, kz_json:new()),
+    %% tokens made before the answer to the second factor was left out of them
+    %% have it in their claims, and a renewal copies those
+    ReqClaims = kz_json:delete_key(<<"mfa_resp">>, kz_json:get_json_value(<<"Claims">>, JObj, kz_json:new())),
     AdditionalClaims = props:filter_undefined([{<<"account_id">>, AccountId}
                                               ,{<<"owner_id">>, OwnerId}
                                               ,{<<"method">>, Method}
                                               ,{<<"exp">>, Expiration}
-                                              ,{<<"mfa_resp">>, kz_json:get_ne_value(<<"multi_factor_response">>, Data)}
                                               ]),
     Claims = kz_json:to_proplist(kz_json:set_values(AdditionalClaims, ReqClaims)),
 
@@ -194,6 +194,15 @@ create_auth_token(Context, Method, TokenOptions, JObj, AccountId, AuthConfig) ->
             cb_context:add_system_error(401, 'invalid_credentials', MFAReq, Context)
     end.
 
+%%------------------------------------------------------------------------------
+%% @doc Creates the token, once the second factor is passed where it is enabled.
+%% No token is made when the provider cannot check it, whether that is because
+%% there is none, it could not be read or its settings are invalid.
+%%
+%% The answer to the second factor is for the provider only. The claims end up in
+%% the token, where whoever holds it can read them.
+%% @end
+%%------------------------------------------------------------------------------
 -spec maybe_create_token(cb_context:context(), kz_term:proplist(), kz_json:object(), kz_term:ne_binary(), boolean()) ->
           {'ok', kz_term:ne_binary()} |
           {'error', any()} |
@@ -205,8 +214,10 @@ maybe_create_token(Context, Claims, AuthConfig, Method, 'true') ->
 
     AccountId = props:get_value(<<"account_id">>, Claims),
     MultiFactorOpts = kz_json:get_json_value(method_config_path(Method, <<"multi_factor">>), AuthConfig),
+    MultiFactorResp = kz_json:get_ne_value(<<"multi_factor_response">>, cb_context:req_data(Context)),
     NewClaims = props:filter_undefined(
                   [{<<"mfa_options">>, MultiFactorOpts}
+                  ,{<<"mfa_resp">>, MultiFactorResp}
                   | Claims
                   ]),
 
@@ -218,12 +229,13 @@ maybe_create_token(Context, Claims, AuthConfig, Method, 'true') ->
             kz_auth:create_token(Claims);
         {'error', 'no_provider'} ->
             Reason = <<"no multi factor authentication provider is configured">>,
-            lager:debug("~s, creating local auth token", [Reason]),
+            lager:error("~s for ~s in account ~s, refusing the login", [Reason, Method, AccountId]),
             log_failed_auth(Method, <<"multi_factor">>, Reason, Context, AccountId, AuthConfig),
-            kz_auth:create_token(Claims);
+            {'error', Reason};
         {'error', {'configuration', Reason}} ->
-            lager:error("mfa configuration error : ~s", [Reason]),
-            kz_auth:create_token(Claims);
+            lager:error("mfa configuration error for ~s in account ~s, refusing the login: ~s", [Method, AccountId, Reason]),
+            log_failed_auth(Method, <<"multi_factor">>, Reason, Context, AccountId, AuthConfig),
+            {'error', Reason};
         {'error', Reason}=Error ->
             log_failed_auth(Method, <<"multi_factor">>, kz_term:to_binary(Reason), Context, AccountId, AuthConfig),
             Error;

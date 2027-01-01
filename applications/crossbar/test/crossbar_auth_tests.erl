@@ -191,6 +191,111 @@ renewal_setup(Docs, Renew) ->
 renewal_doc(Id, Docs) ->
     props:get_value(Id, Docs, {'ok', kz_json:from_list([{<<"_id">>, Id}])}).
 
+%% Where a second factor is enabled there is no token without it, also when the
+%% provider cannot check it.
+-define(PROVIDER_ID, <<"provider000000000000000000000001">>).
+
+second_factor_test_() ->
+    Duo = duo_provider(<<"DIXXXXXXXXXXXXXXXXXX">>),
+    Answer = [{<<"multi_factor_response">>, <<"the answer">>}],
+    OldToken = [{<<"mfa_resp">>, <<"an old answer">>}],
+    {'setup'
+    ,fun second_factor_setup/0
+    ,fun cleanup/1
+    ,[{"a provider with invalid settings refuses the login"
+      ,?_assertEqual({401, 'no_token'}, second_factor_login(duo_provider(<<"too short">>), ?USER_ID, [], []))
+      }
+     ,{"so does one that does not exist"
+      ,?_assertEqual({401, 'no_token'}, second_factor_login({'error', 'not_found'}, ?USER_ID, [], []))
+      }
+     ,{"and one that cannot be read"
+      ,?_assertEqual({401, 'no_token'}, second_factor_login({'error', 'timeout'}, ?USER_ID, [], []))
+      }
+     ,{"a login without a user has nobody to challenge"
+      ,?_assertEqual({401, 'no_token'}, second_factor_login(Duo, 'undefined', [], []))
+      }
+     ,{"a user who did not answer is challenged"
+      ,fun() ->
+               ?assertEqual({401, 'no_token'}, second_factor_login(Duo, ?USER_ID, [], [])),
+               ?assertNotEqual('undefined', kz_json:get_json_value(<<"multi_factor_request">>, cb_context:resp_data(get('answer'))))
+       end
+      }
+     ,{"the provider gets the answer, and the token does not"
+      ,fun() ->
+               {'success', Claims} = second_factor_login('accepts', ?USER_ID, Answer, []),
+               ?assertEqual(<<"the answer">>, get('mfa_resp')),
+               ?assertEqual(?USER_ID, props:get_value(<<"owner_id">>, Claims)),
+               ?assertEqual('undefined', props:get_value(<<"mfa_resp">>, Claims)),
+               ?assertEqual('undefined', kz_json:get_value(<<"mfa_resp">>, cb_context:auth_doc(get('answer'))))
+       end
+      }
+     ,{"nor does it use or keep the one in an older token"
+      ,fun() ->
+               {'success', Claims} = second_factor_login('accepts', ?USER_ID, [], OldToken),
+               ?assertEqual('undefined', get('mfa_resp')),
+               ?assertEqual('undefined', props:get_value(<<"mfa_resp">>, Claims))
+       end
+      }
+     ]
+    }.
+
+duo_provider(IntegrationKey) ->
+    Settings = [{<<"integration_key">>, IntegrationKey}
+               ,{<<"secret_key">>, <<"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef">>}
+               ,{<<"application_secret_key">>, <<"useacustomerprovidedapplicationsecretkey">>}
+               ,{<<"api_hostname">>, <<"api.example.com">>}
+               ],
+    {'ok', kz_json:from_list_recursive([{<<"_id">>, ?PROVIDER_ID}
+                                       ,{<<"enabled">>, 'true'}
+                                       ,{<<"provider_name">>, <<"duo">>}
+                                       ,{<<"settings">>, Settings}
+                                       ])}.
+
+%% The status or error code, and the claims of the token if one was made.
+second_factor_login(Provider, UserId, ReqData, OldClaims) ->
+    put('provider', Provider),
+    _ = [erase(Key) || Key <- ['claims', 'mfa_resp']],
+    Doc = kz_json:from_list(props:filter_undefined([{<<"account_id">>, ?ACCOUNT_ID}
+                                                   ,{<<"owner_id">>, UserId}
+                                                   ,{<<"Claims">>, kz_json:from_list(OldClaims)}
+                                                   ])),
+    Context = cb_context:setters(cb_context:new()
+                                ,[{fun cb_context:set_doc/2, Doc}
+                                 ,{fun cb_context:set_req_data/2, kz_json:from_list(ReqData)}
+                                 ]),
+    Result = crossbar_auth:create_auth_token(Context, 'cb_user_auth'),
+    put('answer', Result),
+    case {cb_context:resp_status(Result), get('claims')} of
+        {'success', Claims} -> {'success', Claims};
+        {'error', 'undefined'} -> {cb_context:resp_error_code(Result), 'no_token'};
+        {'error', Claims} -> {cb_context:resp_error_code(Result), Claims}
+    end.
+
+second_factor_setup() ->
+    MultiFactor = [{<<"enabled">>, 'true'}
+                  ,{<<"account_id">>, ?ACCOUNT_ID}
+                  ,{<<"configuration_id">>, ?PROVIDER_ID}
+                  ],
+    Config = kz_json:from_list_recursive([{<<"cb_user_auth">>, [{<<"enabled">>, 'true'}, {<<"multi_factor">>, MultiFactor}]}]),
+    meck:new(['kapps_config', 'kapps_account_config', 'kz_datamgr'], []),
+    meck:new(['kapps_util', 'kz_auth', 'kz_mfa_auth', 'crossbar_util'], ['passthrough']),
+    meck:expect('kapps_config', 'get_ne_binaries', fun(_, _, Default) -> Default end),
+    meck:expect('kapps_config', 'get_integer', fun(_, _, Default) -> Default end),
+    meck:expect('kapps_account_config', 'get_hierarchy', fun(?ACCOUNT_ID, _, _, _) -> Config end),
+    meck:expect('kapps_util', 'get_master_account_id', fun() -> {'error', 'not_found'} end),
+    meck:expect('kz_datamgr', 'open_cache_doc', fun(_, ?PROVIDER_ID) -> get('provider') end),
+    meck:expect('kz_mfa_auth', 'authenticate'
+               ,fun(Claims) ->
+                        put('mfa_resp', props:get_value(<<"mfa_resp">>, Claims)),
+                        case get('provider') of
+                            'accepts' -> {'ok', 'authenticated'};
+                            _Provider -> meck:passthrough([Claims])
+                        end
+                end
+               ),
+    meck:expect('kz_auth', 'create_token', fun(Claims) -> put('claims', Claims), {'ok', <<"a token">>} end),
+    meck:expect('crossbar_util', 'response_auth', fun(JObj, _, _) -> JObj end).
+
 setup() ->
     _ = meck:new('kz_datamgr', []),
     meck:expect('kz_datamgr', 'open_doc', fun(_, _) -> {'error', 'not_found'} end).

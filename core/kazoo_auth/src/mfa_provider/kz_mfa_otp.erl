@@ -37,7 +37,7 @@ authenticate(_AccountId, _UserId, 'undefined') ->
     {'error', 401, kz_json:from_list(Resp)};
 authenticate(AccountId, UserId, TOTP) ->
     TOTPs = tuple_to_list(kz_auth_otp:totp(AccountId, UserId)),
-    lager:debug("comparing TOTP ~p against KAZOO codes: ~p", [TOTP, TOTPs]),
+    lager:debug("comparing the TOTP of ~s in ~s against KAZOO codes", [UserId, AccountId]),
     case lists:member(TOTP, TOTPs) of
         'true' -> {'ok', 'authenticated'};
         'false' -> {'error', 'unauthorized'}

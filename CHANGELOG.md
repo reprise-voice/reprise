@@ -132,6 +132,26 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Security
 
+- The `duo` second factor only accepts Duo's answer for the user who is logging
+  in. It used to check that both parts of the answer named the same user, but not
+  which one, so someone who knew a colleague's password could complete Duo as
+  themselves and use that answer to get a token for the colleague. Only users of
+  the same Duo integration could do this. `duo_universal` already made the check.
+- Where `multi_factor` is enabled, a login is refused with a 401 when the
+  provider does not exist, cannot be read or has invalid settings. It used to get
+  a token without the second factor, so a typing error in a Duo key turned it off
+  for everybody. **Before you upgrade, look for `mfa configuration error` and
+  `no multi factor authentication provider is configured` in the log and the
+  login attempts: those logins stop working.** So do logins that belong to no
+  user, such as those of `cb_api_auth`, where `duo` is enabled for them. See
+  "Enable MFA for a Crossbar auth module" in
+  [applications/crossbar/doc/multi_factor.md](applications/crossbar/doc/multi_factor.md).
+- The answer to a second factor is no longer in the auth token, where whoever
+  saw the token could read it and use it again with the user's password until it
+  expired. Renewing a token where `multi_factor` is enabled therefore takes a
+  `multi_factor_response` in the request.
+- With `debug` on, the answers to a second factor and the one-time codes that
+  were valid for a user are no longer logged.
 - `port_requests`: a port request is only given to the account that made it, the
   accounts above it, its port authority and a superduper admin. The requests of
   all accounts are in one database, and any token that knew the id of a request

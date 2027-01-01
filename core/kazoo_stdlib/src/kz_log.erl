@@ -80,6 +80,7 @@
                               ,<<"cookie">>, <<"apikey">>, <<"accesskey">>
                               ,<<"privkey">>, <<"privatekey">>
                               ,<<"reset_id">>
+                              ,<<"multi_factor_response">>, <<"mfa_resp">>
                               ]).
 %% ...or one of its words is one of these, which are too short to look for
 %% inside other words (`keepalive', `passive', `ping', `oauth_doc_id').
