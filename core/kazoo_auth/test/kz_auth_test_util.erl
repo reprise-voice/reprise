@@ -39,6 +39,7 @@ setup() ->
     meck:expect('kz_datamgr', 'get_single_result', fun(_, _, _) -> {'error', 'not_found'} end),
     meck:expect('kz_cache', 'fetch_local', fun(_, _) -> {'error', 'not_found'} end),
     meck:expect('kz_cache', 'peek_local', fun(_, _) -> {'error', 'not_found'} end),
+    meck:expect('kz_cache', 'mitigate_stampede_local', fun(_, _, _) -> 'ok' end),
     meck:expect('kz_cache', 'store_local', fun(_, _, _) -> 'ok' end),
     meck:expect('kz_cache', 'store_local', fun(_, _, _, _) -> 'ok' end),
     set_config([]),
