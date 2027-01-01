@@ -13,13 +13,16 @@ Here are a non-exhaustive list of bindings provided per default callback module:
     * `call.CHANNEL_BRIDGE.*`
 * `bh_conference`:
     * `conference.event.*.*`
-    * `conference.command.*`
+    * `conference.command.*`, for a superduper admin only
 * `bh_fax`:
     * `fax.status.*`
+    * `fax.object.{ACTION}`, with `doc_created`, `doc_edited`, `doc_deleted` or `*` as the action
 * `bh_callcenter`:
     * `callcenter.agent.{AGENT_ID}`
     * `callcenter.queue.{QUEUE_ID}`
     * `callcenter.call.{CALL_ID}`
+
+`bh_notifications` is not started by default. It provides `notifications.sip.missed_call`, and the other events listed in `notification_events` in `system_config/blackhole`. A subscription gets the notifications of the account it is for.
 
 ### Writing your own bindings
 

@@ -18,6 +18,7 @@
         ]).
 
 -include("blackhole.hrl").
+-include_lib("kazoo_amqp/include/kapi_conf.hrl").
 
 -define(ACCOUNT_STATUS(AccountId, FaxId)
        ,<<"fax.status.", AccountId/binary, ".", FaxId/binary>>
@@ -48,8 +49,13 @@ init_bindings() ->
 -spec validate(bh_context:context(), map()) -> bh_context:context().
 validate(Context, #{keys := [<<"status">>, _]}) ->
     Context;
-validate(Context, #{keys := [<<"object">>, _]}) ->
+validate(Context, #{keys := [<<"object">>, <<"*">>]}) ->
     Context;
+validate(Context, #{keys := [<<"object">>, Action]}) ->
+    case lists:member(Action, ?DOC_ACTIONS) of
+        'true' -> Context;
+        'false' -> bh_context:add_error(Context, <<"event object.", Action/binary, " not supported">>)
+    end;
 validate(Context, #{keys := Keys}) ->
     bh_context:add_error(Context, <<"invalid format for fax subscription : ", (kz_binary:join(Keys))/binary>>).
 
@@ -85,13 +91,14 @@ fax_status_bind_options(AccountId, FaxId) ->
     ,'federate'
     ].
 
+%% The same as `bh_object' has for `object.{ACTION}.fax', as they share a routing
+%% key: listeners that differ are counted apart, and the first that nobody needs
+%% would take the key from the other.
 -spec fax_object_bind_options(kz_term:ne_binary(), kz_term:ne_binary()) ->
           kz_term:proplist().
 fax_object_bind_options(MODB, Action) ->
-    [{'keys', [[{'action', Action}
-               ,{'db', MODB}
-               ,{'doc_type', <<"fax">>}
-               ]
-              ]}
+    [{'action', Action}
+    ,{'db', MODB}
+    ,{'doc_type', <<"fax">>}
     ,'federate'
     ].

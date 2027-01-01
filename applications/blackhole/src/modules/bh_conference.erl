@@ -56,13 +56,17 @@ init_bindings() ->
         {'error', _E} -> lager:info("failed to initialize conference bindings: ~p", [_E])
     end.
 
+%% The routing key of a command has the conference in it and not the account, so
+%% there is no telling whose conference is asked for.
 -spec authorize(bh_context:context(), map()) -> bh_context:context().
-authorize(Context, #{keys := [<<"command">>, ?ALL]}) ->
+authorize(Context, #{keys := [<<"command">> | _]}) ->
     case bh_context:is_superduper_admin(Context) of
         'true' -> Context;
-        'false' -> bh_context:add_error(Context, <<"unauthorized wildcard for conference id">>)
+        'false' -> bh_context:add_error(Context, <<"unauthorized subscription to conference commands">>)
     end;
-authorize(Context, #{keys := [<<"event">>, _, ?ALL, _]}) ->
+authorize(Context, #{keys := [<<"event">>, _, ConferenceId, _]})
+  when ConferenceId =:= ?ALL;
+       ConferenceId =:= <<"#">> ->
     case bh_context:is_superduper_admin(Context) of
         'true' -> Context;
         'false' -> bh_context:add_error(Context, <<"unauthorized wildcard for conference id">>)

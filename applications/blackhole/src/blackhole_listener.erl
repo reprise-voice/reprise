@@ -86,7 +86,7 @@ handle_amqp_event(EventJObj, _Props, ?MODULE_REQ_ROUTING_KEY) ->
 handle_amqp_event(EventJObj, _Props, <<RoutingKey/binary>>) ->
     Evt = kz_api:event_type(EventJObj),
     lager:debug("recv event ~p (~s)", [Evt, RoutingKey]),
-    RK = <<"blackhole.event.", RoutingKey/binary>>,
+    RK = <<"blackhole.event.", (event_key(EventJObj, RoutingKey))/binary>>,
 
     StartTime = kz_time:start_time(),
     Res = case lookup_bindings(EventJObj) of
@@ -100,6 +100,16 @@ handle_amqp_event(EventJObj, _Props, <<RoutingKey/binary>>) ->
                );
 handle_amqp_event(EventJObj, Props, BasicDeliver) ->
     handle_amqp_event(EventJObj, Props, gen_listener:routing_key_used(BasicDeliver)).
+
+%% Every notification of a kind has the same routing key, whichever account it is
+%% for. The account is added here so that only its own subscribers match, see
+%% `bh_notifications'. An event without one is for those who asked for all
+%% accounts.
+-spec event_key(kz_json:object(), kz_term:ne_binary()) -> kz_term:ne_binary().
+event_key(EventJObj, <<"notifications.", _/binary>>=RoutingKey) ->
+    AccountId = kz_json:get_ne_binary_value(<<"Account-ID">>, EventJObj, <<"no_account">>),
+    <<RoutingKey/binary, ".", AccountId/binary>>;
+event_key(_EventJObj, RoutingKey) -> RoutingKey.
 
 -spec handle_module_req(kz_json:object()) -> 'ok'.
 handle_module_req(EventJObj) ->

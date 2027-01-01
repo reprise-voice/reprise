@@ -38,10 +38,15 @@ bindings(Payload) ->
                end,
     kz_json:get_list_value([<<"data">>, <<"bindings">>], Payload, Bindings).
 
+%% The plain ID, also when the client gives the name of the account's database:
+%% the events have the plain one.
 -spec account_id(bh_context:context(), kz_json:object()) -> kz_term:api_ne_binary().
 account_id(Context, Payload) ->
-    AccountId = bh_context:auth_account_id(Context),
-    kz_json:get_ne_binary_value([<<"data">>, <<"account_id">>], Payload, AccountId).
+    case kz_json:get_ne_binary_value([<<"data">>, <<"account_id">>], Payload) of
+        'undefined' -> bh_context:auth_account_id(Context);
+        <<"*">> -> <<"*">>;
+        AccountId -> kzs_util:format_account_id(AccountId)
+    end.
 
 -spec authorize(bh_context:context(), kz_json:object()) -> bh_context:context().
 authorize(Context, Payload) ->
@@ -64,8 +69,26 @@ authorize_binding(Binding, AccountId, Context) ->
            ,key => Key
            ,keys => Keys
            },
-    Res = blackhole_bindings:fold(Event, [Context, Map]),
-    validate_result(Context, Res).
+    checked(Context, blackhole_bindings:map(Event, [Context, Map])).
+
+%% All checks have to let the subscription through. One that crashed has not, so
+%% these are not run with `fold', which goes on as if it had.
+-spec checked(bh_context:context(), list()) -> bh_context:context().
+checked(Context, []) -> Context;
+checked(Context, [Result | Results]) ->
+    case bh_context:is_context(Result)
+        andalso bh_context:success(Result)
+    of
+        'true' -> checked(Context, Results);
+        'false' -> refused(Context, Result)
+    end.
+
+-spec refused(bh_context:context(), any()) -> bh_context:context().
+refused(Context, Result) ->
+    case bh_context:is_context(Result) of
+        'true' -> Result;
+        'false' -> bh_context:add_error(Context, <<"unable to authorize subscription">>)
+    end.
 
 -spec validate(bh_context:context(), kz_json:object()) -> bh_context:context().
 validate(Context, Payload) ->
@@ -175,91 +198,112 @@ event(Binding, RK, EventJObj) ->
 
 add_event_bindings(Context, BindingResults) ->
     {Ctx, Subscribed} = lists:foldl(fun add_event_bindings_fold/2, {Context, []}, BindingResults),
-    Data = kz_json:from_list([{<<"subscribed">>, [S || {S, _} <- Subscribed]}
+    Data = kz_json:from_list([{<<"subscribed">>, Subscribed}
                              ,{<<"subscriptions">>, bh_context:client_bindings(Ctx)}
                              ]),
     bh_context:set_resp_data(Ctx, Data).
 
+%% A subscription counts for all of its listeners, also for one that another
+%% subscription of the session has, as each gives its listeners back.
+-spec add_event_bindings_fold(map(), {bh_context:context(), kz_term:ne_binaries()}) ->
+          {bh_context:context(), kz_term:ne_binaries()}.
 add_event_bindings_fold(#{requested := ClientBinding
                          ,subscribed := AMQPBindings
                          ,listeners := Listeners
-                         } = Bindings
+                         }=Binding
                        ,{Context, Subs}
                        ) ->
-    Module = maps:get('module', Bindings, ?MODULE),
-    SessionBindings = bh_context:bindings(Context),
-    Subscribe = [{ClientBinding, AMQPBindings}] -- SessionBindings,
-    NewListeners = Listeners -- bh_context:listeners(Context),
+    case [Held || #{requested := R, subscribed := S}=Held <- bh_context:bindings(Context)
+                      ,R =:= ClientBinding
+                      ,S =:= AMQPBindings
+         ]
+    of
+        [] ->
+            bh_bind(Context, Binding),
+            blackhole_listener:add_bindings(Listeners),
+            {bh_context:add_bindings(Context, [Binding]), Subs ++ [ClientBinding]};
+        _Held ->
+            {Context, Subs}
+    end.
 
-    lists:foreach(fun(S) -> bh_bind(Context, Module, S) end, Subscribe),
-    blackhole_listener:add_bindings(NewListeners),
-    Ctx = bh_context:add_listeners(Context, NewListeners),
-    {bh_context:set_bindings(Ctx, SessionBindings ++ Subscribe), Subs ++ Subscribe}.
-
-bh_bind(Context, Module, ClientBinding, AMQPBinding) ->
-    SessionPid = bh_context:websocket_pid(Context),
-    SessionId = bh_context:websocket_session_id(Context),
-    Binding =  #{subscribed_key => ClientBinding
-                ,subscription_key => AMQPBinding
-                ,session_pid => SessionPid
-                ,session_id => SessionId
-                },
-    BHBinding = <<"blackhole.event.", AMQPBinding/binary>>,
-    blackhole_bindings:bind(BHBinding, Module, 'event', Binding).
-
-bh_bind(Context, Module, {ClientBinding, AMQPBindings}) ->
-    lists:foreach(fun(B) -> bh_bind(Context, Module, ClientBinding, B) end, AMQPBindings).
-
+%% The listeners are shared by all sessions, so only what this one has is given
+%% back, and as it was when it subscribed: the module can answer with others now,
+%% such as those of this month's database.
+%%
+%% They are given back last. When something before that fails the session ends,
+%% and `close/1' gives back all that it had before this request.
 -spec remove_event_bindings(bh_context:context(), [map(),...]) -> bh_context:context().
 remove_event_bindings(Context, BindingResults) ->
-    {Ctx, UnSubscribed} = lists:foldl(fun remove_event_bindings_fold/2
-                                     ,{Context, []}
-                                     ,BindingResults
-                                     ),
+    Removed = [Held || Held <- bh_context:bindings(Context)
+                           ,lists:any(fun(Asked) -> is_same_subscription(Held, Asked) end, BindingResults)
+              ],
+    bh_unbind_all(Context, Removed),
+    remove_listeners(Removed),
+    Ctx = bh_context:remove_bindings(Context, Removed),
 
-    Data = kz_json:from_list([{<<"unsubscribed">>, [U || {U, _} <- UnSubscribed]}
+    Data = kz_json:from_list([{<<"unsubscribed">>, [ClientBinding || #{requested := ClientBinding} <- Removed]}
                              ,{<<"subscriptions">>, bh_context:client_bindings(Ctx)}
                              ]),
     bh_context:set_resp_data(Ctx, Data).
 
--spec remove_event_bindings_fold(map(), {bh_context:context(), kz_term:ne_binaries()}) ->
-          {bh_context:context(), kz_term:ne_binaries()}.
-remove_event_bindings_fold(#{requested := ClientBinding
-                            ,subscribed := AMQPBindings
-                            ,listeners := Listeners
-                            }
-                          ,{Context, Subs}
-                          ) ->
-    SessionBindings = bh_context:bindings(Context),
-    Removed = [{ClientBinding, AMQPBindings}],
+%% A binding can be the same for all accounts, such as `conference.command.*', and
+%% is then held once, for the account it was first subscribed with.
+-spec is_same_subscription(map(), map()) -> boolean().
+is_same_subscription(#{requested := ClientBinding, account_id := AccountId}
+                    ,#{requested := ClientBinding, account_id := AccountId}
+                    ) -> 'true';
+is_same_subscription(#{requested := ClientBinding, subscribed := AMQPBindings}
+                    ,#{requested := ClientBinding, subscribed := AMQPBindings}
+                    ) -> 'true';
+is_same_subscription(_Held, _Asked) -> 'false'.
 
-    bh_unbind(Context, {ClientBinding, AMQPBindings}),
-    blackhole_listener:remove_bindings(Listeners),
-    Ctx = bh_context:remove_listeners(Context, Listeners),
+-spec remove_listeners([map()]) -> 'ok'.
+remove_listeners(Bindings) ->
+    lists:foreach(fun(#{listeners := Listeners}) ->
+                          blackhole_listener:remove_bindings(Listeners)
+                  end
+                 ,Bindings
+                 ).
 
-    {bh_context:set_bindings(Ctx, SessionBindings -- Removed), Subs ++ Removed}.
+-spec bh_bind(bh_context:context(), map()) -> 'ok'.
+bh_bind(Context, Binding) ->
+    lists:foreach(fun({BHBinding, Module, Payload}) ->
+                          blackhole_bindings:bind(BHBinding, Module, 'event', Payload)
+                  end
+                 ,bh_bindings(Context, Binding)
+                 ).
 
-bh_unbind(Context, ClientBinding, AMQPBinding) ->
-    BHBinding = <<"blackhole.event.", AMQPBinding/binary>>,
-    SessionPid = bh_context:websocket_pid(Context),
-    SessionId = bh_context:websocket_session_id(Context),
-    Binding =  #{subscribed_key => ClientBinding
-                ,subscription_key => AMQPBinding
-                ,session_pid => SessionPid
-                ,session_id => SessionId
-                },
-    blackhole_bindings:unbind(BHBinding, ?MODULE, 'event', Binding).
+-spec bh_unbind_all(bh_context:context(), [map()]) -> 'ok'.
+bh_unbind_all(Context, Bindings) ->
+    lists:foreach(fun(Binding) -> bh_unbind(Context, Binding) end, Bindings).
 
-bh_unbind(Context, {ClientBinding, AMQPBindings}) ->
-    lists:foreach(fun(B) -> bh_unbind(Context, ClientBinding, B) end, AMQPBindings).
+-spec bh_unbind(bh_context:context(), map()) -> 'ok'.
+bh_unbind(Context, Binding) ->
+    lists:foreach(fun({BHBinding, Module, Payload}) ->
+                          blackhole_bindings:unbind(BHBinding, Module, 'event', Payload)
+                  end
+                 ,bh_bindings(Context, Binding)
+                 ).
 
+-spec bh_bindings(bh_context:context(), map()) -> [{kz_term:ne_binary(), module(), map()}].
+bh_bindings(Context, #{requested := ClientBinding, subscribed := AMQPBindings}=Binding) ->
+    Module = maps:get('module', Binding, ?MODULE),
+    [{<<"blackhole.event.", AMQPBinding/binary>>
+     ,Module
+     ,#{subscribed_key => ClientBinding
+       ,subscription_key => AMQPBinding
+       ,session_pid => bh_context:websocket_pid(Context)
+       ,session_id => bh_context:websocket_session_id(Context)
+       }
+     }
+     || AMQPBinding <- AMQPBindings
+    ].
+
+%% Nothing gives the listeners back after this, so that is done first: it does not
+%% fail, and unbinding does while `kazoo_bindings' is down.
 -spec close(bh_context:context()) -> bh_context:context().
 close(Context) ->
-    Listeners = bh_context:listeners(Context),
-    blackhole_listener:remove_bindings(Listeners),
     Bindings = bh_context:bindings(Context),
-    lists:foreach(fun(B) -> bh_unbind(Context, B) end, Bindings),
-    Routines = [{fun bh_context:remove_listeners/2, Listeners}
-               ,{fun bh_context:remove_bindings/2, Bindings}
-               ],
-    bh_context:setters(Context, Routines).
+    remove_listeners(Bindings),
+    bh_unbind_all(Context, Bindings),
+    bh_context:remove_bindings(Context, Bindings).

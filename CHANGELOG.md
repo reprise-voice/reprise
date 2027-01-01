@@ -132,6 +132,30 @@ All notable changes to Reprise are recorded here. The format follows
 
 ### Security
 
+- `blackhole`: only a superduper admin can subscribe to `conference.command`.
+  The key of a command does not say whose conference it is for, so any token
+  could follow the commands of a conference of another account by its id, and
+  those of all conferences with `#`.
+- `blackhole`: `bh_notifications`, which is not started by default, gives a
+  subscription the notifications of its own account. It used to give everyone
+  the notifications of all accounts, such as the numbers of missed callers.
+- `blackhole`: `unsubscribe` removes only what the websocket itself subscribed
+  to. Any token could unsubscribe another account's binding, and the websockets
+  of that account on the same node then got no more of its events, without an
+  error. The same happened to a websocket with two subscriptions to the same
+  events, such as `callcenter.*.{ID}` and `callcenter.agent.{ID}`, when it ended
+  one of them, and to two websockets that asked for the same events in different
+  words: `notifications.sip.*` and `notifications.sip.missed_call`, or
+  `fax.object.doc_created` and `object.doc_created.fax`.
+- `blackhole`: a subscription is refused when its account cannot be checked. It
+  was allowed when the check crashed, such as while the cache of the database
+  restarted, and then gave the events of any account.
+- `blackhole`: only a superduper admin can subscribe to the events of all
+  conferences of an account with `#` as the conference id, as with `*`.
+- `blackhole`: `fax.object.{ACTION}` takes `doc_created`, `doc_edited`,
+  `doc_deleted` and `*`, as `object.{ACTION}.fax` does. Others, such as
+  `created`, were accepted and gave no events, and unsubscribing from one
+  stopped the `doc_created` events of other websockets of the account.
 - `port_requests`: a port request is only given to the account that made it, the
   accounts above it, its port authority and a superduper admin. The requests of
   all accounts are in one database, and any token that knew the id of a request
