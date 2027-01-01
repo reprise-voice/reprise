@@ -141,6 +141,8 @@ send({
 });
 ```
 
+Only a subscription of the same websocket is removed. The reply lists what was under `unsubscribed`, which is empty when the websocket had no such subscription for the account.
+
 For all previous subscriptions:
 
 ```javascript

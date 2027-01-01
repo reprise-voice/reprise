@@ -39,7 +39,6 @@
         ,destination/1, set_destination/2
         ,source/1, set_source/2
         ,req_id/1, set_req_id/2
-        ,listeners/1, add_listeners/2, remove_listeners/2
         ,set_resp_data/2, set_resp_status/2
         ,resp_data/1, resp_status/1
         ]).
@@ -55,9 +54,13 @@
 
 -include("blackhole.hrl").
 
-%% {ClientBinding, AMQPBinding}
-%% {<<"object.doc_created.user">>, <<"doc_created.{ACCOUNT_DB}.user.*">>}
--type binding() :: {kz_term:ne_binary(), kz_term:ne_binary()}.
+%% What a module's `bindings/2' answered for a subscription of the socket:
+%% #{account_id => {ACCOUNT_ID}
+%%  ,requested => <<"object.doc_created.user">>
+%%  ,subscribed => [<<"doc_created.{ACCOUNT_DB}.user.*">>]
+%%  ,listeners => [{'amqp', 'conf', Options}]
+%%  }
+-type binding() :: map().
 -type bindings() :: [binding()].
 
 -record(bh_context, {auth_token = <<>> :: kz_term:api_binary() | '_'
@@ -74,7 +77,6 @@
                     ,source :: kz_term:api_ne_binary() | '_'
                     ,errors = [] :: kz_term:ne_binaries() | '_'
                     ,result = 'ok' :: 'ok' | 'error' | 'shutdown' | '_'
-                    ,listeners = [] :: list() | '_'
                     ,resp_status = <<"success">> :: kz_term:ne_binary() | '_'
                     ,resp_data :: kz_term:api_object() | '_'
                     ,async_reply = 'false' :: boolean() | '_'
@@ -138,7 +140,7 @@ to_json(Context) ->
     kz_json:from_list(
       [{<<"auth_token">>, auth_token(Context)}
       ,{<<"auth_account_id">>, auth_account_id(Context)}
-      ,{<<"bindings">>, [ClientBinding || {ClientBinding, _} <- bindings(Context)]}
+      ,{<<"bindings">>, client_bindings(Context)}
       ,{<<"websocket_session_id">>, websocket_session_id(Context)}
       ,{<<"timestamp">>, timestamp(Context)}
       ,{<<"name">>, name(Context)}
@@ -235,7 +237,7 @@ bindings_from_json(JObj) ->
 
 -spec client_bindings(context()) -> kz_term:ne_binaries().
 client_bindings(#bh_context{bindings=Bs}) ->
-    [ClientBinding || {ClientBinding, _AMQPBindings} <- Bs].
+    [ClientBinding || #{requested := ClientBinding} <- Bs].
 
 %%------------------------------------------------------------------------------
 %% @doc
@@ -246,7 +248,7 @@ set_bindings(Context, Bindings) ->
     Context#bh_context{bindings=Bindings}.
 
 -spec add_binding(context(), binding()) -> context().
-add_binding(#bh_context{bindings=Bds}=Context, {_, _}=Binding) ->
+add_binding(#bh_context{bindings=Bds}=Context, #{}=Binding) ->
     Context#bh_context{bindings=[Binding|Bds]}.
 
 -spec add_bindings(context(), bindings()) -> context().
@@ -254,7 +256,7 @@ add_bindings(#bh_context{bindings=Bds}=Context, Bindings) ->
     Context#bh_context{bindings=Bds ++ Bindings}.
 
 -spec remove_binding(context(), binding()) -> context().
-remove_binding(#bh_context{bindings=Bds}=Context, {_,_}=Binding) ->
+remove_binding(#bh_context{bindings=Bds}=Context, #{}=Binding) ->
     Context#bh_context{bindings=lists:delete(Binding, Bds)}.
 
 -spec remove_bindings(context(), bindings()) -> context().
@@ -266,7 +268,7 @@ remove_bindings(#bh_context{bindings=Bds}=Context, Bindings) ->
 %% @end
 %%------------------------------------------------------------------------------
 -spec is_bound(context(), binding()) -> boolean().
-is_bound(#bh_context{bindings=Bds}, {_,_}=Binding) ->
+is_bound(#bh_context{bindings=Bds}, #{}=Binding) ->
     lists:member(Binding, Bds).
 
 %%------------------------------------------------------------------------------
@@ -392,18 +394,6 @@ add_error(#bh_context{errors=Errors}=Context, Result, Error) ->
 
 -spec errors(context()) -> kz_term:ne_binaries().
 errors(#bh_context{errors=Errors}) -> Errors.
-
--spec add_listeners(context(), list()) -> context().
-add_listeners(#bh_context{listeners=BListeners}=Context, Listeners) ->
-    Context#bh_context{listeners = BListeners ++ Listeners}.
-
--spec remove_listeners(context(), list()) -> context().
-remove_listeners(#bh_context{listeners=BListeners}=Context, Listeners) ->
-    Context#bh_context{listeners = BListeners -- Listeners}.
-
--spec listeners(context()) -> list().
-listeners(#bh_context{listeners=BListeners}) ->
-    BListeners.
 
 -spec success(context()) -> boolean().
 success(#bh_context{errors=[]}) -> 'true';

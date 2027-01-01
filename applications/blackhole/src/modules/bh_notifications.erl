@@ -25,6 +25,10 @@
 
 -define(BINDING_STRING(Category, Name), <<"notifications.", (Category)/binary, ".", (Name)/binary>>).
 
+%% The routing key of a notification does not say whose it is. `blackhole_listener'
+%% adds the account of the event to it, and this is the key that matches.
+-define(ACCOUNT_BINDING(Binding, AccountId), <<(Binding)/binary, ".", (AccountId)/binary>>).
+
 -spec init() -> any().
 init() ->
     init_bindings(),
@@ -55,25 +59,27 @@ validate(Context, #{keys := [Category, Event]}) ->
 
 -spec bindings(bh_context:context(), map()) -> map().
 bindings(_Context
-        ,#{account_id := _AccountId
+        ,#{account_id := AccountId
           ,keys := [Category, <<"*">>]
           }=Map
         ) ->
     Requested = ?BINDING_STRING(Category, <<"*">>),
-    Subscribed = category_bindings(Category, ?LISTEN_TO),
-    Listeners = [{'amqp', 'notifications', notifications_category_bind_options(Category)}],
+    Subscribed = [?ACCOUNT_BINDING(Binding, AccountId)
+                  || Binding <- category_bindings(Category, ?LISTEN_TO)
+                 ],
+    Listeners = [listener(Event) || Event <- category_events(Category, ?LISTEN_TO)],
     Map#{requested => Requested
         ,subscribed => Subscribed
         ,listeners => Listeners
         };
 bindings(_Context
-        ,#{account_id := _AccountId
+        ,#{account_id := AccountId
           ,keys := [_Category, Event]
           }=Map
         ) ->
     Requested = kapi_definition:binding(kapi_notifications:api_definition(Event)),
-    Subscribed = [kapi_definition:binding(kapi_notifications:api_definition(Event))],
-    Listeners = [{'amqp', 'notifications', notifications_bind_options(Event)}],
+    Subscribed = [?ACCOUNT_BINDING(Requested, AccountId)],
+    Listeners = [listener(Event)],
     Map#{requested => Requested
         ,subscribed => Subscribed
         ,listeners => Listeners
@@ -85,17 +91,17 @@ bindings(_Context
 get_category(Event) ->
     kapi_definition:category(kapi_notifications:api_definition(Event)).
 
--spec notifications_bind_options(kz_term:ne_binary()) -> [{atom(), [atom()]}].
-notifications_bind_options(Event) ->
-    [{'restrict_to', [kapi_definition:restrict_to(kapi_notifications:api_definition(Event))]}
-    ,'federate'
-    ].
-
--spec notifications_category_bind_options(kz_term:ne_binary()) -> [{atom(), [atom()]}].
-notifications_category_bind_options(Category) ->
-    [{'restrict_to', category_restrict_to(Category, ?LISTEN_TO)}
-    ,'federate'
-    ].
+%% One for each event, also for all those of a category: `blackhole_listener'
+%% counts who needs a listener, and takes its routing key from the broker when
+%% nobody does. Two that differ and share a key would take it from each other.
+-spec listener(kz_term:ne_binary()) -> {'amqp', 'notifications', kz_term:proplist()}.
+listener(Event) ->
+    {'amqp'
+    ,'notifications'
+    ,[{'restrict_to', [kapi_definition:restrict_to(kapi_notifications:api_definition(Event))]}
+     ,'federate'
+     ]
+    }.
 
 %%------------------------------------------------------------------------------
 %% @doc Get categories related to the provided events
@@ -116,22 +122,16 @@ add_definition_category(Definition, SetOfCats) ->
 %% @doc Get category bindings associated with given notification events
 %% @end
 %%------------------------------------------------------------------------------
--spec category_bindings(kz_term:ne_binary(), kz_term:ne_binaries()) -> kz_term:api_ne_binaries().
+-spec category_bindings(kz_term:ne_binary(), kz_term:ne_binaries()) -> kz_term:ne_binaries().
 category_bindings(Category, Events) ->
-    [kapi_definition:binding(Definition)
-     || Event <- Events,
-        Definition <- [kapi_notifications:api_definition(Event)],
-        kapi_definition:category(Definition) =:= Category
+    [kapi_definition:binding(kapi_notifications:api_definition(Event))
+     || Event <- category_events(Category, Events)
     ].
 
 %%------------------------------------------------------------------------------
-%% @doc Get category restrict to associated with given notification events
+%% @doc Get those of the given notification events that are in the category
 %% @end
 %%------------------------------------------------------------------------------
--spec category_restrict_to(kz_term:ne_binary(), kz_term:ne_binaries()) -> kz_term:api_atoms().
-category_restrict_to(Category, Events) ->
-    [kapi_definition:restrict_to(Definition)
-     || Event <- Events,
-        Definition <- [kapi_notifications:api_definition(Event)],
-        kapi_definition:category(Definition) =:= Category
-    ].
+-spec category_events(kz_term:ne_binary(), kz_term:ne_binaries()) -> kz_term:ne_binaries().
+category_events(Category, Events) ->
+    [Event || Event <- Events, get_category(Event) =:= Category].
