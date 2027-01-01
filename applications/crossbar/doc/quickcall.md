@@ -4,6 +4,8 @@
 
 Quickcall allows you to create legs between endpoints (user, device, ...).
 
+A quickcall is made on the account's bill, so a request needs an auth token that has access to the account, whether it is a `GET` or a `POST`.
+
 ### Target Call ID
 
 If you know ahead of time that this new quickcall leg will be interacting with an existing call leg, you can supply the existing call-id to the API call to ensure the new leg will be created on the same media server as the existing call leg.

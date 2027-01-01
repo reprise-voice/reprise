@@ -287,6 +287,14 @@ All notable changes to Reprise are recorded here. The format follows
   senders who are not allowed (`smtp_refusals_logged_per_hour` in
   `system_config/fax`). Each such email used to leave one, so anybody who could
   reach the SMTP server could fill the account's database.
+- Quickcalls: `cb_users` and `cb_devices` no longer have hooks that accept a
+  `GET` of `quickcall` without a token. Crossbar did not run them for that
+  path, so such a request was already refused with a `401`, but a small change
+  elsewhere could have let anybody who knew the ids of an account and a device
+  place calls on the account's bill. `default_allow_anonymous_quickcalls` in
+  `system_config/crossbar` is now `false` by default. Where `true` is saved it
+  stays, so delete it there. `allow_anonymous_quickcalls` on a user or device,
+  which was not documented and overrode that setting, is no longer read.
 
 ### Removed
 

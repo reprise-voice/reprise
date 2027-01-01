@@ -91,11 +91,8 @@ maybe_validate_quickcall(Context) ->
 -spec maybe_validate_quickcall(cb_context:context(), crossbar_status()) ->
           cb_context:context().
 maybe_validate_quickcall(Context, 'success') ->
-    AllowAnon = kz_json:is_true(<<"allow_anonymous_quickcalls">>, cb_context:doc(Context)),
-
-    case AllowAnon
-        orelse cb_context:is_authenticated(Context)
-        orelse kapps_config:get_is_true(?CONFIG_CAT, <<"default_allow_anonymous_quickcalls">>, 'true')
+    case cb_context:is_authenticated(Context)
+        orelse kapps_config:get_is_true(?CONFIG_CAT, <<"default_allow_anonymous_quickcalls">>, 'false')
     of
         'false' -> cb_context:add_system_error('invalid_credentials', Context);
         'true' -> Context

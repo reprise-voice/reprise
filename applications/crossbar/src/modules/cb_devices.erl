@@ -19,8 +19,6 @@
         ,allowed_methods/0, allowed_methods/1, allowed_methods/2
         ,resource_exists/0, resource_exists/1, resource_exists/2
         ,validate_resource/1, validate_resource/2
-        ,authenticate/1
-        ,authorize/1
         ,validate/1, validate/2, validate/3
         ,put/1, put/2
         ,post/2, post/3
@@ -74,8 +72,6 @@
 init() ->
     Bindings = [{<<"*.allowed_methods.devices">>, 'allowed_methods'}
                ,{<<"*.resource_exists.devices">>, 'resource_exists'}
-               ,{<<"*.authenticate.devices">>, 'authenticate'}
-               ,{<<"*.authorize.devices">>, 'authorize'}
                ,{<<"*.validate_resource.devices">>, 'validate_resource'}
                ,{<<"*.validate.devices">>, 'validate'}
                ,{<<"*.execute.put.devices">>, 'put'}
@@ -122,30 +118,6 @@ resource_exists(_DeviceId) -> 'true'.
 
 -spec resource_exists(path_token(), path_token()) -> 'true'.
 resource_exists(_DeviceId, ?CHECK_SYNC_PATH_TOKEN) -> 'true'.
-
-%%------------------------------------------------------------------------------
-%% @doc
-%% @end
-%%------------------------------------------------------------------------------
--spec authenticate(cb_context:context()) -> boolean().
-authenticate(Context) ->
-    authenticate(cb_context:req_verb(Context), cb_context:req_nouns(Context)).
-
-authenticate(?HTTP_GET, ?DEVICES_QCALL_NOUNS(_DeviceId, _Number)) ->
-    lager:debug("authenticating request"),
-    'true';
-authenticate(_Verb, _Nouns) ->
-    'false'.
-
--spec authorize(cb_context:context()) -> boolean().
-authorize(Context) ->
-    authorize(cb_context:req_verb(Context), cb_context:req_nouns(Context)).
-
-authorize(?HTTP_GET, ?DEVICES_QCALL_NOUNS(_DeviceId, _Number)) ->
-    lager:debug("authorizing request"),
-    'true';
-authorize(_Verb, _Nouns) ->
-    'false'.
 
 %%------------------------------------------------------------------------------
 %% @doc This function determines if the provided list of Nouns and Resource Ids are valid.
