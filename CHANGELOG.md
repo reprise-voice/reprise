@@ -274,6 +274,21 @@ All notable changes to Reprise are recorded here. The format follows
 - Teletype no longer logs the password of the mail relay. It was in the log for
   each email sent without `STARTTLS`.
 - `kazoo_auth` no longer logs a token it cannot parse.
+- `kazoo_auth`: checking a token no longer makes keys. A token that named an
+  unknown key (`kid`) had an RSA key generated for it and saved in
+  `system_auth`, so requests without valid credentials could keep the API busy
+  and fill the database. Such a token is now refused. Keys are still made when a
+  token is minted. Documents of type `system_key` that earlier requests left in
+  `system_auth` are not removed.
+- `kazoo_auth`: the key id of a token is only looked up among the keys. It could
+  name any document of `system_auth`, or `_all_docs`, which listed them all.
+- `kazoo_auth`: the key of one sign-in provider is no longer used to check the
+  token of another that has the same key id.
+- `kazoo_auth`: the discovery document and the key set of a provider are kept for
+  60 to 70 seconds, and a failure to fetch them for 10 to 20. They were fetched
+  again for every token with an unknown key id, so requests without valid
+  credentials could keep the API waiting for the provider. A token signed with a
+  key that the provider published less than 70 seconds ago can be refused.
 - Email to fax: an address in a faxbox's `smtp_permission_list` allows only
   that address. Every entry was used as a regular expression that could match
   any part of the sender's address, so `pat@example.com` also let in

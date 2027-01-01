@@ -35,10 +35,22 @@
 -include("kazoo_auth.hrl").
 -include_lib("public_key/include/OTP-PUB-KEY.hrl").
 
+%% How long the discovery document and the key set of a provider are used before
+%% they are fetched again, in seconds. The cache only looks for expired entries
+%% every 10 seconds, so it can be that much longer. A provider has to publish a
+%% new key this long before it signs with it.
+-define(KEY_SET_EXPIRES, ?SECONDS_IN_MINUTE).
+%% and how long a provider that did not answer is left alone
+-define(KEY_SET_FAILURE_EXPIRES, 10).
 
 -type key() :: public_key:private_key() | public_key:public_key().
 -type to_pem_option() :: 'none' | 'export'.
 -type keyid() :: kz_term:ne_binary().
+
+%% A key id says nothing about who uses it, so a public key is kept with the
+%% name of the provider it came from.
+-type cache_key() :: {'private', keyid()} |
+                     {'public', kz_term:ne_binary(), keyid()}.
 -type search_result_row() :: {keyid(), key() | kz_json:object()}.
 -type search_result() :: {'ok', [search_result_row()]} | {'error', any()}.
 -type search_result_data_fun() :: fun((kz_json:object()) -> search_result_row()).
@@ -143,11 +155,11 @@ export_asn_type('RSAPublicKey') -> 'SubjectPublicKeyInfo';
 export_asn_type('RSAPrivateKey') -> 'PrivateKeyInfo';
 export_asn_type(ASN) -> ASN.
 
--spec lookup(any()) -> {'ok', any()} | {'error', 'not_found'}.
+-spec lookup(cache_key()) -> {'ok', key()} | {'error', 'not_found'}.
 lookup(KeyId) ->
     kz_cache:fetch_local(?PK_CACHE, KeyId).
 
--spec store(any(), any()) -> 'ok'.
+-spec store(cache_key(), key()) -> 'ok'.
 store(KeyId, Key) ->
     lager:info("storing key ~p PEM in cache", [KeyId]),
     kz_cache:store_local(?PK_CACHE, KeyId, Key, cache_options(KeyId)).
@@ -156,15 +168,18 @@ store(KeyId, Key) ->
 clear() ->
     kz_cache:flush_local(?PK_CACHE).
 
--spec clear(any()) -> 'ok'.
+-spec clear(cache_key()) -> 'ok'.
 clear(KeyId) ->
     kz_cache:erase_local(?PK_CACHE, KeyId).
 
--spec cache_options(any()) -> list().
+%% a key of kazoo goes with its document, one of a provider with the provider's
+-spec cache_options(cache_key()) -> list().
 cache_options({'private', KeyId}) ->
     [{'origin', {'db', ?KZ_AUTH_DB, KeyId}}];
-cache_options(KeyId) ->
-    [{'origin', {'db', ?KZ_AUTH_DB, KeyId}}].
+cache_options({'public', <<"kazoo">>, KeyId}) ->
+    [{'origin', {'db', ?KZ_AUTH_DB, KeyId}}];
+cache_options({'public', Provider, _KeyId}) ->
+    [{'origin', {'db', ?KZ_AUTH_DB, Provider}}].
 
 -spec from_token(map()) -> {'ok', key()} | {'error', 'not_found'}.
 from_token(#{}=Token) ->
@@ -178,8 +193,8 @@ from_token(#{}=Token) ->
                ],
     case from_token_fold(Token, Routines) of
         #{key := Key, cached := 'true'} -> {'ok', Key};
-        #{key_id := KeyId, key := Key, cached := 'false'} ->
-            store(KeyId, Key),
+        #{key_id := KeyId, key := Key, cached := 'false', auth_provider := #{name := Provider}} ->
+            store({'public', Provider, KeyId}, Key),
             {'ok', Key};
         _Other ->
             lager:debug("public key not found for ~s", [key_source(Token)]),
@@ -234,10 +249,12 @@ key_id(<<"header">>, Field, Token) ->
 key_id(_, _, _) -> 'undefined'.
 
 -spec maybe_cached(map()) -> map().
-maybe_cached(#{key_id := KeyId}=Token) ->
-    case lookup(KeyId) of
+maybe_cached(#{key_id := KeyId
+              ,auth_provider := #{name := Provider}
+              }=Token) ->
+    case lookup({'public', Provider, KeyId}) of
         {'ok', Key} ->
-            lager:debug("public key '~s' fetched from cache", [KeyId]),
+            lager:debug("public key '~s' of ~s fetched from cache", [KeyId, Provider]),
             Token#{key => Key, cached => 'true'};
         _ -> Token#{cached => 'false'}
     end;
@@ -247,12 +264,15 @@ maybe_cached(#{}=Token) -> Token#{cached => 'false'}.
 %% one. The issuer claim is the token's own word: following it to
 %% <iss>/.well-known/openid-configuration would let anyone with a discovery
 %% document supply the key their token is checked against.
+%%
+%% The key id of a kazoo token is the sender's word too, so it may only name a
+%% key that is already there. Keys are made when a token is minted.
 -spec maybe_discovery(map()) -> map().
 maybe_discovery(#{key_id := _KeyId
                  ,auth_provider := #{discovery := DiscoveryUrl}
                  }=Token) ->
     lager:debug("getting discovery document from ~s", [DiscoveryUrl]),
-    case kz_auth_util:get_json_from_url(DiscoveryUrl) of
+    case get_cached_json(DiscoveryUrl) of
         {'ok', JObj} ->
             lager:debug_unsafe("obtained discovery document : ~s", [kz_json:encode(JObj)]),
             Token#{discovery => JObj};
@@ -261,7 +281,12 @@ maybe_discovery(#{key_id := _KeyId
 maybe_discovery(#{key_id := KeyId
                  ,auth_provider := #{name := <<"kazoo">>}
                  }=Token) ->
-    Token#{key => public_key(KeyId)};
+    case existing_private_key(KeyId) of
+        {'ok', Key} -> Token#{key => get_public_key_from_private_key(Key)};
+        {'error', _Reason} ->
+            lager:info("no kazoo key ~p to verify with: ~p", [KeyId, _Reason]),
+            Token
+    end;
 maybe_discovery(#{}=Token) ->
     Token.
 
@@ -290,8 +315,8 @@ maybe_discovery_url(#{}=Token) -> Token.
 
 -spec fetch_from_url(map()) -> map().
 fetch_from_url(#{discovery_url := Url}=Token) ->
-    lager:debug("fetching keys from ~s", [Url]),
-    case kz_auth_util:get_json_from_url(Url) of
+    lager:debug("getting keys from ~s", [Url]),
+    case get_cached_json(Url) of
         {'ok', JObj} -> Token#{key_doc => JObj};
         _ -> Token
     end;
@@ -307,6 +332,40 @@ fetch_from_url(#{key_id := KeyId
             Token
     end;
 fetch_from_url(#{}=Token) -> Token.
+
+%% Anyone can send a token with a registered issuer and a key id that does not
+%% exist, so what the provider answers is kept for a while, also when that is an
+%% error, and only one process at a time asks for it.
+%%
+%% Only for the URLs in the configuration of a provider and in its discovery
+%% document: one with a key id in it would let the sender fill the cache. The
+%% entry is read with peek_local because fetch_local makes it live longer each
+%% time, and then tokens that keep coming would keep an old key set in use.
+-spec get_cached_json(kz_term:ne_binary()) -> {'ok', kz_json:object()} | {'error', any()}.
+get_cached_json(Url) ->
+    case kz_cache:peek_local(?PK_CACHE, {'url', Url}) of
+        {'ok', Result} -> Result;
+        _NotStored -> get_json_once(Url)
+    end.
+
+-spec get_json_once(kz_term:ne_binary()) -> {'ok', kz_json:object()} | {'error', any()}.
+get_json_once(Url) ->
+    CacheKey = {'url', Url},
+    case kz_cache:mitigate_stampede_local(?PK_CACHE, CacheKey, [{'expires', ?KEY_SET_FAILURE_EXPIRES}]) of
+        'ok' ->
+            Result = kz_auth_util:get_json_from_url(Url),
+            kz_cache:store_local(?PK_CACHE, CacheKey, Result, [{'expires', json_expires(Result)}]),
+            Result;
+        'error' ->
+            case kz_cache:wait_for_stampede_local(?PK_CACHE, CacheKey) of
+                {'ok', Result} -> Result;
+                {'error', _Reason}=Error -> Error
+            end
+    end.
+
+-spec json_expires({'ok', kz_json:object()} | {'error', any()}) -> pos_integer().
+json_expires({'ok', _JObj}) -> ?KEY_SET_EXPIRES;
+json_expires({'error', _Reason}) -> ?KEY_SET_FAILURE_EXPIRES.
 
 -spec fetch_key(map()) -> map().
 fetch_key(#{key_doc := KeyDoc
@@ -383,10 +442,68 @@ public_key(KeyId) ->
     {'ok', Key} = private_key(KeyId),
     get_public_key_from_private_key(Key).
 
+%%------------------------------------------------------------------------------
+%% @doc The private key with this id, which is generated and saved if there is
+%% none. Never call it with a key id from a request: see
+%% `existing_private_key/1'.
+%% @end
+%%------------------------------------------------------------------------------
 -spec private_key(kz_term:ne_binary()) ->
           {'ok', public_key:private_key()} |
           {'error', any()}.
 private_key(KeyId) ->
+    case find_private_key(KeyId) of
+        {'error', 'not_found'} ->
+            lager:info("failed to find key ~s in db", [KeyId]),
+            new_private_key(KeyId);
+        {'error', {'no_attachment', JObj}} ->
+            lager:debug("failed to find PEM attachment on ~s(~s), generating it", [KeyId, kz_doc:revision(JObj)]),
+            {'ok', Key} = gen_private_key(),
+            save_private_key(JObj, Key);
+        Found -> Found
+    end.
+
+%%------------------------------------------------------------------------------
+%% @doc The private key with this id, if there is one. Nothing is generated or
+%% saved. The id can be anything, so it is only looked up if it can be that of a
+%% document (CouchDB answers for `_all_docs' and the like too), and a document
+%% that is not a key is as good as none.
+%% @end
+%%------------------------------------------------------------------------------
+-spec existing_private_key(any()) ->
+          {'ok', public_key:private_key()} |
+          {'error', any()}.
+existing_private_key(<<"_", _/binary>>) -> {'error', 'not_found'};
+existing_private_key(<<_, _/binary>>=KeyId) ->
+    case lookup({'private', KeyId}) of
+        {'error', 'not_found'} -> load_existing_private_key(KeyId);
+        Found -> Found
+    end;
+existing_private_key(_KeyId) -> {'error', 'not_found'}.
+
+-spec load_existing_private_key(kz_term:ne_binary()) ->
+          {'ok', public_key:private_key()} |
+          {'error', any()}.
+load_existing_private_key(KeyId) ->
+    case kz_datamgr:open_cache_doc(?KZ_AUTH_DB, KeyId) of
+        {'ok', JObj} -> load_existing_private_key(JObj, kz_doc:type(JObj));
+        {'error', _Reason}=Error -> Error
+    end.
+
+-spec load_existing_private_key(kz_json:object(), kz_term:api_ne_binary()) ->
+          {'ok', public_key:private_key()} |
+          {'error', any()}.
+load_existing_private_key(JObj, <<"system_key">>) ->
+    case load_private_key_attachment(JObj) of
+        {'error', {'no_attachment', _JObj}} -> {'error', 'not_found'};
+        Loaded -> Loaded
+    end;
+load_existing_private_key(_JObj, _Type) -> {'error', 'not_found'}.
+
+-spec find_private_key(kz_term:ne_binary()) ->
+          {'ok', public_key:private_key()} |
+          {'error', 'not_found' | {'no_attachment', kz_json:object()} | any()}.
+find_private_key(KeyId) ->
     case lookup({'private', KeyId}) of
         {'error', 'not_found'} -> load_private_key(KeyId);
         Found -> Found
@@ -394,20 +511,18 @@ private_key(KeyId) ->
 
 -spec load_private_key(kz_term:ne_binary()) ->
           {'ok', public_key:private_key()} |
-          {'error', any()}.
+          {'error', 'not_found' | {'no_attachment', kz_json:object()} | any()}.
 load_private_key(KeyId) ->
     case kz_datamgr:open_cache_doc(?KZ_AUTH_DB, KeyId) of
         {'ok', JObj} ->
             lager:info("found key doc ~s(~s)", [KeyId, kz_doc:revision(JObj)]),
             load_private_key_attachment(JObj);
-        {'error', 'not_found'} ->
-            lager:info("failed to find key ~s in db", [KeyId]),
-            new_private_key(KeyId)
+        {'error', _Reason}=Error -> Error
     end.
 
 -spec load_private_key_attachment(kz_json:object()) ->
           {'ok', public_key:private_key()} |
-          {'error', any()}.
+          {'error', {'no_attachment', kz_json:object()} | any()}.
 load_private_key_attachment(JObj) ->
     KeyId = kz_doc:id(JObj),
     case kz_datamgr:fetch_attachment(?KZ_AUTH_DB, KeyId, ?SYSTEM_KEY_ATTACHMENT_NAME) of
@@ -415,10 +530,8 @@ load_private_key_attachment(JObj) ->
             Key = from_pem(PemContents),
             store({'private', KeyId}, Key),
             {'ok', Key};
-        {'error', 'not_found'} ->
-            lager:debug("failed to find PEM attachment on ~s(~s), generating it", [KeyId, kz_doc:revision(JObj)]),
-            {'ok', Key} = gen_private_key(),
-            save_private_key(JObj, Key)
+        {'error', 'not_found'} -> {'error', {'no_attachment', JObj}};
+        {'error', _Reason}=Error -> Error
     end.
 
 -spec new_private_key(kz_term:ne_binary()) ->
