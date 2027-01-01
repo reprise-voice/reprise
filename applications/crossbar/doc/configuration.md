@@ -12,7 +12,7 @@ The following table outlines the configs that can be found in the `system_config
 | `cache_ttl` | `integer()` | 300 | Cache TTL, in seconds |
 | `cleanup_timer` | `integer()` | 86400 | Time, in seconds, to run the cleanup routines |
 | `compress_response_body` | `boolean()` | `true` | Whether to compress the response body before sending |
-| `default_allow_anonymous_quickcalls` | `boolean()` | `true` | Whether to allow unauthenticated quickcall API requests |
+| `default_allow_anonymous_quickcalls` | `boolean()` | `false` | Whether a quickcall goes ahead for a request that has no token. Such a request is refused before this is looked at, unless `cb_noauthn` is loaded |
 | `default_language` | `string()` | `en-US` | The default language, if none are defined on the account |
 | `magic_path_patterns` | `list(string())` | See [here](https://github.com/2600hz/kazoo/blob/master/applications/crossbar/src/crossbar_default_handler.erl#L21-L24) | Magic path templates |
 | `max_upload_size` | `integer()` | 8000000 bytes (8Mb) | Max upload size for request bodies |

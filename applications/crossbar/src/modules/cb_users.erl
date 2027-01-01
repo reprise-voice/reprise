@@ -21,8 +21,6 @@
         ,content_types_provided/1, content_types_provided/2, content_types_provided/3
         ,resource_exists/0, resource_exists/1, resource_exists/2
         ,validate_resource/1, validate_resource/2, validate_resource/3, validate_resource/4
-        ,authenticate/1
-        ,authorize/1
         ,validate/1, validate/2, validate/3
         ,put/1
         ,post/2, post/3
@@ -83,8 +81,6 @@ init() ->
     _ = crossbar_bindings:bind(<<"*.allowed_methods.users">>, ?MODULE, 'allowed_methods'),
     _ = crossbar_bindings:bind(<<"*.content_types_provided.users">>, ?MODULE, 'content_types_provided'),
     _ = crossbar_bindings:bind(<<"*.resource_exists.users">>, ?MODULE, 'resource_exists'),
-    _ = crossbar_bindings:bind(<<"*.authenticate.users">>, ?MODULE, 'authenticate'),
-    _ = crossbar_bindings:bind(<<"*.authorize.users">>, ?MODULE, 'authorize'),
     _ = crossbar_bindings:bind(<<"*.validate_resource.users">>, ?MODULE, 'validate_resource'),
     _ = crossbar_bindings:bind(<<"*.validate.users">>, ?MODULE, 'validate'),
     _ = crossbar_bindings:bind(<<"*.execute.put.users">>, ?MODULE, 'put'),
@@ -174,29 +170,6 @@ resource_exists(_UserId) -> 'true'.
 resource_exists(_UserId, ?VCARD) -> 'true';
 resource_exists(_UserId, ?PHOTO) -> 'true';
 resource_exists(_UserId, ?QRCODE) -> 'true'.
-
-%%------------------------------------------------------------------------------
-%% @doc
-%% @end
-%%------------------------------------------------------------------------------
-
--spec authenticate(cb_context:context()) -> 'true'.
-authenticate(Context) ->
-    authenticate_users(cb_context:req_nouns(Context), cb_context:req_verb(Context)).
-
-authenticate_users(?USERS_QCALL_NOUNS(_UserId, _Number), ?HTTP_GET) ->
-    lager:debug("authenticating request"),
-    'true';
-authenticate_users(_Nouns, _Verb) -> 'false'.
-
--spec authorize(cb_context:context()) -> 'true'.
-authorize(Context) ->
-    authorize_users(cb_context:req_nouns(Context), cb_context:req_verb(Context)).
-
-authorize_users(?USERS_QCALL_NOUNS(_UserId, _Number), ?HTTP_GET) ->
-    lager:debug("authorizing request"),
-    'true';
-authorize_users(_Nouns, _Verb) -> 'false'.
 
 %%------------------------------------------------------------------------------
 %% @doc This function determines if the provided list of Nouns and Resource Ids are valid.

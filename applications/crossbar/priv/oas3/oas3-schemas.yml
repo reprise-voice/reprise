@@ -11962,7 +11962,7 @@
         'type': string
       'type': array
     'default_allow_anonymous_quickcalls':
-      'default': true
+      'default': false
       'description': crossbar default allow anonymous quickcalls
       'type': boolean
     'default_language':
